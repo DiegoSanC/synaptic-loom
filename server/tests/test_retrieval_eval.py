@@ -70,6 +70,12 @@ def test_wrong_is_items_shown_with_none_of_the_relevant_among_them():
     assert bench.wrong([], ("a",)) is False            # shown nothing: empty, not wrong
 
 
+def test_for_a_query_with_no_answer_empty_is_correct():
+    assert bench.shows_an_item([]) is False            # nothing shown: the right answer
+    assert bench.shows_an_item(["a"]) is True          # any item at all is a miss
+    assert bench.shows_an_item(["a", "b", "c", "d", "e", "f"]) is True
+
+
 def test_shown_items_reads_the_ids_loom_log_prints_in_order():
     printed = (
         "Automatically generated reference content …\n"
@@ -139,6 +145,12 @@ def _q(category, terms, relevant, distractors=()):
     (_q("error", "migrations failed: exit 1", ["a.1"]), True),
     (_q("error", "schema migrations", ["a.1"]), False),             # that is exact
     (_q("exact", "migrations", ["a.1"], ["b.1"]), False),           # distractors: no
+    (_q("no-answer", "feature flags", []), True),
+    (_q("no-answer", "schema version", []), True),                  # may share a word
+    (_q("no-answer", "schema migrations", []), True),               # or all: judged by need
+    (_q("no-answer", "schema version", ["a.1"]), False),            # then it has an answer
+    (_q("no-answer", "schema version", [], ["a.1"]), False),        # distractors: no
+    (_q("no-answer", " - ", []), False),                            # no words
 ])
 def test_each_category_rule_on_worked_examples(query, ok):
     problems = bench.validate([query], ITEMS)
@@ -210,6 +222,38 @@ def test_every_category_is_exercised(report):
     for outcome in report.outcomes:
         counts[outcome.query.category] += 1
     assert all(n >= 3 for n in counts.values()), counts
+    # One query moves its class by 1/n: by at most 0.07 for synonyms.
+    assert counts["synonym"] >= 14, counts
+    assert len(report.no_answer) >= 8
+
+
+def test_a_no_answer_query_is_run_in_both_search_modes(tmp_path):
+    corpus = ("<!-- entry e01 2026-01-01 -->\n## Context\nx\n## Decisions\n"
+              "- [fact] **Schema migrations run at startup** — y. Evidence: z.\n")
+    report = bench.evaluate(tmp_path, corpus, [
+        bench.Query("a", "exact", "need", "migrations", ("e01.1",)),
+        bench.Query("b", "no-answer", "need", "feature flags", ()),       # no word held
+        bench.Query("c", "no-answer", "need", "migrations rollback", ()),  # one word held
+        bench.Query("d", "no-answer", "need", "schema startup", ()),       # every word held
+    ])
+    assert [o.query.id for o in report.outcomes] == ["a"]
+    assert [(o.query.id, o.strict, o.any_term) for o in report.no_answer] == [
+        ("b", (), ()),
+        ("c", (), ("e01.1",)),
+        ("d", ("e01.1",), ("e01.1",)),
+    ]
+
+
+def test_no_answer_queries_are_reported_apart_from_recall_and_mrr():
+    found = bench.Outcome(_q("exact", "migrations", ["a.1"]), ("a.1",), 1, 1.0, 1.0, False)
+    silent = bench.NoAnswer(_q("no-answer", "feature flags", []), (), ())
+    loose = bench.NoAnswer(_q("no-answer", "schema version", []), (), ("a.1", "b.1"))
+    both = bench.NoAnswer(_q("no-answer", "schema run", []), ("b.1",), ("b.1",))
+    text = bench.render(bench.Report(2, 3, (found,), (silent, loose, loose, both)))
+    assert "| **all** | 1 | 1.00 | 1.00 | 0.00 | 0.00 | 0.00 |" in text
+    assert "| strict | 4 | 0.25 |" in text
+    assert "| any-term fallback | 4 | 0.75 |" in text
+    assert "| q | `schema version` | — | a.1, b.1 |" in text
 
 
 # --------------------------------------------------------------------------- #

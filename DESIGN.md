@@ -1209,11 +1209,13 @@ we decide about auth?" must be able to cut through hundreds of entries.
   digests, as every run of it is): recall@5 for terms split across items 0.00 → 1.00,
   an extra term 0.00 → 1.00, error strings 0.00 → 0.80. Its costs, accepted: a query
   whose answer is not in the logbook can now be shown items that do not answer it
-  (`wrong` 0.00 → 0.06 overall, from two synonym queries and one error string — on
-  keyword queries; a query in sentence form, whose common words almost always trigger
-  the fallback, will cost more); and a read answered by the fallback is recorded in
-  `recall_events` with the count of its loose hits, so "searched and found nothing" no
-  longer counts the searches only the fallback answered (and when more digests match
+  (of the benchmark's eight such queries, the share shown an item goes 0.25 → 0.88; over
+  the queries that have an answer, `wrong` goes 0.00 → 0.14, from seven synonym queries
+  and one error string — on keyword queries; a query in sentence form, whose common words
+  almost always trigger the fallback, will cost more); and a read answered by the
+  fallback is recorded in `recall_events` with the count of its loose hits, so
+  "searched and found nothing" no longer counts the searches only the fallback answered
+  (and when more digests match
   than `--limit`, the recorded read is the first, strict page, while the top-up that
   `loom log` shows may be the loose one).
 - **AC:** on a seeded corpus the on-topic entry ranks above off-topic ones and an empty
@@ -1227,7 +1229,10 @@ we decide about auth?" must be able to cut through hundreds of entries.
   control (the item's own words) and one per kind of miss: word forms, terms split
   across items, an extra term, synonyms, stale facts, still-current older facts and
   error strings. Since RT.1.4 it also reports `wrong`, the share of queries shown items
-  none of which is relevant — what a looser match costs.
+  none of which is relevant — what a looser match costs. One more category,
+  `no-answer`, holds queries the logbook does not answer (judged by hand): empty is
+  correct there, so it is kept out of recall@5, MRR and the other scores, and reported
+  as the share of its queries shown an item, with the RT.1.4 fallback and without it.
   Its `RESULTS.md` is a golden the suite checks, so a change to retrieval lands with that
   file regenerated and its effect on every judged query in the diff.
 
