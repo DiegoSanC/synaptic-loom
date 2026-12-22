@@ -210,6 +210,8 @@ def test_every_category_is_exercised(report):
     for outcome in report.outcomes:
         counts[outcome.query.category] += 1
     assert all(n >= 3 for n in counts.values()), counts
+    # One query moves its class by 1/n: by at most 0.07 for synonyms.
+    assert counts["synonym"] >= 14, counts
 
 
 # --------------------------------------------------------------------------- #

@@ -1209,7 +1209,7 @@ we decide about auth?" must be able to cut through hundreds of entries.
   digests, as every run of it is): recall@5 for terms split across items 0.00 → 1.00,
   an extra term 0.00 → 1.00, error strings 0.00 → 0.80. Its costs, accepted: a query
   whose answer is not in the logbook can now be shown items that do not answer it
-  (`wrong` 0.00 → 0.06 overall, from two synonym queries and one error string — on
+  (`wrong` 0.00 → 0.14 overall, from seven synonym queries and one error string — on
   keyword queries; a query in sentence form, whose common words almost always trigger
   the fallback, will cost more); and a read answered by the fallback is recorded in
   `recall_events` with the count of its loose hits, so "searched and found nothing" no
