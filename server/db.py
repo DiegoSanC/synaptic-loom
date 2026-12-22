@@ -14,10 +14,12 @@
   after applying the base schema, so an existing pilot database gains the new objects
   on the next start.
 - A column on an existing table goes through `ensure_column`, DESIGN §6.4's migration rule
-  (D20 adds `users.role` and `ui_sessions.kind` this way, D22 `projects.store_extracts`).
+  (D20 adds `users.role` and `ui_sessions.kind` this way, D22 `projects.store_extracts`;
+  `entries.occurred_at` and `item_links.origin` came the same way).
 """
 import hashlib
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,6 +96,13 @@ def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition:
     return added
 
 
+def ensure_entry_columns(conn: sqlite3.Connection) -> None:
+    """``entries.occurred_at``: when the last message the entry covers was written, as the
+    client states it (`iso_now`'s form). ``NULL`` = unknown, and so is every older row:
+    the time is only in the transcript, so there is nothing to backfill it from."""
+    ensure_column(conn, "entries", "occurred_at", "TEXT")
+
+
 def init_db(path: str | None = None) -> sqlite3.Connection:
     """Connect and ensure the schema. Returns the connection (the caller closes it).
 
@@ -103,6 +112,7 @@ def init_db(path: str | None = None) -> sqlite3.Connection:
     """
     conn = connect(path)
     apply_schema(conn)
+    ensure_entry_columns(conn)
     search.ensure_search_schema(conn)
     links.ensure_links_schema(conn)
     items.ensure_items_schema(conn)
@@ -134,3 +144,20 @@ def hash_token(token: str) -> str:
 def iso_now() -> str:
     """UTC ISO-8601 timestamp with Z suffix, second precision (e.g. 2026-07-25T09:00:00Z)."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_UTC_TIMESTAMP_RE = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]{1,9})?(?:Z|\+00:00)")
+
+
+def utc_timestamp(value: str) -> str:
+    """``value`` in `iso_now`'s form, or ``ValueError`` when it is no UTC timestamp.
+
+    A fraction of a second is dropped, so every stored time has one spelling and two of
+    them compare as text.
+    """
+    found = _UTC_TIMESTAMP_RE.fullmatch(value)
+    if found is None:
+        raise ValueError("not a UTC timestamp")
+    # Parsed and written again: a month 13 or a 30 February is a ValueError.
+    return datetime.fromisoformat(found[1]).isoformat() + "Z"

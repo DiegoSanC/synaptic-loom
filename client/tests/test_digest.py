@@ -668,6 +668,7 @@ def _two_project_db(path):
     search.ensure_search_schema(conn)
     links.ensure_links_schema(conn)
     extracts.ensure_extracts_schema(conn)   # create_entry reads projects.store_extracts
+    db.ensure_entry_columns(conn)           # …and writes entries.occurred_at
     conn.close()
     return path
 
