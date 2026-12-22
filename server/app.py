@@ -1092,7 +1092,8 @@ def create_item_link(payload: ItemLinkCreate, request: Request):
     """
     conn = db.connect()
     try:
-        new_id = items.create_link(conn, from_id=payload.from_item, to_id=payload.to_item,
+        new_id = items.create_link(conn, access.scope(conn, request, access.CURATE),
+                                   from_id=payload.from_item, to_id=payload.to_item,
                                    kind=payload.kind, rationale=payload.rationale,
                                    user_id=request.state.user_id, created_at=db.iso_now(),
                                    origin=payload.origin)
@@ -1112,8 +1113,9 @@ def revoke_item_link(link_id: int, payload: ItemLinkRevoke, request: Request):
     """
     conn = db.connect()
     try:
-        return items.revoke_link(conn, link_id, user_id=request.state.user_id,
-                                 reason=payload.reason, revoked_at=db.iso_now())
+        return items.revoke_link(conn, access.scope(conn, request, access.CURATE), link_id,
+                                 user_id=request.state.user_id, reason=payload.reason,
+                                 revoked_at=db.iso_now())
     except items.LinkRefused as exc:
         return _err(exc.status, exc.code, exc.detail)
     finally:
@@ -1131,7 +1133,8 @@ def create_feedback(payload: FeedbackCreate, request: Request):
     """
     conn = db.connect()
     try:
-        found = items.find_item(conn, payload.item)
+        found = items.find_item(conn, access.scope(conn, request, access.WRITE),
+                                payload.item)
         if found is None:
             return _err(404, "item_not_found",
                         f"No item {payload.item}: the entry does not exist or has no items")
@@ -1258,6 +1261,7 @@ def _invalid_fallback() -> JSONResponse:
 @app.get("/api/projects/{project_id}/items")
 def list_items(
     project_id: int,
+    request: Request,
     entry_ids: str | None = None,
     q: str | None = None,
     item_type: str | None = Query(None, alias="type"),
@@ -1284,11 +1288,12 @@ def list_items(
                     f"{items.MAX_ENTRY_IDS} comma-separated entry ids")
     conn = db.connect()
     try:
+        scope = access.scope(conn, request, access.READ)
         if conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
             return _err(404, "project_not_found", f"No project with id {project_id}")
         try:
             found = items.items_for_entries(
-                conn, project_id, ids, item_type=item_type, q=q,
+                conn, scope, project_id, ids, item_type=item_type, q=q,
                 any_term=fallback == search.MATCH_ANY_TERM)
         except search.InvalidQuery:
             return _err(422, "invalid_query",

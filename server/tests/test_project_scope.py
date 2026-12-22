@@ -8,7 +8,7 @@ import zlib
 
 import pytest
 
-from server import access, db, extracts
+from server import access, db, extracts, items
 
 ALPHA, BETA = access.only({1}), access.only({2})
 NOTHING, EVERYTHING = access.only(()), access.EVERYTHING
@@ -89,3 +89,106 @@ def test_extract_fetch_reads_only_the_projects_in_scope(conn, scope, alpha, beta
     assert extracts.fetch(conn, scope, 1) == alpha
     assert extracts.fetch(conn, scope, 3) == beta
     assert extracts.fetch(conn, scope, UNUSED) is None
+
+
+# --------------------------------------------------------------------------- #
+# items.find_item, items.create_link                                           #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("scope, alpha, beta", [
+    (ALPHA, (11, 1), None), (BETA, None, (31, 2)), (NOTHING, None, None),
+    (EVERYTHING, (11, 1), (31, 2)),
+])
+def test_find_item_finds_only_the_projects_in_scope(conn, scope, alpha, beta):
+    assert items.find_item(conn, scope, "1.1") == alpha
+    assert items.find_item(conn, scope, "3.1") == beta
+    assert items.find_item(conn, scope, f"{UNUSED}.1") is None
+
+
+def _refusal(call, *ids) -> tuple[int, str, str]:
+    """What `call` was refused with, the ids it was given replaced by `<id>`."""
+    with pytest.raises(items.LinkRefused) as refused:
+        call()
+    detail = refused.value.detail
+    for given in ids:
+        detail = detail.replace(str(given), "<id>")
+    return refused.value.status, refused.value.code, detail
+
+
+def _link_items(conn, scope, from_id, to_id) -> int:
+    return items.create_link(conn, scope, from_id=from_id, to_id=to_id, kind="duplicates",
+                             rationale=None, user_id=1, created_at="2026-04-01T00:00:00Z")
+
+
+def test_an_item_link_joins_only_items_in_scope(conn):
+    conn.execute("DELETE FROM item_links")
+    conn.commit()
+    unknown = (404, "item_not_found", "No item <id>: the entry does not exist or has no items")
+    # Both ends outside the scope, one end outside it, and an id that was never used.
+    for scope, from_id, to_id, hidden in [
+            (ALPHA, "4.1", "3.1", "4.1"), (ALPHA, "4.1", "1.1", "4.1"),
+            (BETA, "3.1", "1.1", "1.1"), (NOTHING, "2.1", "1.1", "2.1"),
+            (ALPHA, f"{UNUSED}.1", "1.1", f"{UNUSED}.1")]:
+        assert _refusal(lambda: _link_items(conn, scope, from_id, to_id), hidden) == unknown
+    assert conn.execute("SELECT count(*) FROM item_links").fetchone()[0] == 0
+
+    _link_items(conn, ALPHA, "2.1", "1.1")
+    _link_items(conn, EVERYTHING, "4.1", "3.1")
+    assert [tuple(row) for row in conn.execute(
+        "SELECT from_item, to_item FROM item_links ORDER BY id")] == [(21, 11), (41, 31)]
+    # Two projects in scope are still two projects.
+    assert _refusal(lambda: _link_items(conn, EVERYTHING, "3.1", "1.1")) == (
+        422, "validation_error", "A link must join two items of the SAME project")
+
+
+# --------------------------------------------------------------------------- #
+# items.revoke_link                                                            #
+# --------------------------------------------------------------------------- #
+def _revoke(conn, scope, link_id) -> dict:
+    return items.revoke_link(conn, scope, link_id, user_id=1, reason="wrong",
+                             revoked_at="2026-04-02T00:00:00Z")
+
+
+def _revoked(conn) -> list[int]:
+    return [row[0] for row in conn.execute(
+        "SELECT id FROM item_links WHERE revoked_at IS NOT NULL ORDER BY id")]
+
+
+@pytest.mark.parametrize("scope, reachable", [
+    (ALPHA, [1]), (BETA, [2]), (NOTHING, []), (EVERYTHING, [1, 2]),
+])
+def test_revoke_link_takes_back_only_links_in_scope(conn, scope, reachable):
+    unknown = (404, "link_not_found", "No item link <id>")
+    assert _refusal(lambda: _revoke(conn, scope, UNUSED), UNUSED) == unknown
+    for link_id in (1, 2):
+        if link_id in reachable:
+            assert _revoke(conn, scope, link_id)["id"] == link_id
+        else:
+            assert _refusal(lambda: _revoke(conn, scope, link_id), link_id) == unknown
+    assert _revoked(conn) == reachable
+
+
+def test_a_link_outside_the_scope_does_not_say_that_it_is_already_revoked(conn):
+    _revoke(conn, EVERYTHING, 2)
+    assert _refusal(lambda: _revoke(conn, BETA, 2), 2)[:2] == (409, "already_revoked")
+    assert _refusal(lambda: _revoke(conn, ALPHA, 2), 2) == _refusal(
+        lambda: _revoke(conn, ALPHA, UNUSED), UNUSED)
+
+
+# --------------------------------------------------------------------------- #
+# items.items_for_entries                                                      #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("scope, alpha, beta", [
+    (ALPHA, [(1, True), (2, False)], []), (BETA, [], [(3, True), (4, False)]),
+    (NOTHING, [], []), (EVERYTHING, [(1, True), (2, False)], [(3, True), (4, False)]),
+])
+@pytest.mark.parametrize("filters", [
+    {"item_type": "decision"}, {"q": "retries"}, {"q": "retries unheard", "any_term": True},
+])
+def test_items_for_entries_reads_only_the_projects_in_scope(conn, scope, alpha, beta, filters):
+    def served(project_id):
+        return [(item["entry_id"], item["match"]) for item in items.items_for_entries(
+            conn, scope, project_id, [1, 2, 3, 4, UNUSED], **filters)]
+
+    assert served(1) == alpha
+    assert served(2) == beta
+    assert served(UNUSED) == []

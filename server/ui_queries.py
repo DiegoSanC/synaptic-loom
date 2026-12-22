@@ -17,7 +17,7 @@ import sqlite3
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from server import feedback, items, links, ui_render
+from server import access, feedback, items, links, ui_render
 
 TYPE_ORDER = ("decision", "task", "method", "fact")   # the `current` tab's groups
 TYPE_HEADINGS = {"decision": "Decisions", "task": "Tasks", "method": "Methods",
@@ -72,8 +72,8 @@ def _items(conn: sqlite3.Connection, project_id: int, entry_ids: list[int], *,
     found: list[dict] = []
     for start in range(0, len(entry_ids), items.MAX_ENTRY_IDS):
         found.extend(items.items_for_entries(
-            conn, project_id, entry_ids[start:start + items.MAX_ENTRY_IDS],
-            item_type=item_type, q=q))
+            conn, access.EVERYTHING, project_id,
+            entry_ids[start:start + items.MAX_ENTRY_IDS], item_type=item_type, q=q))
     for item in found:
         item["id"] = items.public_id(item["entry_id"], item["ordinal"])
     return found

@@ -18,7 +18,7 @@ read off those literals, never from a search run.
 """
 import pytest
 
-from server import db, items
+from server import access, db, items
 
 REMOTE = "git@github.com:org/fallback.git"
 SIGNED = "- [decision] **Webhook payloads are signed with HMAC**"
@@ -100,7 +100,8 @@ def test_the_item_search_the_web_ui_uses_never_falls_back(client, seed, env):
     both, signed = post(BOTH), post(SIGNED)
     conn = db.connect(env)
     try:
-        found = items.items_for_entries(conn, project, [both, signed], q="webhook deadline")
+        found = items.items_for_entries(conn, access.EVERYTHING, project, [both, signed],
+                                        q="webhook deadline")
     finally:
         conn.close()
     assert [(i["entry_id"], i["match"]) for i in found] == [(both, True), (signed, False)]

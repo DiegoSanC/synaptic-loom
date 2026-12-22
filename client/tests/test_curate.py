@@ -654,8 +654,9 @@ class _LocalApi:
                 # built by `_corpus_db` has no `entry_items` table, which the handler
                 # answers as the server with no items would: nothing itemized.
                 try:
-                    resp = app_module.list_items(1, entry_ids=(params or {}).get(
-                        "entry_ids"), q=None, item_type=None)
+                    resp = app_module.list_items(
+                        1, SimpleNamespace(state=SimpleNamespace(user_id=1)),
+                        entry_ids=(params or {}).get("entry_ids"), q=None, item_type=None)
                 except sqlite3.OperationalError:
                     return _Resp(200, {"items": []})
                 if isinstance(resp, dict):
@@ -1590,11 +1591,11 @@ def test_curate_without_a_usable_scanner_refuses_before_any_llm_call(tmp_path, m
 # --- `origin`: who decided the link (DESIGN §6.2) ---------------------------- #
 def _served_origins(db_path) -> list[tuple]:
     """(from, to, origin) of every link into entry 1's items, as the server serves them."""
-    from server import db, items
+    from server import access, db, items
 
     conn = db.connect(str(db_path))
     try:
-        served = items.items_for_entries(conn, 1, [1])
+        served = items.items_for_entries(conn, access.EVERYTHING, 1, [1])
     finally:
         conn.close()
     return [(link["from"], f"{item['entry_id']}.{item['ordinal']}", link["origin"])

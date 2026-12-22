@@ -28,7 +28,7 @@ from __future__ import annotations
 import re
 import sqlite3
 
-from server import links, search
+from server import access, links, search
 
 # More than this in one entry is not a session summary. The bound is what keeps a
 # single POST from writing an unbounded number of rows and index documents.
@@ -216,23 +216,23 @@ class LinkRefused(Exception):
         self.status, self.code, self.detail = status, code, detail
 
 
-def create_link(conn: sqlite3.Connection, *, from_id: str, to_id: str, kind: str,
-                rationale: str | None, user_id: int, created_at: str,
+def create_link(conn: sqlite3.Connection, scope: access.Scope, *, from_id: str, to_id: str,
+                kind: str, rationale: str | None, user_id: int, created_at: str,
                 origin: str | None = None) -> int:
     """Store ``from_id <kind> to_id``; the new link's id, or :class:`LinkRefused`.
 
     ``user_id`` is whose credential posted it, ``origin`` who decided it (`ORIGIN_RE`,
     checked by the route's model); neither is part of what makes a link a duplicate.
 
-    Both items are resolved here: 404 when either is unknown (an un-itemized entry has
-    no items). 422 unless both are in the same project, and unless ``from`` belongs to
+    Both items are resolved here, within ``scope``: 404 when either is unknown (an
+    un-itemized entry has no items) or outside it. 422 unless both are in the same project, and unless ``from`` belongs to
     a strictly NEWER entry than ``to`` — ids are monotonic and entries immutable (D7), so
     "newer" is a higher entry id, and requiring it rules out a link inside one entry and
     every cycle (the argument of ``POST /api/links``). 409 when an ACTIVE link already
     joins the pair, with this kind (``duplicate_link``) or the other one
     (``contradictory_link``); a revoked link is history and blocks nothing.
     """
-    found_from, found_to = find_item(conn, from_id), find_item(conn, to_id)
+    found_from, found_to = find_item(conn, scope, from_id), find_item(conn, scope, to_id)
     for public, found in ((from_id, found_from), (to_id, found_to)):
         if found is None:
             raise LinkRefused(404, "item_not_found",
@@ -277,12 +277,13 @@ def create_link(conn: sqlite3.Connection, *, from_id: str, to_id: str, kind: str
     return cur.lastrowid
 
 
-def revoke_link(conn: sqlite3.Connection, link_id: int, *, user_id: int, reason: str,
-                revoked_at: str) -> dict:
+def revoke_link(conn: sqlite3.Connection, scope: access.Scope, link_id: int, *,
+                user_id: int, reason: str, revoked_at: str) -> dict:
     """Mark a link revoked by ``user_id`` with ``reason``; the revocation as served.
 
     The row stays: a revoked link is the record of a correction (#12), and it stops
-    counting towards any status. 404 ``link_not_found``; 409 ``already_revoked``.
+    counting towards any status. 404 ``link_not_found``, also for a link of a project
+    outside ``scope``, whatever its state; 409 ``already_revoked``.
     """
     from server import db  # function-level: server.db imports this module
 
@@ -290,8 +291,12 @@ def revoke_link(conn: sqlite3.Connection, link_id: int, *, user_id: int, reason:
         raise LinkRefused(404, "link_not_found", f"No item link {link_id}")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        row = conn.execute("SELECT revoked_at FROM item_links WHERE id = ?",
-                           (link_id,)).fetchone()
+        # Either end names the link's project: `create_link` joins one project's items.
+        in_scope, params = scope.where("e.project_id")
+        row = conn.execute(
+            "SELECT l.revoked_at FROM item_links l "
+            "JOIN entry_items i ON i.id = l.from_item JOIN entries e ON e.id = i.entry_id "
+            f"WHERE l.id = ? AND {in_scope}", (link_id, *params)).fetchone()
         if row is None:
             raise LinkRefused(404, "link_not_found", f"No item link {link_id}")
         if row[0] is not None:
@@ -317,17 +322,22 @@ def public_id(entry_id: int, ordinal: int) -> str:
     return f"{entry_id}.{ordinal}"
 
 
-def find_item(conn: sqlite3.Connection, public_id: str) -> tuple[int, int] | None:
-    """``(item row id, its project id)`` for ``"<entry>.<ordinal>"``, or ``None``."""
+def find_item(conn: sqlite3.Connection, scope: access.Scope,
+              public_id: str) -> tuple[int, int] | None:
+    """``(item row id, its project id)`` for ``"<entry>.<ordinal>"``, or ``None`` when no
+    project in ``scope`` has it."""
     entry_id, ordinal = (int(part) for part in public_id.split("."))
+    in_scope, params = scope.where("e.project_id")
     row = conn.execute(
         "SELECT i.id, e.project_id FROM entry_items i JOIN entries e ON e.id = i.entry_id "
-        "WHERE i.entry_id = ? AND i.ordinal = ?", (entry_id, ordinal)).fetchone()
+        f"WHERE i.entry_id = ? AND i.ordinal = ? AND {in_scope}",
+        (entry_id, ordinal, *params)).fetchone()
     return (row[0], row[1]) if row is not None else None
 
 
 def items_for_entries(
     conn: sqlite3.Connection,
+    scope: access.Scope,
     project_id: int,
     entry_ids: list[int],
     *,
@@ -335,7 +345,8 @@ def items_for_entries(
     q: str | None = None,
     any_term: bool = False,
 ) -> list[dict]:
-    """Every item of ``entry_ids`` that belongs to ``project_id``, with ``match``.
+    """Every item of ``entry_ids`` that belongs to ``project_id``, with ``match``; none
+    when the project is outside ``scope``.
 
     ALL items come back, not only the matching ones: ``match`` is true when the item
     satisfies every filter given (``item_type`` = its label, ``q`` = an FTS match, which
@@ -349,7 +360,7 @@ def items_for_entries(
 
     Raises :class:`search.InvalidQuery` for a malformed ``q``.
     """
-    rows = _item_rows(conn, project_id, entry_ids)
+    rows = _item_rows(conn, scope, project_id, entry_ids)
     if not rows:
         return []
     snippets = loose = None
@@ -391,8 +402,9 @@ def items_for_entries(
     return out
 
 
-def _item_rows(conn: sqlite3.Connection, project_id: int,
+def _item_rows(conn: sqlite3.Connection, scope: access.Scope, project_id: int,
                entry_ids: list[int]) -> list[sqlite3.Row]:
+    in_scope, params = scope.where("e.project_id")
     rows: list[sqlite3.Row] = []
     cur = conn.cursor()
     cur.row_factory = sqlite3.Row
@@ -403,8 +415,8 @@ def _item_rows(conn: sqlite3.Connection, project_id: int,
             rows.extend(cur.execute(
                 "SELECT i.id, i.entry_id, i.ordinal, i.item_type, i.labelled, i.text_md "
                 "FROM entry_items i JOIN entries e ON e.id = i.entry_id "
-                f"WHERE e.project_id = ? AND i.entry_id IN ({marks})",
-                (project_id, *chunk),
+                f"WHERE e.project_id = ? AND i.entry_id IN ({marks}) AND {in_scope}",
+                (project_id, *chunk, *params),
             ).fetchall())
     finally:
         cur.close()
