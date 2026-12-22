@@ -1,0 +1,399 @@
+"""A failed POST does not cost a second summarizer call (DESIGN.md §4.2, step 9).
+
+Asserted through ``processor.run_once`` with a mock server and a ``claude`` stub that
+counts its runs: a summary whose POST failed is stored under ``undelivered/`` and the next
+pass over the same delta posts it with no model call. When it no longer matches the delta,
+or its marker is gone, it is deleted and never posted.
+
+The stub answers with a DIFFERENT summary on every run (``run 1``, ``run 2``, …), so what
+the server receives says which run produced it.
+"""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from werkzeug.wrappers import Response
+
+from loom import cli, processor
+
+
+class Summarizer:
+    """The ``claude`` stub: one line in ``runs`` per call, then a numbered summary."""
+
+    def __init__(self, env, runs: Path):
+        self._runs = runs
+        path = env.home / "claude_counter.py"
+        path.write_text(
+            f"#!{sys.executable}\nimport pathlib, sys\nsys.stdin.read()\n"
+            f"runs = pathlib.Path({str(runs)!r})\n"
+            "with runs.open('a') as fh:\n    fh.write('run\\n')\n"
+            "n = len(runs.read_text().splitlines())\n"
+            "sys.stdout.write(f'## Context\\nSummary of run {n}.\\n"
+            "## Decisions\\n- Keep ñandú.\\n')\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        self.bin = str(path)
+
+    @property
+    def runs(self) -> int:
+        return len(self._runs.read_text().splitlines()) if self._runs.exists() else 0
+
+
+class Server:
+    """``POST /api/entries``: the scripted statuses first, then 201, or 409 for a
+    ``content_hash`` it holds. ``held`` is what it stored."""
+
+    def __init__(self, env, *statuses: int):
+        self._script = list(statuses)
+        self.held: dict[str, dict] = {}
+        env.register_projects()
+        env.httpserver.expect_request("/api/entries", method="POST").respond_with_handler(
+            self._answer)
+
+    def _answer(self, request):
+        body = request.get_json()
+        if self._script:
+            status = self._script.pop(0)
+        elif body["content_hash"] in self.held:
+            status = 409
+        else:
+            status = 201
+            self.held[body["content_hash"]] = body
+        return Response(json.dumps({"id": len(self.held)}), status=status,
+                        content_type="application/json")
+
+
+@pytest.fixture
+def summarizer(env, tmp_path) -> Summarizer:
+    return Summarizer(env, tmp_path / "summarizer_runs")
+
+
+def _actions(report):
+    return [o.action for o in report.outcomes]
+
+
+def _stored(env) -> list[Path]:
+    """Every file under ``undelivered/``, whatever its name."""
+    return sorted(p for p in (env.home / "undelivered").glob("**/*") if p.is_file())
+
+
+def _log_actions(cfg, session_id: str) -> list[str]:
+    lines = [line.split("\t") for line in cfg.log_file.read_text("utf-8").splitlines()]
+    return [fields[2] for fields in lines if fields[1] == session_id]
+
+
+def test_a_summary_refused_twice_is_delivered_with_one_summarizer_run(env, summarizer):
+    server = Server(env, 503, 503)
+    cfg = env.config(summarizer.bin)
+    marker = env.drop_marker("sess-503")
+
+    first, second = processor.run_once(cfg), processor.run_once(cfg)
+    assert _actions(first) == _actions(second) == ["kept_network_error"]
+    assert "attempts" not in json.loads(marker.read_text())
+    assert env.pointer() == {}
+    third = processor.run_once(cfg)
+
+    print(cfg.log_file.read_text("utf-8"))
+    assert summarizer.runs == 1
+    assert _actions(third) == ["posted"]
+    [entry] = server.held.values()
+    assert entry["content_md"].endswith(
+        "---\n## Context\nSummary of run 1.\n## Decisions\n- Keep ñandú.\n")
+    assert not marker.exists()
+    assert env.pointer()["last_uuid"] == entry["covered_to"]
+
+
+@pytest.mark.parametrize("status, action", [
+    (401, "kept_auth_rejected"), (403, "kept_auth_rejected"),
+    (404, "kept_registry_error"), (422, "error"), (500, "kept_network_error"),
+])
+def test_every_refusal_keeps_its_disposition_and_the_summary(env, summarizer, status, action):
+    server = Server(env, status)
+    cfg = env.config(summarizer.bin)
+    marker = env.drop_marker("sess-refused")
+
+    assert _actions(processor.run_once(cfg)) == [action]
+    assert "attempts" not in json.loads(marker.read_text())
+    assert _actions(processor.run_once(cfg)) == ["posted"]
+
+    assert summarizer.runs == 1
+    assert len(server.held) == 1
+
+
+def test_an_unreachable_server_then_a_duplicate_costs_one_run(env, summarizer):
+    """The registry cache is fresh, the server is down; then it answers 409."""
+    Server(env, 503, 409)
+    processor.run_once(env.config(summarizer.bin))          # fills the cache
+    dead = env.config(summarizer.bin, server_url="http://127.0.0.1:1")
+    env.drop_marker("sess-down")
+
+    assert _actions(processor.run_once(dead)) == ["kept_network_error"]
+    assert len(_stored(env)) == 1
+    live = env.config(summarizer.bin)
+    assert _actions(processor.run_once(live)) == ["kept_network_error"]
+    assert _actions(processor.run_once(live)) == ["duplicate"]
+
+    assert summarizer.runs == 1
+    assert _stored(env) == []
+
+
+def test_a_stored_summary_is_private_and_goes_once_delivered(env, summarizer):
+    Server(env, 503)
+    cfg = env.config(summarizer.bin)
+    env.drop_marker("sess-private")
+
+    processor.run_once(cfg)
+    [path] = _stored(env)
+    [refused] = env.posted_entries()
+    assert path.name == f"{refused['content_hash']}.json"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    processor.run_once(cfg)
+
+    assert _stored(env) == []
+
+
+def test_a_replay_uploads_what_the_first_attempt_uploaded(env, summarizer):
+    Server(env, 503)
+    cfg = env.config(summarizer.bin)
+    cfg.cache_path.write_text(json.dumps({
+        "fetched_at": processor._now_iso(),
+        "projects": [{"id": 1, "canonical_remote": "github.com/org/b",
+                      "store_extracts": True}]}), encoding="utf-8")
+    env.drop_marker("sess-same")
+
+    processor.run_once(cfg)
+    processor.run_once(cfg)
+
+    def undated(body):      # the frontmatter's timestamp is the time of the attempt
+        lines = body["content_md"].splitlines(keepends=True)
+        kept = [line for line in lines if not line.startswith("timestamp: ")]
+        assert len(kept) == len(lines) - 1
+        return {**body, "content_md": "".join(kept)}
+
+    first, second = env.posted_entries()
+    assert first["extract"]
+    assert undated(first) == undated(second)
+
+
+def _grow(env) -> None:
+    with env.transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "user", "uuid": "grown-u",
+                             "message": {"role": "user", "content": "one more"}}) + "\n")
+
+
+def test_a_session_that_grew_is_summarized_again(env, summarizer):
+    server = Server(env, 503)
+    cfg = env.config(summarizer.bin)
+    env.drop_marker("sess-grew")
+    processor.run_once(cfg)
+    [stale] = _stored(env)
+
+    _grow(env)
+    assert _actions(processor.run_once(cfg)) == ["posted"]
+
+    assert summarizer.runs == 2
+    [entry] = server.held.values()
+    assert entry["covered_to"] == "grown-u"
+    assert "Summary of run 2." in entry["content_md"]
+    assert not stale.exists() and _stored(env) == []
+
+
+@pytest.mark.parametrize("change", [{"model": "opus"}, {"prompt_version": "v2"}])
+def test_another_model_or_prompt_version_never_posts_the_stored_summary(
+        env, summarizer, change):
+    server = Server(env, 503, 503)
+    cfg = env.config(summarizer.bin)
+    env.drop_marker("sess-model")
+    processor.run_once(cfg)
+    [stale] = _stored(env)
+
+    data = env.config_json()
+    data["summarizer"].update(change)
+    (env.home / "config.json").write_text(json.dumps(data), encoding="utf-8")
+    cfg = processor.Config.load(env.home)
+    processor.run_once(cfg)
+    assert not stale.exists() and len(_stored(env)) == 1    # replaced, not piled up
+    processor.run_once(cfg)
+
+    assert summarizer.runs == 2
+    [entry] = server.held.values()
+    assert "Summary of run 2." in entry["content_md"]
+
+
+@pytest.mark.parametrize("verdict", ["finding", "crash"])
+def test_a_stored_summary_the_scan_now_rejects_is_quarantined(
+        env, summarizer, monkeypatch, verdict):
+    server = Server(env, 503)
+    cfg = env.config(summarizer.bin)
+    marker = env.drop_marker("sess-rescan")
+    processor.run_once(cfg)
+    assert len(_stored(env)) == 1
+    real_scan = processor.secret_scan.scan
+
+    def stricter(text):
+        if "Summary of run 1." not in text:         # the extract still scans clean
+            return real_scan(text)
+        if verdict == "crash":
+            raise RuntimeError("scanner exploded")
+        return [processor.secret_scan.Finding(kind="new_rule", redacted="…")]
+
+    monkeypatch.setattr(processor.secret_scan, "scan", stricter)
+    assert _actions(processor.run_once(cfg)) == ["quarantined"]
+
+    assert server.held == {} and len(env.posted_entries()) == 1
+    assert len(list((env.home / "quarantine").glob("*.json"))) == 1
+    assert summarizer.runs == 1
+    assert _stored(env) == [] and not marker.exists()
+
+
+def test_a_pass_killed_before_the_post_is_answered_replays_its_summary(env, summarizer):
+    """SIGKILL lands after the store and before any answer: the pass writes nothing more."""
+    server = Server(env)
+    env.httpserver.clear_all_handlers()
+    env.register_projects()
+    child: list[subprocess.Popen] = []
+
+    def kill_then_serve(request):
+        if child[0].poll() is None:
+            os.kill(child[0].pid, signal.SIGKILL)
+            child[0].wait()
+            return Response(status=503)
+        return server._answer(request)
+
+    env.httpserver.expect_request("/api/entries").respond_with_handler(kill_then_serve)
+    cfg = env.config(summarizer.bin)
+    marker = env.drop_marker("sess-killed")
+
+    child.append(subprocess.Popen([sys.executable, "-m", "loom.processor", "--quiet"],
+                                  env={**os.environ, "LOOM_HOME": str(env.home)}))
+    assert child[0].wait(timeout=60) == -signal.SIGKILL
+    assert marker.exists() and env.pointer() == {} and server.held == {}
+    assert len(_stored(env)) == 1
+
+    assert _actions(processor.run_once(cfg)) == ["posted"]
+    assert summarizer.runs == 1
+    assert len(server.held) == 1
+    assert _stored(env) == []
+
+
+def test_a_damaged_stored_file_is_summarized_again(env, summarizer):
+    server = Server(env, 503)
+    cfg = env.config(summarizer.bin)
+    env.drop_marker("sess-damaged")
+    processor.run_once(cfg)
+    [path] = _stored(env)
+    path.write_text(path.read_text("utf-8")[:40], encoding="utf-8")
+
+    assert _actions(processor.run_once(cfg)) == ["posted"]
+
+    assert summarizer.runs == 2
+    assert len(server.held) == 1
+    assert _stored(env) == []
+
+
+def test_a_summary_that_cannot_be_stored_is_posted_anyway(env, summarizer):
+    server = Server(env)
+    cfg = env.config(summarizer.bin)
+    (env.home / "undelivered").write_text("not a directory", encoding="utf-8")
+    env.drop_marker("sess-nodisk")
+
+    assert _actions(processor.run_once(cfg)) == ["posted"]
+
+    assert len(server.held) == 1
+    assert _log_actions(cfg, "sess-nodisk") == ["summary_not_stored", "posted"]
+
+
+@pytest.mark.parametrize("how", ["parked", "deleted", "dropped", "killed-mid-write"])
+def test_no_stored_file_outlives_its_marker(env, summarizer, how):
+    Server(env, 503)
+    cfg = env.config(summarizer.bin)
+    marker = env.drop_marker("sess-gone")
+    processor.run_once(cfg)
+    [path] = _stored(env)
+
+    if how == "parked":
+        (env.home / "failed" / marker.name).write_bytes(marker.read_bytes())
+        marker.unlink()
+    elif how == "deleted":
+        marker.unlink()
+    elif how == "dropped":
+        env.transcript.unlink()
+    else:
+        path.rename(path.with_name(".loom-abc.tmp"))
+        marker.unlink()
+    processor.run_once(cfg)
+
+    assert _stored(env) == []
+    assert summarizer.runs == 1
+
+
+def test_status_and_doctor_count_the_session_once_and_report_no_error_for_the_store(
+        env, summarizer, monkeypatch, capsys):
+    Server(env, 503)
+    cfg = env.config(summarizer.bin)
+    env.drop_marker("sess-status")
+    processor.run_once(cfg)
+    [path] = _stored(env)
+    monkeypatch.setenv("LOOM_HOME", str(env.home))
+
+    def both() -> tuple[str, list[str]]:
+        cli.main(["status"])
+        # The stub answers `--version` with a new number every time: leave that part out.
+        status = capsys.readouterr().out.split("Claude Code version:")[0]
+        cli.main(["doctor"])
+        return status, [line for line in capsys.readouterr().out.splitlines()
+                        if line.lstrip().startswith(("✗", "⚠")) and "Summary of" not in line]
+
+    status, doctor = both()
+    assert "Pending markers (queue/): 1" in status
+    assert "Parked (failed/): 0" in status and "Quarantine (quarantine/): 0" in status
+    path.unlink()
+    path.parent.rmdir()
+    assert both() == (status, doctor)       # the store changes neither report
+
+
+def test_a_delivered_summary_goes_even_if_the_hook_re_marked_the_session(env, summarizer):
+    """The marker written during the POST stays queued for its own pass; the summary that
+    was just delivered does not wait for it."""
+    server = Server(env, 503)
+    cfg = env.config(summarizer.bin)
+    marker = env.drop_marker("sess-remark")
+    processor.run_once(cfg)
+    env.httpserver.clear_all_handlers()
+
+    def re_mark(request):
+        env.drop_marker("sess-remark", marked_at="2026-07-25T00:00:00Z")
+        return server._answer(request)
+
+    env.httpserver.expect_request("/api/entries").respond_with_handler(re_mark)
+    assert _actions(processor.run_once(cfg)) == ["posted"]
+
+    assert marker.exists()
+    assert _stored(env) == []
+
+
+def test_each_session_gets_its_own_stored_summary(env, summarizer, tmp_path):
+    server = Server(env, 503, 503)
+    cfg = env.config(summarizer.bin)
+    other = tmp_path / "other.jsonl"
+    other.write_text(json.dumps({"type": "user", "uuid": "other-u", "message": {
+        "role": "user", "content": "another session"}}) + "\n", encoding="utf-8")
+    env.drop_marker("sess-a", marked_at="2026-07-24T00:00:00Z")
+    env.drop_marker("sess-b", marked_at="2026-07-24T00:00:01Z", transcript=other)
+
+    processor.run_once(cfg)
+    assert len(_stored(env)) == 2
+    assert _actions(processor.run_once(cfg)) == ["posted", "posted"]
+
+    assert summarizer.runs == 2
+    summaries = {e["session_id"]: e["content_md"] for e in server.held.values()}
+    assert "Summary of run 1." in summaries["sess-a"]
+    assert "Summary of run 2." in summaries["sess-b"]

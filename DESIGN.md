@@ -45,7 +45,7 @@ Taken when phase 1 was implemented, in addition to the D-decisions above.
 | P1 | **Processor trigger in the pilot = a "kick" from the hook** (decoupled process via `setsid`, after writing the marker) + a manual `loom process` command. The periodic timer (systemd/cron) moves to phase 2 | On WSL2, systemd/cron may not be enabled and only run while the VM is up. The kick processes seconds after the close without depending on anything; the persistent marker still guarantees retries |
 | P2 | **All the logic lives in a `loom` CLI** (Python, subcommands); the skills only invoke it and present its output | The logic ends up tested in code, not in prompts; the skills are trivial |
 | P3 | Secret scan v1 = **our own regex set** (AWS, `sk-`, `ghp_`, JWT, PEM, `password=`, connection strings, emails). gitleaks integration = phase 2 | Good enough for the pilot; no external dependency |
-| P4 | Retries: a marker accumulates `attempts`; from 3 summarizer failures on it is parked in `~/.loom/failed/` (visible in `loom status`). Network failures do **not** consume attempts (cheap infinite retry) | Distinguish "the server is down" (wait) from "this cannot be processed" (intervention) |
+| P4 | Retries: a marker accumulates `attempts`; from 3 summarizer failures on it is parked in `~/.loom/failed/` (visible in `loom status`). Network failures do **not** consume attempts (cheap infinite retry: the summary is kept and posted again without a model call, §4.2 step 9) | Distinguish "the server is down" (wait) from "this cannot be processed" (intervention) |
 | P5 | Adapter errors (unrecognized JSONL schema) **keep** the marker and flag it `adapter_error` | Retrying does not help until the adapter is fixed, but dropping would lose data. Fail loud (I4) |
 | P6 | Server stack: **Python 3.12 + FastAPI + sqlite3 stdlib** (no ORM), uvicorn. Client: Python 3.12, stdlib + `requests` | Minimal dependencies; a Python team |
 
@@ -55,7 +55,8 @@ Taken when phase 1 was implemented, in addition to the D-decisions above.
   The processor runs from `~/.loom/`. This (together with the remote gate) structurally
   prevents the recursion of "summaries of summaries".
 - **I2 — The pointer only advances after a confirmed push** (or `NO_ENTRY`, or an entry
-  sent to quarantine). If the server is down, the marker stays and is retried.
+  sent to quarantine). If the server is down, the marker stays and is retried; the retry
+  posts the summary the failed POST left on disk, with no model call (§4.2, step 9).
 - **I3 — The LLM never touches network or shell.** Only the processor script talks to the API.
 - **I4 — Fail-closed:** if the secret scan or the extraction fails, nothing leaves
   the machine. Since D16: with no usable gitleaks, capture pauses (no marker is touched);
@@ -236,6 +237,8 @@ For each marker (oldest first):
    Before step 1 of the first marker, the pass checks the scanner (D16): no usable
    gitleaks → the whole pass pauses (`paused_no_scanner`, exit non-zero, no marker touched).
 6. Launch the summarizer (§5), passing it the redacted extract on stdin. `LOOM_SUMMARIZER=1`.
+   Not launched when `undelivered/` holds the summary of this very delta (step 9): that one
+   continues at step 7 as if the model had just answered (log `summary_replayed`).
 7. Output `NO_ENTRY` → advance the pointer, clear the marker, done (this is how
    exploratory sessions avoid generating noise).
 8. Secret scan over the output (gitleaks ∪ regex: AWS keys, `sk-`, JWT, PEM blocks,
@@ -247,6 +250,18 @@ For each marker (oldest first):
    when the project's listing says `store_extracts: true`. `201` or `409` (duplicate) →
    advance the pointer (to the EOF as of the extraction), clear the marker. Network
    error/5xx → leave the marker (backoff, next cron run).
+   **The summary is stored before the POST**, in `~/.loom/undelivered/<content_hash>.json`
+   (directory 0700, file 0600): the summary, its session, range, model and prompt version —
+   what a retry cannot rebuild without a model call, and never the payload, which every
+   attempt builds from the transcript. The `content_hash` is computed before step 6, so the
+   next pass finds the summary only for the same delta, model and prompt version; it goes
+   through steps 7–9 again, the step 8 scan included (a finding or a failed scan
+   quarantines it). A stored summary of the session with any other `content_hash` is
+   deleted, never posted. It is also deleted when its marker is resolved (`201`, `409`,
+   quarantine, any drop), and at the end of the pass when no marker in the queue waits on
+   it (parked, removed by hand). A summary that cannot be written is logged
+   (`summary_not_stored`) and posted anyway; an unreadable one is summarized again. No
+   disposition, attempts counter or parking rule depends on it.
 10. (D23) After the last marker, once the pass has released its lock: every entry the
     pass stored (`201`) is spooled for the installed client plugins and, unless another
     pass is already running them (`plugins.lock`, never waited for), handed to each one,
@@ -275,7 +290,7 @@ quarantine and `failed/` per P4/P5 (§1).
 | output == `NO_ENTRY` | advance the pointer, clear the marker, **no** POST | log INFO |
 | secret detected | entry → `quarantine/`, advance the pointer, no POST | `loom status` + `loom push-quarantine` |
 | POST 201 or 409 | advance the pointer, clear the marker | — |
-| POST 5xx / network | keep the marker (no attempts) | `loom status` |
+| POST 5xx / network | keep the marker (no attempts); the next pass posts the stored summary, no model call (step 9) | `loom status` |
 | POST 404 (project deleted on the server) | keep the marker, `registry_error` | `loom status` |
 | marker file is not a JSON object (durable corruption) | move it to `failed/` unread | `loom status` |
 | `_process_marker` raised (bug or environment) | keep the marker, `attempts+1`, flag `pipeline_error`; ≥3 → move to `failed/` | `loom status` |

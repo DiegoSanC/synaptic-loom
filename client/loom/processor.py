@@ -4,7 +4,8 @@ Walks the markers in ``queue/`` (oldest first) and applies, to each one, the 9-s
 pipeline: transcript exists → remote gate → registry cache → delta from the pointer →
 pre-summary redaction (step 5b, D16) → summarizer (subprocess with no tools) →
 fail-closed secret scan → ``POST /api/entries``. A pass with no usable gitleaks stops
-before the first marker (D16: capture pauses, nothing is touched).
+before the first marker (D16: capture pauses, nothing is touched). A summary whose POST
+fails is kept (``undelivered``) and the next pass posts it without the summarizer.
 The pointer (``state.json``) advances **only** after a confirmed push, ``NO_ENTRY`` or
 quarantine (I2/I6). A ``flock`` on ``lock`` serializes concurrent runs.
 
@@ -34,7 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-from loom import auth, okf, plugins, projects_local, scan_engine, secret_scan, sweep
+from loom import (auth, okf, plugins, projects_local, scan_engine, secret_scan, sweep,
+                  undelivered)
 from loom.api_client import ApiClient, AuthRejected, ServerUnreachable
 from loom.config import CAPTURE_MODE_OPT_IN, Config
 from loom.normalize import normalize
@@ -986,8 +988,8 @@ def _find_lines(content: str, text: str, start: int) -> int:
 
 # The most items the server stores for one entry (`server/items.MAX_ITEMS`; the client
 # cannot import it — separate packages, the ITEM_TYPES discipline). Over it the server
-# answers 422, which this processor keeps as `error` and would re-summarize on every
-# pass forever; `postable_items` sends such an entry un-itemized instead.
+# answers 422, which this processor keeps as `error` and would post again, refused again,
+# on every pass forever; `postable_items` sends such an entry un-itemized instead.
 MAX_POSTED_ITEMS = 50
 
 
@@ -1136,7 +1138,7 @@ def _log_label_fallbacks(cfg: Config, session_id: str, count: int) -> None:
 
     Emitted at the terminal disposition — posted, duplicate, quarantined — and never
     at parse time. The parse runs once per PASS, but a marker that cannot be delivered
-    (server down, 5xx) is kept and re-summarized on the next pass, so logging where
+    (server down, 5xx) is kept and parsed again on the next pass, so logging where
     the count is computed makes one entry with two fallbacks report `count=2` once per
     retry. ``loom status`` sums these, so an outage would render as model drift: the
     operator's one indicator for "the summarizer stopped following the grammar" would
@@ -1189,7 +1191,8 @@ def _clear_failed_tombstone(cfg: Config, session_id: str) -> None:
 
 def _resolve_marker(cfg: Config, marker_path: Path, identity: tuple | None,
                     session_id: str) -> None:
-    """A successful disposition: the marker goes, and so does any stale tombstone.
+    """A successful disposition: the marker goes, and so do any stale tombstone and any
+    stored summary of the session.
 
     Every ending in :func:`_process_marker` that is not an error goes through here —
     posted, duplicate, no_entry, quarantined and each of the legitimate drops — so
@@ -1198,6 +1201,7 @@ def _resolve_marker(cfg: Config, marker_path: Path, identity: tuple | None,
     """
     _drop_marker(marker_path, identity)
     _clear_failed_tombstone(cfg, session_id)
+    undelivered.discard(cfg, session_id)
 
 
 def _marker_is_still_ours(marker_path: Path, identity: tuple | None) -> bool:
@@ -1424,21 +1428,35 @@ def _process_marker(
     if summarizer_input is None:
         return
 
-    # Step 6: summarizer.
-    try:
-        cp = _run_summarizer(cfg, summarizer_input)
-    except subprocess.TimeoutExpired:
-        _handle_summarizer_failure(cfg, report, marker, marker_path, session_id,
-                                   "timeout", identity)
-        return
-    if cp.returncode != 0:
-        _handle_summarizer_failure(
-            cfg, report, marker, marker_path, session_id, f"exit={cp.returncode}",
-            identity,
-        )
-        return
+    covered_from = prev_uuid
+    covered_to = delta.new_last_uuid
+    content_hash = compute_content_hash(
+        covered_from, covered_to, cfg.prompt_version, cfg.model, delta_text
+    )
 
-    summary = cp.stdout
+    # Step 6: summarizer — unless an earlier pass summarized this very delta and its POST
+    # failed. That summary is the only thing reused: everything below, the step 8 scan
+    # included, treats it as if the model had just answered. One made from another delta
+    # of this session (it grew, or the model or the prompt version changed) is deleted.
+    undelivered.discard(cfg, session_id, keep=content_hash)
+    summary = undelivered.load(cfg, content_hash)
+    replayed = summary is not None
+    if summary is None:
+        try:
+            cp = _run_summarizer(cfg, summarizer_input)
+        except subprocess.TimeoutExpired:
+            _handle_summarizer_failure(cfg, report, marker, marker_path, session_id,
+                                       "timeout", identity)
+            return
+        if cp.returncode != 0:
+            _handle_summarizer_failure(
+                cfg, report, marker, marker_path, session_id, f"exit={cp.returncode}",
+                identity,
+            )
+            return
+        summary = cp.stdout
+    else:
+        _log(cfg, session_id, "summary_replayed", "no summarizer call")
 
     # Step 7: NO_ENTRY → advance the pointer, drop, no POST.
     if summary.strip() == NO_ENTRY:
@@ -1465,11 +1483,7 @@ def _process_marker(
     label_fallbacks = sum(not item.labelled for item in items)
 
     # The payload that would be uploaded (also what gets quarantined on a secret).
-    covered_from = prev_uuid
-    covered_to = delta.new_last_uuid
-    content_hash = compute_content_hash(
-        covered_from, covered_to, cfg.prompt_version, cfg.model, delta_text
-    )
+    #
     # D7: the entry travels as a self-contained OKF concept — the frontmatter (provenance,
     # status, sources) is prepended by the processor from deterministic data, not the LLM.
     content_md = okf.wrap_entry(
@@ -1526,6 +1540,16 @@ def _process_marker(
     extract = cap_extract(summarizer_input) if stores_extract else ""
     if stores_extract:
         payload = {**payload, "extract": extract}
+    # From here on only the POST can fail, and the summary is what a retry cannot rebuild
+    # without the model. Best-effort: a disk that refuses it costs a model call on that
+    # retry, never this POST.
+    if not replayed:
+        try:
+            undelivered.store(cfg, content_hash=content_hash, session_id=session_id,
+                              covered_from=covered_from, covered_to=covered_to,
+                              summary=summary)
+        except (OSError, ValueError) as exc:
+            _log(cfg, session_id, "summary_not_stored", type(exc).__name__)
     try:
         resp = api.post_entry(payload)
     except ServerUnreachable:
@@ -1895,6 +1919,18 @@ def _plugin_names(cfg: Config) -> list[str] | None:
         return None
 
 
+def _prune_undelivered(cfg: Config) -> None:
+    """Delete the stored summaries no marker in the queue waits on: its marker was parked
+    or deleted by hand. Total — a queue that cannot be read prunes nothing."""
+    try:
+        pending = set()
+        for path in _iter_markers(cfg):
+            pending |= {path.stem, str((_read_marker(path) or {}).get("session_id"))}
+        undelivered.prune(cfg, pending)
+    except Exception as exc:  # noqa: BLE001 — cleanup never fails a settled pass.
+        _log(cfg, "undelivered", "undelivered_not_pruned", type(exc).__name__)
+
+
 def run_once(cfg: Config) -> RunReport:
     """Processes every pending marker once. Serialized by ``flock``.
 
@@ -1953,6 +1989,8 @@ def run_once(cfg: Config) -> RunReport:
                 _process_marker(cfg, api, registry, state, report, marker_path)
             except Exception as exc:  # noqa: BLE001 — isolate the marker, don't abort the run.
                 _handle_pipeline_failure(cfg, report, marker_path, exc, identity)
+
+        _prune_undelivered(cfg)
 
     finally:
         try:

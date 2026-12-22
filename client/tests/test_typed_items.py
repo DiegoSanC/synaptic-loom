@@ -718,7 +718,7 @@ def test_an_unlabelled_capture_sends_no_items_key(tmp_path):
 
 def test_a_summary_with_more_items_than_the_server_stores_posts_un_itemized(tmp_path):
     """The server refuses more than 50 items with a 422, which the processor keeps as
-    `error` and re-summarizes on every pass, forever. Over the bound the entry travels
+    `error` and posts again on every pass, forever. Over the bound the entry travels
     WITHOUT items — typed, and read whole like any pre-D13 entry — instead."""
     summary = _decisions(*(f"- [fact] **Finding {n}** — x." for n in range(51)))
     cfg, marker_path, state = _pipeline(tmp_path, summary)
