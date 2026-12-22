@@ -25,7 +25,7 @@ behind them, extracted automatically from the author's Claude Code sessions.
 | D10 | The agent learns that Loom exists from **one user-level instruction** (`~/.claude/CLAUDE.md`, installed by `install.sh` with consent, between markers): run `loom check` once at the start of a task and act on its five answers (`not_registered`, `registered_undecided`, `enabled`, `disabled`, `unknown`) (2026-09-22) | A rule in each project's `CLAUDE.md`; a per-repo `CLAUDE.local.md`; ambient SessionStart injection | The check is **local** (registry cache, the remote is never sent) and **silent** in every repo that is not registered, so nothing announces Loom inside a repository and nothing leaves the machine from a private one. It transports no Loom content and can only ask a question, so it is not the ambient injection the pilot scope keeps out of the pilot; it is written down because it is close. Refreshes a stale cache with a 2 s budget, then answers from the stale cache. **Amended 2026-10-01 (owner):** in an `enabled` repo, a task that decided something closes with a short recap in the conversation (decision and alternative dropped, standing rule, pending work and owner, findings), so the summarizer reads the final state in one place; it may carry only what the user said or confirmed, never a reason they did not give, and is skipped when nothing was decided |
 | D11 | Summarizer **v3** (`prompts/summarizer_v3.md`) records the **final state** of a session: a reversed choice is one item whose rationale names the discarded option, no per-item `Status:`, **all** pending work is `[task]` (`## Open questions` only for undecided questions), `[decision]` only for a choice among alternatives (else `[fact]`), headings/labels/`NO_ENTRY` in literal English. A fresh `loom enroll` writes `v3`; `Config()`'s default stays `v2` (2026-09-23) | Keeping v2, whose in-session status, `## Open items` and "if unsure, `[decision]`" rule make a dropped decision look current, leave pending work untyped and file everything else as a decision | Capture is permanent (D7), reading is not: the grammar has to be right before the pilot's entries exist. Same four labels, same section, same fallback, so every reader and the frozen label grammar keep working. Measured by `test/prompt_eval/`, frozen by goal wave `o` |
 | D12 | The **served** status of an entry (derived from `entry_links`, `current\|superseded\|duplicate`) is authoritative; the OKF frontmatter's `status: current` is the literal stored at capture and is never rewritten (D7). A reader that prints an entry whole overlays it — `status: superseded (by #N)` — rather than trusting the stored line (2026-09-23; applied by `loom log` in slice D of the 2026-09-23 plan) | Rewriting `content_md` when a link lands; dropping the field | Entries are immutable, and the status is a statement about the entry made later by someone else. Nothing reads the frontmatter field today, so the rule costs nothing now and keeps a future reader from trusting a stale literal |
-| D13 | **Addressable items.** An item is one top-level `## Decisions` bullet (with its continuation lines, verbatim) of an entry captured under a labelled prompt version; its public id is `<entry_id>.<ordinal>` (`17.2`). The **client** splits (`processor.split_items`, the grammar's owner) and posts `items` with the entry; the server stores them in the entry's transaction after checking each `text_md` is a **substring of `content_md`**, never parsing markdown. Reading stays entry-first; `GET /api/projects/{id}/items` serves a page's items. Item links (actor, revocation) and item-grained feedback build on it (2026-09-23) | Per-entry labels, links and feedback only, deferring #9/#12 until pilot evidence | Item rows can be re-derived later from an entry's immutable text; per-entry feedback and curation links cannot be re-assigned to an item without ambiguity. The deadline is therefore the first feedback row and the first curation link, and the hosted corpus had 6 entries, 0 links and 0 feedback. Additive only: `entries`, `entry_item_types`, `entry_links` and `/entries` are untouched. Frozen by goal wave `p` |
+| D13 | **Addressable items.** An item is one top-level `## Decisions` bullet (with its continuation lines, verbatim) of an entry captured under a labelled prompt version; its public id is `<entry_id>.<ordinal>` (`17.2`). The **client** splits (`processor.split_items`, the grammar's owner) and posts `items` with the entry; the server stores them in the entry's transaction after checking each `text_md` is a **substring of `content_md`**, never parsing markdown. Reading stays entry-first; `GET /api/projects/{id}/items` serves a page's items. Item links (actor, revocation) and item-grained feedback build on it (2026-09-23). **Amended 2026-12-22 (owner):** an item link also records its `origin`, who decided it — a person or a model (§6.2) — because the actor is only whose credential posted it, and an old link cannot be classified later | Per-entry labels, links and feedback only, deferring #9/#12 until pilot evidence | Item rows can be re-derived later from an entry's immutable text; per-entry feedback and curation links cannot be re-assigned to an item without ambiguity. The deadline is therefore the first feedback row and the first curation link, and the hosted corpus had 6 entries, 0 links and 0 feedback. Additive only: `entries`, `entry_item_types`, `entry_links` and `/entries` are untouched. Frozen by goal wave `p` |
 | D14 | **A read-only web UI** served by the API process under `/ui`, **entered with `loom ui`**: the CLI trades its bearer for a single-use, 120 s login code (`POST /api/ui-login`) and opens `/ui/login#code=…`; the page exchanges the code for a **server-side browser session** (`ui_sessions`, 7 days renewed as it is used — amended 2026-10-20 (owner), it was 12 h — never outliving the device token that asked for it, dead on the user's `deactivate` or the device's `revokedevice`) carried by an `HttpOnly; Secure; SameSite=Strict; Path=/ui` cookie. The cookie is honoured only on `GET` under `/ui`, and `/api/*` stays bearer-only. Pages show the **served** status (D12), never write a `recall_events` row, and **name the person behind each item-level feedback row**; aggregate views stay person-free. Owner decision of 2026-09-29: the UI is pilot work, not post-verdict work. **Amended 2026-10-19 (D20):** the session `loom ui` opens also writes, within its user's role, through the POST-only routes §6.4 lists and no other, so the cookie is honoured on `GET` under `/ui` and on `POST` to those routes only; what the UI issues (setup codes, invitations) has its revocation rebuilt (the issuer cascade, §6.4), not inherited | Paste-token login (the Q-3.3 candidate); GitHub OAuth; an identity proxy in front of Fly; one shared basic-auth password; the OKF static viewer as the read frontend (§6.3) | The device token never leaves its machine (#20), so the invitation list is already the enrolment list and revocation is inherited, not rebuilt; the secret that reaches the browser is short-lived and single-use, the rule of #20. Cookie-on-GET-only makes read-only structural and keeps the browser off the API's write routes (D20: structural outside the listed POST routes, which the gate alone lets through, and those add an `Origin` check and a CSRF token to `SameSite=Strict`). The OKF viewer would render the frontmatter's `status: current`, which D12 says is never rewritten. Named feedback lets the curator tell which developer's agent consumed stale knowledge; recall counts measure agents and the CLI, not people browsing |
 | D15 | Summarizer **v4** (`prompts/summarizer_v4.md`) is v3 (D11) with every word of the entry in **English**, whatever the session's language: prose, rationale and evidence, a quote from a non-English session translated and kept in quotation marks; file names, commits, identifiers, ticket ids and code stay as written. Only rules 4 and 9 differ from v3 (`client/tests/unit/test_prompt_v4.py` pins the diff). A fresh `loom enroll` writes `v4` (owner decision of 2026-10-01) | v3's rule 9, prose in the session's language, so that nothing is lost in a translation | The logbook is read by keyword (`/loom --grep`, FTS5): an entry in the language of its session is invisible to a teammate who searches in another, and the team's working language is English. Measured on 2026-10-01: v3 even wrote Spanish prose for an all-English session in 3 of 15 runs; v4 passed all 30 (`test/prompt_eval/RESULTS.md`). The cost — a quote is no longer verbatim — is accepted; the transcript keeps the original. Entries captured before stay as they are (D7); a project's can be re-summarized under v4 and the new entries **supersede** the old ones (D12) |
 | D16 | **gitleaks is mandatory for capture, and the extract is redacted before the summarizer reads it** (owner decision of 2026-10-15). (1) Every production scan — pre-summary redaction (§4.2 step 5b), step 8, `push-quarantine`, `curate`'s rationales and digest — is gitleaks ∪ the regex set; there is no fallback to the regex set alone. `scanner.engine` defaults to `gitleaks`; `auto` is read as a legacy alias of it; `regex` is no longer accepted. gitleaks is resolved at `$LOOM_HOME/bin/gitleaks` first, then on `PATH`. (2) A `loom process` pass that cannot resolve gitleaks, cannot run `gitleaks version`, or finds an engine value capture does not accept, **pauses**: it touches no marker (no attempt counted, nothing summarized or posted), logs one `paused_no_scanner`, exits non-zero; `loom status` says capture is paused and why, `loom doctor`'s scanner row is a ✗. A version other than the pin stays a ⚠. `push-quarantine` and `curate` refuse. (3) Step 5b replaces every occurrence of every detected value in the extract by `[REDACTED:<kind>]`, longest first, then re-scans; anything left, or a scan error, means the summarizer is not run (bounded attempts, then `failed/`). `content_hash` is still computed over the RAW extract. (4) `install.sh` downloads gitleaks 8.30.1 from the official release, verifies it against sha256 values pinned in the script (no env var or flag skips that), and installs it to `$LOOM_HOME/bin` without sudo; `init`/`enroll`/`install.sh` write `scanner = gitleaks / 8.30.1` | Keeping `auto` with its silent regex fallback, and relying on prompt rule 5 plus the exact-pattern step-8 scan to keep secrets out of the summary | An audit found that with the default `auto` and no gitleaks binary — which the installer did not install — the scan silently ran the eight regex families, which miss `DB_PASSWORD=…`, `sk_live_`, `xoxb-`, `github_pat_`, `AIza…` and `API_KEY=…`; and that the extract reached the summarizer LLM unredacted, so a credential's absence from the summary depended on the model obeying a prompt rule. Entries are permanent (D7): a missing scanner must stop capture, not weaken it, and pausing (rather than quarantining marker by marker) loses nothing — the markers wait. Redacting before the model reads the text makes the invariant *the summarizer never receives text in which the scanner finds a secret* structural; step 8 stays as defense in depth. Hashing the raw extract keeps I6 dedupe unchanged for ranges captured before D16 and independent of the gitleaks version. Known gap: gitleaks 8.30.1's default rules catch a bearer token only inside a `curl` command, not a bare `Authorization: Bearer …` line |
@@ -243,7 +243,8 @@ For each marker (oldest first):
    by D16 and kept as defense in depth behind step 5b. Positive → entry goes to
    `~/.loom/quarantine/`, advance the pointer, do **not** upload; `loom push-quarantine`
    lets you review/redact it and upload it by hand.
-9. `POST /api/entries` with `content_hash`, and (D22) the redacted extract of step 5b
+9. `POST /api/entries` with `content_hash`, the `occurred_at` of the last message covered
+   when the transcript dates it (§6.2), and (D22) the redacted extract of step 5b
    when the project's listing says `store_extracts: true`. `201` or `409` (duplicate) →
    advance the pointer (to the EOF as of the extraction), clear the marker. Network
    error/5xx → leave the marker (backoff, next cron run).
@@ -442,6 +443,22 @@ the 2026-09-23 plan, below); and (D22) `entry_extracts` with the `projects.store
 column (`server/extracts.py`: the redacted extract of an entry, zlib-compressed, never
 indexed).
 
+Two nullable columns record facts that cannot be recovered later (owner decision of
+2026-12-22). They follow §6.4's migration rule with no backfill, so an older row stays
+`NULL`:
+
+| Column | Definition | Meaning |
+|---|---|---|
+| `entries.occurred_at` | `TEXT` | UTC time of the last transcript message the entry covers, in `created_at`'s form (`2026-07-24T12:20:15Z`). `NULL` = unknown. `created_at` stays the time the entry **arrived** |
+| `item_links.origin` | `TEXT` | Who decided the link (format in §6.2). `NULL` = from before the column, or not stated by the client. `created_by` stays whose credential posted it |
+
+**What the server stores about a session**, besides the entry's text, items and extract:
+its author, its `session_id`, the message uuids of the covered range, the model and prompt
+version, when the entry arrived and, with `occurred_at`, **the exact time, to the second,
+at which the covered part of the session ended**. Any team bearer reads it with the entry.
+Arrival only approximated it: an entry captured late no longer hides when its author was
+working.
+
 ### 6.2 API
 
 | Method | Route | Purpose |
@@ -449,12 +466,12 @@ indexed).
 | POST | `/api/projects` | Register a project (by remote or by path). `409` if it already exists → "already registered" message |
 | GET | `/api/projects?remote=<norm>` | Duplicate check / resolution |
 | GET | `/api/projects` | Listing (gate cache on the clients) |
-| POST | `/api/entries` | Upload an entry. `409` if `content_hash` is a duplicate (idempotency). Optional `items` (D13, below) and `extract` (D22) |
+| POST | `/api/entries` | Upload an entry. `409` if `content_hash` is a duplicate (idempotency). Optional `items` (D13, below), `extract` (D22) and `occurred_at` (below) |
 | GET | `/api/entries/{id}/extract` | The entry's redacted extract (D22): `200 {entry_id, extract, chars}` · `404 extract_not_found` (unknown entry, or stored without one) |
 | GET | `/api/projects/{id}/items?entry_ids=<csv ≤ 500>[&type=][&q=][&fallback=any_term]` | The items of the listed entries of this project (D13, below; `fallback`: RT.1.4) |
 | GET | `/api/projects/{id}/entries?since=&limit=[&type=][&q=][&fallback=any_term]` | Project logbook (consumption; `q`: RT.1.2, `fallback`: RT.1.4). With `X-Loom-Source: skill\|cli` on the request, one `recall_events` row is recorded (decision of 2026-09-22 below) |
 | POST | `/api/feedback` | `{project_id, item: "<entry>.<n>", verdict, note}` → `201 {id}` · `409 duplicate_feedback` · `404 item_not_found` · `422` (item of another project, verdict outside `useful\|not_applicable\|stale`, a note that is not one line) — slice F, below |
-| POST | `/api/item-links` | `{from: "<e>.<n>", to: "<e>.<n>", kind, rationale?}` → `201 {id}` · `404 item_not_found` · `422` (another project, the same entry, `from` not in a newer entry) · `409 duplicate_link` / `contradictory_link` among active links — slice E, below |
+| POST | `/api/item-links` | `{from: "<e>.<n>", to: "<e>.<n>", kind, rationale?, origin?}` → `201 {id}` · `404 item_not_found` · `422` (another project, the same entry, `from` not in a newer entry, a malformed `origin`) · `409 duplicate_link` / `contradictory_link` among active links — slice E, below |
 | POST | `/api/item-links/{id}/revoke` | `{reason}` (one line) → `200` · `409 already_revoked` · `404 link_not_found` — slice E, below |
 | GET | `/api/stats?since=<ISO>` | Team totals: recalls by source, feedback by verdict, the ten items the most people found useful. No per-person field — slice F, below |
 | POST | `/api/paths` | Associate a local path with a project (fallback / discovery) — **phase 3**; in phase 1 the path fallback goes through `POST /api/projects` (request and response shapes below) |
@@ -467,6 +484,21 @@ indexed).
 | GET | `/ui/join` | **Anonymous.** The static page an invitation link opens (D19): install steps and "paste this whole link into `loom enroll`". No script, no form; it never receives, redeems, looks up or renders a code |
 | GET | `/ui/…` | The web UI (§6.3): server-rendered pages, `GET`/`HEAD`, the session cookie only; `/ui/machines` and, for admins, `/ui/admin/users` are listed in §6.4 |
 | POST | `/ui/…` | The web UI's writes (D20, §6.4): sign-out, *My machines* (setup code, revoke) and the admins' *Users* (invite, deactivate, role). Only the routes §6.4 lists, each behind its `Origin`, CSRF and session-kind checks; any other `POST` under `/ui` than these and `/ui/session` is `405` |
+
+**Session time — owner decision of 2026-12-22.** `POST /api/entries` accepts an optional
+`occurred_at`, the time of the last transcript message the entry covers (the one
+`covered_to` names). The server takes a UTC ISO-8601 timestamp,
+`YYYY-MM-DDTHH:MM:SS[.fraction]` ending in `Z` or `+00:00`, and drops the fraction. Any
+other value is a `422 validation_error` and stores nothing. A value later than the entry's
+`created_at` is stored as `created_at`: a client clock that runs ahead cannot date a
+session after its arrival. It is no part of `content_hash`, so a re-POST is still a `409`
+and the first value stands (I6). The client omits the field when that message has no usable
+timestamp; it never takes the time of an earlier message. A digest covers entries, not
+messages, and carries none. `GET /api/projects/{id}/entries` returns `occurred_at` on the
+entries where it is known, with and without `q`; the others keep the keys they always had.
+It changes no order and no rule: listings stay in `created_at` order, `since` filters by
+arrival, and the newer of two entries is the one with the higher id. A server from before
+the field ignores it, and a client from before it posts entries whose time is unknown.
 
 **Items — owner decision of 2026-09-23 (D13).** `POST /api/entries` accepts an optional
 `items: [{item_type, labelled, text_md}]` in document order, added the way `item_types`
@@ -517,7 +549,19 @@ entry has no items), `from` must belong to a strictly newer entry (`422`: no lin
 one entry, no cycle — the rule of `/api/links`), and an ACTIVE link on the pair answers
 `409 duplicate_link` or `409 contradictory_link`, checked under `BEGIN IMMEDIATE`. The
 author is the caller (`created_by`, served by name in `links_in`/`links_out` — a
-correction shows who made it, #12). `POST /api/item-links/{id}/revoke {reason}` takes a
+correction shows who made it, #12). The optional `origin` says who **decided** it, which
+`created_by` cannot: `manual` for a link a person asserts, else
+`<decider>:<prompt version>:<model>`, at most 194 ASCII characters. The decider is 1–32 of
+`a-z 0-9 -`, does not start with `-` and is not `manual`; the prompt version is 1–32 of
+`A-Z a-z 0-9 . _ -` and starts with a letter or digit; the model, last because a model id
+may hold colons, is 1–128 of `A-Z a-z 0-9 . _ : / @ [ ] -`. Any other value is a `422`.
+`loom curate` sends `loom-curate:<CURATION_PROMPT_VERSION>:<model>` (e.g.
+`loom-curate:curate-v1:sonnet`) with every item link, a character its configured model has
+outside that set becoming `_`; the intent log keeps the value, so a replay names the model
+that judged. No `loom` command asserts a link by hand; a person who posts one sends
+`manual`. `links_in`/`links_out` serve `origin`, `null` when it was not stated; a server
+from before the field ignores it. It is no part of a link's identity: a second decider's
+link on a linked pair is still a `409`. `POST /api/item-links/{id}/revoke {reason}` takes a
 link back: the row stays with `revoked_at`, `revoked_by` (the caller) and the reason, it
 stops counting, and the same link may be asserted again. An item link changes the status
 of ONE item: entries keep a status derived from `entry_links` only, and `/api/links` is
@@ -763,6 +807,7 @@ Each project is `{"id", "canonical_remote", "name", "created_by", "created_at",
  "covered_from": "msg-uuid-a", "covered_to": "msg-uuid-b",
  "content_md": "## Context…", "content_hash": "sha256-hex",
  "model": "sonnet", "prompt_version": "v1",
+ "occurred_at": "2026-07-24T12:20:15Z",   // optional: UTC time of the message covered_to names
  "extract": "[user]: …"}          // optional (D22), at most 501 000 characters
 // 201 {"id": 42, "extract_stored": true}   // false: none sent, or the project is off
 // 409 duplicate_entry   // 404 project_not_found   // 422 validation
@@ -772,7 +817,8 @@ Each project is `{"id", "canonical_remote", "name", "created_by", "created_at",
 ```json
 {"entries": [{"id": 42, "author": "dev2", "session_id": "…",
               "created_at": "…", "covered_from": "…", "covered_to": "…",
-              "content_md": "…"}],
+              "content_md": "…",
+              "occurred_at": "…"}],     // only when known
  "has_more": false}          // created_at DESC order
 ```
 Optional request header `X-Loom-Source: skill|cli` (decision of 2026-09-22, DESIGN
