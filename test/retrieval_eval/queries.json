@@ -121,5 +121,22 @@
   {"id": "r4", "category": "error", "need": "API calls start failing with 429",
    "terms": "429 Too Many Requests", "relevant": ["e23.2"]},
   {"id": "r5", "category": "error", "need": "The browser blocks a script on an admin page",
-   "terms": "Refused to execute inline script because it violates the Content Security Policy", "relevant": ["e12.2"]}
+   "terms": "Refused to execute inline script because it violates the Content Security Policy", "relevant": ["e12.2"]},
+
+  {"id": "n1", "category": "no-answer", "need": "How do we switch a feature on for some customers only?",
+   "terms": "feature flags", "relevant": []},
+  {"id": "n2", "category": "no-answer", "need": "Is there a mobile app?",
+   "terms": "mobile app", "relevant": []},
+  {"id": "n3", "category": "no-answer", "need": "Is there a GraphQL API?",
+   "terms": "GraphQL API", "relevant": []},
+  {"id": "n4", "category": "no-answer", "need": "How does an admin reset a forgotten password?",
+   "terms": "password reset email", "relevant": []},
+  {"id": "n5", "category": "no-answer", "need": "Which payment provider charges the cards?",
+   "terms": "payment provider", "relevant": []},
+  {"id": "n6", "category": "no-answer", "need": "How long are the application logs kept?",
+   "terms": "log retention", "relevant": []},
+  {"id": "n7", "category": "no-answer", "need": "Which Python version does the service run on?",
+   "terms": "Python version", "relevant": []},
+  {"id": "n8", "category": "no-answer", "need": "Which accounting tool are we moving to?",
+   "terms": "accounting tool", "relevant": []}
 ]

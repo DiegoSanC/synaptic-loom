@@ -44,11 +44,16 @@ frontmatter, Context and items — so `to`, `from` and `status` are in every ent
 - ``durable``    ``distractors`` are NEWER items that mention the same words in passing
                  while the older relevant item still holds — what a boost for newer
                  entries costs;
-- ``error``      a literal error message; the relevant item paraphrases it.
+- ``error``      a literal error message; the relevant item paraphrases it;
+- ``no-answer``  the logbook does not answer the need, so no item is relevant and the
+                 correct result is nothing. The terms may share words with the corpus, even
+                 all of them with one item (``Python version``: an item says the CI cache is
+                 keyed on it, none says which it is). That the corpus holds no answer is
+                 judged by hand; the check is only that the query names no item.
 
 Only the current item counts as relevant: an item another one has replaced never does.
 
-Scores, per category and over all queries: ``recall@5`` (the share of a query's relevant
+Scores, per category and over all queries that have an answer: ``recall@5`` (the share of a query's relevant
 items among the first five shown), ``MRR`` (the mean of 1 / the position of the first
 relevant item shown, 0 when none is — what the budget cut off was not shown),
 ``empty`` (the share of queries shown no item), ``hidden`` (the share where entries
@@ -56,6 +61,14 @@ matched but none of their items did, so ``loom log`` printed its "no item … an
 search" note instead — a subset of ``empty``) and ``wrong`` (the share shown items, none
 of them relevant: the reader is pointed at the wrong decisions, which a search that
 loosens its matching trades for fewer empty answers).
+
+A ``no-answer`` query has no recall or rank, so it is in none of those rows. Its rule is
+"empty is correct", and its one score is the share of these queries shown an item among
+the first five. It is reported for both ways the server answers a search (RT.1.4):
+``any-term fallback``, which is the command above as it stands, and ``strict``, the same
+command with ``fallback=any_term`` taken off its requests, which the server then answers
+only with what holds every word. The difference between the two is what the fallback costs
+on a question the logbook cannot answer.
 
 Unlike ``test/prompt_eval/`` it spends no model calls and is deterministic, so the suite
 runs it: ``server/tests/test_retrieval_eval.py`` checks that ``RESULTS.md`` is what the
@@ -95,6 +108,8 @@ RESULTS = HERE / "RESULTS.md"
 
 # The closed set a query may name, in the order RESULTS.md reports them.
 CATEGORIES = ("exact", "morphology", "split", "extra", "synonym", "stale", "durable", "error")
+# Its queries have no relevant item: scored by "empty is correct", in a table of their own.
+NO_ANSWER = "no-answer"
 K = 5
 # "A form of": two words sharing their first STEM_PREFIX letters (see the docstring).
 STEM_PREFIX = 4
@@ -155,10 +170,19 @@ class Outcome:
 
 
 @dataclass(frozen=True)
+class NoAnswer:
+    """What a ``no-answer`` query was shown, in each search mode."""
+    query: Query
+    strict: tuple[str, ...]
+    any_term: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Report:
     entries: int
     items: int
-    outcomes: tuple[Outcome, ...]
+    outcomes: tuple[Outcome, ...]           # the queries that have an answer
+    no_answer: tuple[NoAnswer, ...] = ()
 
 
 class BenchmarkError(Exception):
@@ -275,11 +299,14 @@ def validate(queries: list[Query], items: dict[str, CorpusItem]) -> list[str]:
         if q.id in seen:
             problems.append(f"{q.id}: duplicate query id")
         seen.add(q.id)
-        if q.category not in CATEGORIES:
+        if q.category not in (*CATEGORIES, NO_ANSWER):
             problems.append(f"{q.id}: unknown category {q.category!r}")
         if not words(q.terms):
             problems.append(f"{q.id}: no search terms")
-        if not q.relevant:
+        if q.category == NO_ANSWER:
+            if q.relevant or q.distractors:
+                problems.append(f"{q.id}: a {NO_ANSWER} query names no item")
+        elif not q.relevant:
             problems.append(f"{q.id}: no relevant item judged")
         named = q.relevant + q.distractors
         if len(set(named)) != len(named):
@@ -373,6 +400,12 @@ def wrong(ranked: list[str] | tuple[str, ...], relevant: tuple[str, ...]) -> boo
     return bool(ranked) and not set(ranked) & set(relevant)
 
 
+def shows_an_item(ranked: list[str] | tuple[str, ...], k: int = K) -> bool:
+    """Was an item among the first ``k`` shown? For a ``no-answer`` query, where empty is
+    correct, that is the miss."""
+    return bool(ranked[:k])
+
+
 def first_relevant(ranked: list[str] | tuple[str, ...], relevant: tuple[str, ...]) -> int | None:
     """The 1-based position of the first relevant item shown, or ``None``."""
     for position, key in enumerate(ranked, 1):
@@ -452,22 +485,31 @@ def _post(client, auth, entry: Entry) -> int:
 class _InProcessSession:
     """The TestClient as the client's HTTP session. ``ApiClient`` only ever calls
     ``request``; the ``timeout`` it passes is a socket's, which an in-process call does not
-    have (and which Starlette warns about)."""
+    have (and which Starlette warns about). ``strict`` takes the any-term fallback off the
+    requests that ask for it, and ``withheld`` counts them."""
 
-    def __init__(self, client) -> None:
+    def __init__(self, client, strict: bool = False) -> None:
         self._client = client
+        self._strict = strict
+        self.withheld = 0
 
     def request(self, method, url, **kwargs):
         kwargs.pop("timeout", None)
+        params = kwargs.get("params") or {}
+        if self._strict and "fallback" in params:
+            kwargs["params"] = {k: v for k, v in params.items() if k != "fallback"}
+            self.withheld += 1
         return self._client.request(method, url, **kwargs)
 
 
-def loom_log(client, terms: str) -> str:
+def loom_log(client, terms: str, strict: bool = False) -> str:
     """What ``loom log ledger --grep "<terms>"`` prints, run as the `/loom` skill runs it.
 
     The one thing replaced is the client's HTTP session, which goes to the in-process
     server instead of the network; argument parsing, the config, the requests, the
-    rendering and the budget are the client's own.
+    rendering and the budget are the client's own. ``strict`` also withholds the any-term
+    fallback the command asks for; if it asked for none, the run fails, because the two
+    modes would be the same search under two names.
 
     Anything on stderr fails the run. ``loom log`` degrades out loud there and still
     exits 0 — "item ids unavailable … entries are shown whole" when the items request
@@ -477,7 +519,7 @@ def loom_log(client, terms: str) -> str:
     from loom import cli
     from loom.api_client import ApiClient
 
-    session = _InProcessSession(client)
+    session = _InProcessSession(client, strict)
 
     def in_process(server_url, token, **kwargs):
         return ApiClient(server_url, token, session=session, **kwargs)
@@ -490,6 +532,8 @@ def loom_log(client, terms: str) -> str:
     if code != 0 or err.getvalue():
         raise BenchmarkError(f"loom log --grep {terms!r} exited {code}, stderr: "
                              f"{err.getvalue()!r}")
+    if strict and not session.withheld:
+        raise BenchmarkError(f"loom log --grep {terms!r} asked for no fallback to withhold")
     printed = out.getvalue()
     if cli.DIGEST_HEADING in printed:
         raise BenchmarkError(f"loom log --grep {terms!r} printed a digest; the benchmark "
@@ -530,16 +574,20 @@ def evaluate(workdir: Path, corpus_text: str | None = None,
             for key in items:
                 if items[key].entry == entry.key:
                     item_key[(entry_id, int(key.rsplit(".", 1)[1]))] = key
-        outcomes = []
+        outcomes, no_answer = [], []
         for query in queries:
             printed = loom_log(client, query.terms)
             ranked = tuple(shown_items(printed, item_key))
+            if query.category == NO_ANSWER:
+                strict = shown_items(loom_log(client, query.terms, strict=True), item_key)
+                no_answer.append(NoAnswer(query, tuple(strict), ranked))
+                continue
             outcomes.append(Outcome(
                 query, ranked, first_relevant(ranked, query.relevant),
                 recall_at_k(ranked, query.relevant), reciprocal_rank(ranked, query.relevant),
                 hidden=not ranked and cli.NO_ITEM_MATCH_NOTE in printed,
             ))
-    return Report(len(entries), len(items), tuple(outcomes))
+    return Report(len(entries), len(items), tuple(outcomes), tuple(no_answer))
 
 
 def _row(label: str, outcomes: list[Outcome]) -> str:
@@ -553,6 +601,11 @@ def _row(label: str, outcomes: list[Outcome]) -> str:
     misled = sum(wrong(o.ranked, o.query.relevant) for o in outcomes) / n
     return (f"| {label} | {n} | {recall:.2f} | {mrr:.2f} | {empty:.2f} | {hidden:.2f} | "
             f"{misled:.2f} |")
+
+
+def _no_answer_row(label: str, shown: list[tuple[str, ...]]) -> str:
+    share = f"{sum(map(shows_an_item, shown)) / len(shown):.2f}" if shown else "—"
+    return f"| {label} | {len(shown)} | {share} |"
 
 
 def _cell(text: str) -> str:
@@ -574,10 +627,13 @@ def render(report: Report) -> str:
         "     do not edit by hand. server/tests/test_retrieval_eval.py checks it is current. -->",
         "",
         f"{report.entries} entries and {report.items} items of one made-up project; "
-        f"{len(report.outcomes)} judged queries, each run through the real "
+        f"{len(report.outcomes) + len(report.no_answer)} judged queries, "
+        f"{len(report.outcomes)} with an answer in the logbook and {len(report.no_answer)} "
+        "without one, each run through the real "
         f"`loom log {PROJECT} --grep \"<terms>\" {' '.join(SKILL_FLAGS)}` (the `/loom` "
-        f"skill's command, default character budget). **recall@{K}**: the share of a "
-        f"query's relevant items among the first {K} shown. **MRR**: the mean of 1 / the "
+        "skill's command, default character budget). This table scores the queries with an "
+        f"answer. **recall@{K}**: the share of a query's relevant items among the "
+        f"first {K} shown. **MRR**: the mean of 1 / the "
         "position of the first relevant item shown (0 when none is). **empty**: the share "
         "of queries shown no item. **hidden**: the share where entries matched but none of "
         "their items did, so `loom log` printed its \"no item\" note (counted in empty too). "
@@ -604,6 +660,26 @@ def render(report: Report) -> str:
         shown = ", ".join(o.ranked[:K]) or "—"
         lines.append(f"| {o.query.id} | {o.query.category} | `{_cell(o.query.terms)}` | "
                      f"{', '.join(o.query.relevant)} | {shown} | {_first_relevant_cell(o)} |")
+    lines += [
+        "",
+        "## Queries with no answer",
+        "",
+        "The logbook does not answer these, so the correct result is empty. They are in none "
+        f"of the scores above. **shown an item**: the share with any item among the first {K} "
+        "shown. **any-term fallback** is the command above; **strict** is the same command "
+        "without the fallback it asks the server for, so only what holds every word matches.",
+        "",
+        "| search mode | queries | shown an item |",
+        "|---|---|---|",
+        _no_answer_row("strict", [o.strict for o in report.no_answer]),
+        _no_answer_row("any-term fallback", [o.any_term for o in report.no_answer]),
+        "",
+        f"| id | terms | first {K} shown, strict | first {K} shown, any-term fallback |",
+        "|---|---|---|---|",
+    ]
+    for o in report.no_answer:
+        lines.append(f"| {o.query.id} | `{_cell(o.query.terms)}` | "
+                     f"{', '.join(o.strict[:K]) or '—'} | {', '.join(o.any_term[:K]) or '—'} |")
     return "\n".join(lines) + "\n"
 
 
