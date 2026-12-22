@@ -38,7 +38,8 @@ from loom import auth, okf, plugins, projects_local, scan_engine, secret_scan, s
 from loom.api_client import ApiClient, AuthRejected, ServerUnreachable
 from loom.config import CAPTURE_MODE_OPT_IN, Config
 from loom.normalize import normalize
-from loom.transcript_adapter import AdapterError, read_delta, render_for_summarizer
+from loom.transcript_adapter import (
+    AdapterError, read_delta, render_for_summarizer, utc_timestamp)
 
 # Number of summarizer failures after which the marker is parked in failed/ (P4).
 MAX_ATTEMPTS = 3
@@ -1501,6 +1502,11 @@ def _process_marker(
         # Additive (D13), and absent when there is nothing to send: an unlabelled (v1)
         # payload stays byte-compatible with what every server has always read.
         payload["items"] = posted_items
+    occurred_at = utc_timestamp(delta.messages[-1].at)
+    if occurred_at is not None:
+        # Additive: when the session got to `covered_to`. Absent when the transcript does
+        # not say, and never part of `content_hash` (I6).
+        payload["occurred_at"] = occurred_at
 
     # Step 8: secret scan (fail-closed, I4) BEFORE any POST, over the FINAL content that
     # would leave the machine (frontmatter included). Engine selection lives in

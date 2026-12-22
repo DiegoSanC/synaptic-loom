@@ -607,6 +607,8 @@ class _LocalApi:
         self.unreachable_posts: set[int] = set()
         # A server from before slice E: `/api/item-links` is not a route there.
         self.no_item_links = False
+        # A server from before `origin`: its model ignores a field it does not know.
+        self.before_origin = False
 
     # --- the three typed helpers `curate` uses -----------------------------------
     def list_projects(self):
@@ -689,6 +691,8 @@ class _LocalApi:
                     return _Resp(500, {"error": "internal_error"})
                 if self.no_item_links:
                     return _Resp(404, {"error": "not_found", "detail": "Not Found"})
+                if self.before_origin:
+                    body_json = {k: v for k, v in body_json.items() if k != "origin"}
                 resp = app_module.create_item_link(
                     app_module.ItemLinkCreate(**body_json),
                     SimpleNamespace(state=SimpleNamespace(user_id=1)))
@@ -715,6 +719,7 @@ def _corpus_db(path, bodies: list[str]):
     search.ensure_search_schema(conn)
     links.ensure_links_schema(conn)
     extracts.ensure_extracts_schema(conn)   # create_entry reads projects.store_extracts
+    db.ensure_entry_columns(conn)           # …and writes entries.occurred_at
     conn.close()
     return path
 
@@ -1329,6 +1334,8 @@ def test_the_intent_log_carries_both_body_shapes():
     {"from": "21.1", "to": 17, "kind": "supersedes"},
     {"from": "21.1", "to": "17.1", "kind": "renames"},
     {"from": "21.1", "to": "17.1", "kind": "supersedes", "rationale": 5},
+    {"from": "21.1", "to": "17.1", "kind": "supersedes", "origin": "not an origin"},
+    {"from": "21.1", "to": "17.1", "kind": "supersedes", "origin": 5},
 ])
 def test_an_item_body_the_module_would_not_post_stops_the_replay(body):
     with pytest.raises(curate.CurationStateError):
@@ -1482,7 +1489,8 @@ def test_a_server_without_item_links_fails_closed_and_says_so(cfg, tmp_path,
     assert (record["watermark_id"], record["attempts"], record["last_error"]) == (
         0, 1, curate._ERR_POST_FAILED)
     assert record["pending_batch"]["links"] == [
-        {"from": "2.1", "to": "1.1", "kind": "supersedes", "rationale": "gRPC"}]
+        {"from": "2.1", "to": "1.1", "kind": "supersedes", "rationale": "gRPC",
+         "origin": "loom-curate:curate-v1:sonnet"}]
 
 
 # --- adversarial review of slice E ------------------------------------------ #
@@ -1506,7 +1514,8 @@ def test_a_replay_never_recreates_an_item_link_a_person_revoked(cfg, tmp_path,
     assert "  2.1 supersedes 1.1 (link 1)\n" in out, "a posted link is named even on failure"
     record = curate._record(curate._load_state(cfg), REMOTE)
     assert record["pending_batch"]["links"] == [
-        {"from": "3.1", "to": "1.1", "kind": "supersedes", "rationale": "gRPC"}], (
+        {"from": "3.1", "to": "1.1", "kind": "supersedes", "rationale": "gRPC",
+         "origin": "loom-curate:curate-v1:sonnet"}], (
         "only what is still to post stays in the intent log")
 
     conn = sqlite3.connect(str(db_path))
@@ -1576,3 +1585,105 @@ def test_curate_without_a_usable_scanner_refuses_before_any_llm_call(tmp_path, m
     assert not cfg.curation_state_path.exists()
     assert ("regex" if engine == "regex" else "gitleaks") in err
     assert "install.sh" in err
+
+
+# --- `origin`: who decided the link (DESIGN §6.2) ---------------------------- #
+def _served_origins(db_path) -> list[tuple]:
+    """(from, to, origin) of every link into entry 1's items, as the server serves them."""
+    from server import db, items
+
+    conn = db.connect(str(db_path))
+    try:
+        served = items.items_for_entries(conn, 1, [1])
+    finally:
+        conn.close()
+    return [(link["from"], f"{item['entry_id']}.{item['ordinal']}", link["origin"])
+            for item in served for link in item["links_in"]]
+
+
+@pytest.mark.parametrize("model, origin", [
+    ("sonnet", "loom-curate:curate-v1:sonnet"),
+    ("opus[1m]", "loom-curate:curate-v1:opus[1m]"),
+    ("us.anthropic.claude-opus-4-1-20250805-v1:0",
+     "loom-curate:curate-v1:us.anthropic.claude-opus-4-1-20250805-v1:0"),
+    # Hand-edited values no server would accept: a label must not cost the pass its links.
+    ("my model <x>", "loom-curate:curate-v1:my_model__x_"),
+    ("", "loom-curate:curate-v1:_"),
+    ("m" * 200, "loom-curate:curate-v1:" + "m" * 128),
+], ids=["alias", "brackets", "colon", "charset", "empty", "long"])
+def test_a_link_a_model_chose_says_which_prompt_and_model(cfg, tmp_path, monkeypatch, capsys,
+                                                          model, origin):
+    db_path = _itemized_db(tmp_path / "origin.db", [(OLD_ITEMIZED, True), (NEW_ITEMIZED, True)])
+    cfg.model = model
+    _wire_items(monkeypatch, _LocalApi(db_path))
+
+    assert curate.run_curate(cfg, "p") == 0
+    capsys.readouterr()
+    assert _served_origins(db_path) == [("2.1", "1.1", origin)]
+
+
+def test_a_replay_states_the_model_that_judged_not_the_one_configured_now(
+        cfg, tmp_path, monkeypatch, capsys):
+    db_path = _itemized_db(tmp_path / "replay.db", [(OLD_ITEMIZED, True), (NEW_ITEMIZED, True)])
+    api = _LocalApi(db_path)
+    api.fail_posts = {0}
+    calls = _wire_items(monkeypatch, api)
+    cfg.model = "sonnet"
+    assert curate.run_curate(cfg, "p") == 1
+
+    api.fail_posts = set()
+    cfg.model = "opus"
+    assert curate.run_curate(cfg, "p") == 0
+    capsys.readouterr()
+    assert len(calls) == 1, "a replay asks no model"
+    assert _served_origins(db_path) == [("2.1", "1.1", "loom-curate:curate-v1:sonnet")]
+
+
+def test_an_intent_log_from_before_origin_is_replayed_without_one(cfg, tmp_path, monkeypatch,
+                                                                  capsys):
+    """Written by the previous client: the model that judged it is not on record, so none
+    is claimed."""
+    db_path = _itemized_db(tmp_path / "upgrade.db", [(OLD_ITEMIZED, True), (NEW_ITEMIZED, True)])
+    cfg.loom_home.mkdir(parents=True, exist_ok=True)
+    cfg.curation_state_path.write_text(json.dumps({"projects": {REMOTE: {
+        "watermark_id": 0, "pending_batch": {"high_water": 2, "links": [
+            {"from": "2.1", "to": "1.1", "kind": "supersedes", "rationale": "gRPC"}]}}}}))
+    api = _LocalApi(db_path)
+    _wire_items(monkeypatch, api)
+
+    assert curate.run_curate(cfg, "p") == 0
+    capsys.readouterr()
+    assert "origin" not in api.posted[0]
+    assert _served_origins(db_path) == [("2.1", "1.1", None)]
+
+
+def test_a_server_from_before_origin_still_stores_the_links(cfg, tmp_path, monkeypatch, capsys):
+    db_path = _itemized_db(tmp_path / "older.db", [(OLD_ITEMIZED, True), (NEW_ITEMIZED, True)])
+    api = _LocalApi(db_path)
+    api.before_origin = True
+    _wire_items(monkeypatch, api)
+
+    assert curate.run_curate(cfg, "p") == 0
+    assert "1 new link(s); watermark → 2" in capsys.readouterr().out
+    assert _served_origins(db_path) == [("2.1", "1.1", None)]
+
+
+def test_a_whole_entry_link_is_posted_as_it_always_was(cfg, tmp_path, monkeypatch, capsys):
+    """`origin` is a column of `item_links`; `/api/links` is not extended."""
+    db_path = _itemized_db(tmp_path / "whole.db", [(OLD_ITEMIZED, False), (NEW_ITEMIZED, False)])
+    api = _LocalApi(db_path)
+    _wire(monkeypatch, api, link_last=1)
+
+    assert curate.run_curate(cfg, "p") == 0
+    capsys.readouterr()
+    assert api.posted == [{"from_entry": 2, "to_entry": 1, "kind": "supersedes",
+                           "rationale": "reverses the earlier call"}]
+
+
+def test_the_curation_prompt_and_its_version_change_together():
+    """Links are compared by `origin`; two prompts under one version could not be."""
+    import hashlib
+
+    assert (curate.CURATION_PROMPT_VERSION,
+            hashlib.sha256(curate.CURATION_PROMPT.encode()).hexdigest()) == (
+        "curate-v1", "22900726ce0c681aee6a4f823af624cc1cc1eb451fce790c45a2fc81e392f955")

@@ -74,8 +74,9 @@ class Msg:
       ``[tool:<name>]: …`` / ``[tool:result]: …`` lines.
     - ``uuid``: the line's top-level ``uuid`` (pointer anchor, D3).
     - ``at``: the line's ``timestamp`` (SCHEMA.md §3) as an aware UTC datetime, or
-      ``None`` when it is absent or not an ISO-8601 instant with a zone. Read only by the
-      capture cutoff (D9 amendment of 2026-09-30), which keeps what it cannot date.
+      ``None`` when it is absent or not an ISO-8601 instant with a zone. Read by the
+      capture cutoff (D9 amendment of 2026-09-30), which keeps what it cannot date, and
+      by the entry's ``occurred_at``, which is left out when there is none.
     """
 
     role: str
@@ -177,7 +178,18 @@ def _parse_timestamp(value: object) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         return None
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError:   # a local time of year 1 or 9999 whose UTC instant is outside them
+        return None
+
+
+def utc_timestamp(at: datetime | None) -> str | None:
+    """``Msg.at`` as the API writes a time: ``2026-07-24T12:20:15Z``; ``None`` stays ``None``."""
+    if at is None:
+        return None
+    return at.replace(microsecond=0, tzinfo=None).isoformat() + "Z"
+
 
 class _TornLine(Exception):
     """Internal signal: this physical line is torn (never carries its bytes)."""
