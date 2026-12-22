@@ -20,8 +20,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
-from server import (auth, auth_events, client_ip, db, extracts, feedback, items, links, plugins,
-                    public_url, recall, search, ui_auth, ui_pages, ui_render)
+from server import (access, auth, auth_events, client_ip, db, extracts, feedback, items, links,
+                    plugins, public_url, recall, search, ui_auth, ui_pages, ui_render)
 # Imported for their side effect: both register their routes on `ui_pages.router` (and
 # their writes in `ui_pages.WRITE_ROUTES`), so they must be imported before
 # `app.include_router(ui_pages.router)` below.
@@ -974,7 +974,7 @@ def create_entry(payload: EntryCreate, request: Request):
 
 
 @app.get("/api/entries/{entry_id}/extract")
-def get_entry_extract(entry_id: int):
+def get_entry_extract(entry_id: int, request: Request):
     """``GET /api/entries/{id}/extract`` (D22) — 200 · 404 ``extract_not_found``.
 
     The redacted text the entry was summarized from. An unknown entry, and one stored
@@ -982,7 +982,8 @@ def get_entry_extract(entry_id: int):
     """
     conn = db.connect()
     try:
-        found = extracts.fetch(conn, entry_id) if db.is_row_id(entry_id) else None
+        scope = access.scope(conn, request, access.READ_EXTRACT)
+        found = extracts.fetch(conn, scope, entry_id) if db.is_row_id(entry_id) else None
     finally:
         conn.close()
     if found is None:

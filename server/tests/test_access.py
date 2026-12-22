@@ -95,6 +95,7 @@ def test_every_where_in_the_server_names_its_column_with_a_literal():
              for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
              and node.func.attr == "where"]
+    assert calls, "no call found: the check below would pass on nothing"
     for name, node in calls:
         [column] = node.args
         assert isinstance(column, ast.Constant) and isinstance(column.value, str), (

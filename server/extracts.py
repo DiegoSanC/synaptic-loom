@@ -15,6 +15,8 @@ from __future__ import annotations
 import sqlite3
 import zlib
 
+from server import access
+
 # Two halves of 250 000 characters and the line the client puts between them: the client
 # never sends more than this, so anything longer is not one of its extracts (→ 422).
 MAX_CHARS = 2 * 250_000 + 1_000
@@ -63,10 +65,13 @@ def insert(conn: sqlite3.Connection, entry_id: int, text: str, created_at: str) 
     )
 
 
-def fetch(conn: sqlite3.Connection, entry_id: int) -> dict | None:
-    """``{"entry_id", "extract", "chars"}``, or ``None`` when the entry has none."""
-    row = conn.execute("SELECT body, chars FROM entry_extracts WHERE entry_id = ?",
-                       (entry_id,)).fetchone()
+def fetch(conn: sqlite3.Connection, scope: access.Scope, entry_id: int) -> dict | None:
+    """``{"entry_id", "extract", "chars"}``, or ``None`` when the entry has none, does not
+    exist or is outside ``scope``."""
+    in_scope, params = scope.where("e.project_id")
+    row = conn.execute(
+        "SELECT x.body, x.chars FROM entry_extracts x JOIN entries e ON e.id = x.entry_id "
+        f"WHERE x.entry_id = ? AND {in_scope}", (entry_id, *params)).fetchone()
     if row is None:
         return None
     return {"entry_id": entry_id, "extract": zlib.decompress(row[0]).decode("utf-8"),
