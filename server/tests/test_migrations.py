@@ -121,6 +121,35 @@ def test_the_new_columns_carry_the_section_6_4_definitions(tmp_path):
     assert ("issued_by_device_token_id", "device_tokens", "id") in fks
 
 
+def test_rows_from_before_occurred_at_and_origin_read_null(tmp_path):
+    """`entries.occurred_at` and `item_links.origin` (DESIGN §6.1): nullable, no backfill,
+    because neither fact can be recovered from what an old row holds."""
+    path = _pre_d20(tmp_path)
+    conn = sqlite3.connect(path)
+    try:
+        # The golden database has entries and items but no item link: give it one.
+        assert conn.execute("SELECT count(*) FROM entries").fetchone()[0] > 0
+        conn.execute("INSERT OR IGNORE INTO entry_items (id, entry_id, ordinal, item_type, "
+                     "labelled, text_md) VALUES (901, 1, 91, 'fact', 1, 'a'), "
+                     "(902, 1, 92, 'fact', 1, 'b')")
+        conn.execute("INSERT INTO item_links (from_item, to_item, kind, created_by, created_at) "
+                     "VALUES (902, 901, 'supersedes', 1, '2026-10-01T00:00:00Z')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    db.init_db(path).close()
+
+    conn = sqlite3.connect(path)
+    try:
+        for table, column in (("entries", "occurred_at"), ("item_links", "origin")):
+            info = {r[1]: r for r in conn.execute(f"PRAGMA table_info({table})")}[column]
+            assert info[2:5] == ("TEXT", 0, None), table     # type, notnull, dflt_value
+            assert {r[0] for r in conn.execute(f"SELECT {column} FROM {table}")} == {None}
+    finally:
+        conn.close()
+
+
 def test_init_db_on_a_migrated_database_changes_nothing(tmp_path):
     path = _pre_d20(tmp_path)
     db.init_db(path).close()

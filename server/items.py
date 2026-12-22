@@ -37,6 +37,13 @@ MAX_ITEMS = 50
 MAX_ENTRY_IDS = search.MAX_LIMIT
 # `<entry id>.<ordinal>`, both positive, no sign, no padding, nothing around it.
 ITEM_ID_RE = re.compile(r"[1-9][0-9]{0,17}\.[1-9][0-9]{0,5}")
+# Who decided an item link (DESIGN §6.2): `manual` for a person, else
+# `<decider>:<prompt version>:<model>`. The model comes last because a model id may hold
+# colons itself; its brackets are the `[1m]` of a context-window alias.
+ORIGIN_MANUAL = "manual"
+ORIGIN_RE = re.compile(
+    rf"{ORIGIN_MANUAL}|(?!{ORIGIN_MANUAL}:)[a-z0-9][a-z0-9-]{{0,31}}"
+    r":[A-Za-z0-9][A-Za-z0-9._-]{0,31}:[A-Za-z0-9._:/@\[\]-]{1,128}")
 # Chunk for `IN (...)` lists that bind the id list TWICE (see links._ID_CHUNK).
 _ID_CHUNK = 300
 
@@ -67,7 +74,8 @@ _TRIGGER_DDL = (
     "END"
 )
 # Written by `create_link`. Unlike `entry_links`, an item link names its author and can be
-# revoked with a reason; a revoked link stays as history and stops counting.
+# revoked with a reason; a revoked link stays as history and stops counting. Its `origin`
+# column is not here: `ensure_items_schema` adds it to new and old databases alike.
 _LINKS_DDL = (
     "CREATE TABLE IF NOT EXISTS item_links ("
     "id INTEGER PRIMARY KEY, "
@@ -109,8 +117,15 @@ def ensure_items_schema(conn: sqlite3.Connection) -> None:
     Called after ``search.ensure_search_schema``, which has already proved the fts5
     module is loadable. A migrated database costs one read and takes no write lock.
     """
-    if _schema_is_complete(conn):
-        return
+    from server import db  # function-level: server.db imports this module
+
+    if not _schema_is_complete(conn):
+        _apply_schema(conn)
+    # NULL: a link from before the column, or from a client that does not state it.
+    db.ensure_column(conn, "item_links", "origin", "TEXT")
+
+
+def _apply_schema(conn: sqlite3.Connection) -> None:
     outermost = not conn.in_transaction
     if outermost:
         conn.execute("BEGIN IMMEDIATE")
@@ -202,8 +217,12 @@ class LinkRefused(Exception):
 
 
 def create_link(conn: sqlite3.Connection, *, from_id: str, to_id: str, kind: str,
-                rationale: str | None, user_id: int, created_at: str) -> int:
+                rationale: str | None, user_id: int, created_at: str,
+                origin: str | None = None) -> int:
     """Store ``from_id <kind> to_id``; the new link's id, or :class:`LinkRefused`.
+
+    ``user_id`` is whose credential posted it, ``origin`` who decided it (`ORIGIN_RE`,
+    checked by the route's model); neither is part of what makes a link a duplicate.
 
     Both items are resolved here: 404 when either is unknown (an un-itemized entry has
     no items). 422 unless both are in the same project, and unless ``from`` belongs to
@@ -245,8 +264,8 @@ def create_link(conn: sqlite3.Connection, *, from_id: str, to_id: str, kind: str
                               "one pair of items states one relation")
         cur = conn.execute(
             "INSERT INTO item_links (from_item, to_item, kind, rationale, created_by, "
-            "created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (found_from[0], found_to[0], kind, rationale, user_id, created_at))
+            "created_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (found_from[0], found_to[0], kind, rationale, user_id, created_at, origin))
         conn.commit()
     except sqlite3.IntegrityError as exc:
         conn.rollback()
@@ -450,7 +469,8 @@ def _links_for_items(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int,
             chunk = item_ids[start:start + _ID_CHUNK]
             marks = ", ".join("?" for _ in chunk)
             rows.extend(cur.execute(
-                "SELECT l.id, l.from_item, l.to_item, l.kind, l.rationale, l.created_at, "
+                "SELECT l.id, l.from_item, l.to_item, l.kind, l.rationale, l.origin, "
+                "l.created_at, "
                 "l.revoked_at, l.revoke_reason, cb.name AS created_by, "
                 "rb.name AS revoked_by, "
                 "fi.entry_id AS from_entry, fi.ordinal AS from_ordinal, "
@@ -472,6 +492,7 @@ def _links_for_items(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int,
             continue
         seen.add(row["id"])
         common = {"id": row["id"], "kind": row["kind"], "rationale": row["rationale"],
+                  "origin": row["origin"],
                   "created_by": row["created_by"], "created_at": row["created_at"],
                   "revoked_at": row["revoked_at"], "revoked_by": row["revoked_by"],
                   "revoke_reason": row["revoke_reason"]}

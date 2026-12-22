@@ -296,6 +296,17 @@ Hard rules:
 """
 
 
+# Which CURATION_PROMPT chose a link: the middle part of an item link's `origin`. A change
+# to the prompt's text takes a new version (a test holds the two together).
+CURATION_PROMPT_VERSION = "curate-v1"
+# `origin`, as the server accepts it (DESIGN §6.2): `manual`, or
+# `<decider>:<prompt version>:<model>`.
+_ORIGIN_DECIDER = "loom-curate"
+_ORIGIN_RE = re.compile(
+    r"manual|(?!manual:)[a-z0-9][a-z0-9-]{0,31}"
+    r":[A-Za-z0-9][A-Za-z0-9._-]{0,31}:[A-Za-z0-9._:/@\[\]-]{1,128}")
+
+
 # --------------------------------------------------------------------------- #
 # Small helpers                                                                #
 # --------------------------------------------------------------------------- #
@@ -1046,8 +1057,21 @@ def _finish(cfg: Config, state: dict, remote: str, record: dict, *,
     return _maybe_digest(cfg, api, state, remote, record, project_id, backlog=backlog)
 
 
-def _link_bodies(verdicts: list[dict]) -> list[dict]:
+def _origin(cfg: Config) -> str:
+    """The ``origin`` of the links this pass's model chooses.
+
+    The model is a config value anyone may edit: a character the format has no place for
+    becomes ``_``, because a 422 over a label would cost the pass every link it paid for.
+    """
+    model = re.sub(r"[^A-Za-z0-9._:/@\[\]-]", "_", str(cfg.model))[:128] or "_"
+    return f"{_ORIGIN_DECIDER}:{CURATION_PROMPT_VERSION}:{model}"
+
+
+def _link_bodies(verdicts: list[dict], origin: str | None = None) -> list[dict]:
     """The validated verdicts, flattened into the exact POST bodies they become.
+
+    ``origin`` goes on the ITEM links only: `entry_links` has no such column, and
+    `/api/links` is not extended.
 
     One body per link, so the intent log below stores what will be sent rather than
     something a replay has to re-derive (and could re-derive differently).
@@ -1060,8 +1084,9 @@ def _link_bodies(verdicts: list[dict]) -> list[dict]:
         for target in verdict["targets"]:
             if "item" in verdict:
                 # Slice E: an item verdict becomes an ITEM link, never an entry link.
-                bodies.append({"from": verdict["item"], "to": target,
-                               "kind": verdict["kind"], "rationale": rationale})
+                body = {"from": verdict["item"], "to": target,
+                        "kind": verdict["kind"], "rationale": rationale}
+                bodies.append(body if origin is None else {**body, "origin": origin})
             else:
                 bodies.append({"from_entry": verdict["entry"], "to_entry": target,
                                "kind": verdict["kind"], "rationale": rationale})
@@ -1107,8 +1132,16 @@ def _pending_batch(record: dict) -> dict | None:
             if int(source.split(".")[0]) <= int(target.split(".")[0]):
                 # `from` is an item of the NEWER entry; the endpoint rejects the rest.
                 raise CurationStateError("'pending_batch' holds a backwards link")
-            clean.append({"from": source, "to": target, "kind": kind,
-                          "rationale": rationale})
+            item_body = {"from": source, "to": target, "kind": kind,
+                         "rationale": rationale}
+            origin = body.get("origin")
+            if origin is not None:
+                # Who judged is what the pass that judged wrote, never this one's config;
+                # a log from before the field names nobody.
+                if not isinstance(origin, str) or not _ORIGIN_RE.fullmatch(origin):
+                    raise CurationStateError("'pending_batch' holds a malformed origin")
+                item_body["origin"] = origin
+            clean.append(item_body)
             continue
         source, target = body.get("from_entry"), body.get("to_entry")
         if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0
@@ -1497,7 +1530,7 @@ def _curate_project(cfg: Config, api: ApiClient, state: dict, remote: str,
                      f"the curation verdicts were rejected ({exc.code})")
 
     # Everything below this line has been validated. Only now does anything get POSTed.
-    pending = {"high_water": high_water, "links": _link_bodies(verdicts)}
+    pending = {"high_water": high_water, "links": _link_bodies(verdicts, _origin(cfg))}
     if not pending["links"]:
         return _finish(
             cfg, state, remote, record, watermark=high_water,

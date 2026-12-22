@@ -500,6 +500,21 @@ class EntryCreate(BaseModel):
     # Optional and additive (D22): the redacted text the summary was written from.
     # Stored next to the entry when the project keeps extracts; never indexed.
     extract: str | None = Field(default=None, min_length=1, max_length=extracts.MAX_CHARS)
+    # Optional and additive: the UTC time of the last transcript message the entry covers.
+    # Absent → unknown. No part of `content_hash`, so it never makes a duplicate new (I6).
+    occurred_at: str | None = None
+
+    @field_validator("occurred_at")
+    @classmethod
+    def _utc_timestamp(cls, value: str | None) -> str | None:
+        """Stored in `created_at`'s form; anything else → 422, never echoing the value."""
+        if value is None:
+            return None
+        try:
+            return db.utc_timestamp(value)
+        except ValueError:
+            raise ValueError("'occurred_at' must be a UTC timestamp, "
+                             "e.g. 2026-07-24T12:20:15Z") from None
 
     @field_validator("item_types")
     @classmethod
@@ -601,6 +616,16 @@ class ItemLinkCreate(BaseModel):
     to_item: str = Field(alias="to")
     kind: str
     rationale: str | None = Field(default=None, max_length=MAX_RATIONALE_LEN)
+    # Optional and additive: who decided the link (`items.ORIGIN_RE`). Absent → not stated.
+    origin: str | None = None
+
+    @field_validator("origin")
+    @classmethod
+    def _origin_shape(cls, value: str | None) -> str | None:
+        if value is not None and not items.ORIGIN_RE.fullmatch(value):
+            raise ValueError("'origin' must be 'manual' or "
+                             "'<decider>:<prompt version>:<model>'")
+        return value
 
     @field_validator("from_item", "to_item")
     @classmethod
@@ -905,14 +930,17 @@ def create_entry(payload: EntryCreate, request: Request):
         store_extract = payload.extract is not None and bool(proj["store_extracts"])
         try:
             created_at = db.iso_now()
+            # A session cannot end after its entry arrives: a client clock that runs
+            # ahead is bounded by this one. Both are `iso_now`'s form, so text compares.
+            occurred_at = payload.occurred_at and min(payload.occurred_at, created_at)
             cur = conn.execute(
                 "INSERT INTO entries (project_id, user_id, session_id, covered_from, covered_to, "
-                "content_md, content_hash, model, prompt_version, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "content_md, content_hash, model, prompt_version, created_at, occurred_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     proj["id"], uid, payload.session_id, payload.covered_from, payload.covered_to,
                     payload.content_md, payload.content_hash, payload.model, payload.prompt_version,
-                    created_at,
+                    created_at, occurred_at,
                 ),
             )
             # Same transaction as the entry: a stored entry always carries exactly the
@@ -1065,7 +1093,8 @@ def create_item_link(payload: ItemLinkCreate, request: Request):
     try:
         new_id = items.create_link(conn, from_id=payload.from_item, to_id=payload.to_item,
                                    kind=payload.kind, rationale=payload.rationale,
-                                   user_id=request.state.user_id, created_at=db.iso_now())
+                                   user_id=request.state.user_id, created_at=db.iso_now(),
+                                   origin=payload.origin)
     except items.LinkRefused as exc:
         return _err(exc.status, exc.code, exc.detail)
     finally:
@@ -1185,6 +1214,23 @@ def _with_links(conn: sqlite3.Connection, entries: list[dict]) -> list[dict]:
     for entry in entries:
         entry.update(by_entry.get(entry["id"]) or {
             "links_in": [], "links_out": [], "status": links.STATUS_CURRENT})
+    return entries
+
+
+def _with_occurred_at(conn: sqlite3.Connection, entries: list[dict]) -> list[dict]:
+    """Adds `occurred_at` to the entries whose session time is known, and to no other.
+
+    An entry without it (posted before the field, or by a client whose transcript gave no
+    time) keeps exactly the keys it always had; `entry.get("occurred_at")` reads both the
+    same. One query for the page, for the ranked and the unranked branch alike.
+    """
+    marks = ", ".join("?" for _ in entries)
+    known = dict(tuple(row) for row in conn.execute(
+        f"SELECT id, occurred_at FROM entries WHERE id IN ({marks}) "
+        "AND occurred_at IS NOT NULL", [entry["id"] for entry in entries]))
+    for entry in entries:
+        if entry["id"] in known:
+            entry["occurred_at"] = known[entry["id"]]
     return entries
 
 
@@ -1336,6 +1382,7 @@ def list_entries(
             has_more = len(rows) > limit
             rows = rows[:limit]
             entries = _with_links(conn, [_entry_dict(r) for r in rows])
+        entries = _with_occurred_at(conn, entries)
 
         # Recall telemetry (owner decision of 2026-09-22, issues #14/#15): one row per
         # ANSWERED read that declared its source. Only reached after the 404/422 exits
