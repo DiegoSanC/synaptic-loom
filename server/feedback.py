@@ -22,7 +22,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 
-from server import recall
+from server import access, recall
 
 # The closed vocabulary. The CHECK below is GENERATED from it, so the wire's vocabulary
 # and the table's cannot drift; the values are this literal tuple, never input.
@@ -118,8 +118,9 @@ def parse_since(raw: str) -> str | None:
         return None
 
 
-def stats(conn: sqlite3.Connection, since: str | None) -> dict:
-    """Team totals since ``since`` (normalized by :func:`parse_since`), or ever.
+def stats(conn: sqlite3.Connection, scope: access.Scope, since: str | None) -> dict:
+    """Team totals since ``since`` (normalized by :func:`parse_since`), or ever, over the
+    projects in ``scope``: each query filters before it groups and limits.
 
     Nothing here is grouped by, filtered by or returned with a user: that is the rule.
     ``feedback`` counts every row; ``top_useful`` counts the PEOPLE who found an item
@@ -127,22 +128,23 @@ def stats(conn: sqlite3.Connection, since: str | None) -> dict:
     and one person filing the same item five times is still one person.
     """
     floor = since or ""
+    in_scope, params = scope.where("project_id")
     recalls = dict.fromkeys(recall.SOURCES, 0)
     recalls.update(conn.execute(
-        "SELECT source, count(*) FROM recall_events WHERE created_at >= ? GROUP BY source",
-        (floor,)).fetchall())
+        f"SELECT source, count(*) FROM recall_events WHERE created_at >= ? AND {in_scope} "
+        "GROUP BY source", (floor, *params)).fetchall())
     verdicts = dict.fromkeys(VERDICTS, 0)
     verdicts.update(conn.execute(
-        "SELECT verdict, count(*) FROM recall_feedback WHERE created_at >= ? GROUP BY verdict",
-        (floor,)).fetchall())
+        f"SELECT verdict, count(*) FROM recall_feedback WHERE created_at >= ? AND {in_scope} "
+        "GROUP BY verdict", (floor, *params)).fetchall())
     top = conn.execute(
         "SELECT i.entry_id, i.ordinal, i.item_type, p.name, count(DISTINCT f.user_id) AS useful "
         "FROM recall_feedback f "
         "JOIN entry_items i ON i.id = f.item_id "
         "JOIN projects p ON p.id = f.project_id "
-        "WHERE f.verdict = 'useful' AND f.created_at >= ? "
+        f"WHERE f.verdict = 'useful' AND f.created_at >= ? AND {in_scope} "
         "GROUP BY f.item_id ORDER BY useful DESC, i.entry_id, i.ordinal LIMIT ?",
-        (floor, TOP_USEFUL)).fetchall()
+        (floor, *params, TOP_USEFUL)).fetchall()
     return {
         "since": since,
         "recalls": recalls,

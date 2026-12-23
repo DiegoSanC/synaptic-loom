@@ -24,7 +24,7 @@ import threading
 
 import pytest
 
-from server import db, search
+from server import access, db, search
 
 # Same hostile set the frozen goal uses, plus the shapes that make FTS5 answer with
 # wording that LOOKS internal for what is a plain user error — "no such column" for a
@@ -129,7 +129,7 @@ def test_backfill_indexes_preexisting_rows_and_rerun_is_a_no_op(tmp_path):
         search.ensure_search_schema(conn)
         assert _indexed_doc_count(conn) == 5, "the backfill must not double-index"
         # A double-indexed corpus would return the same entry twice here.
-        rows, _ = search.search_entries(conn, 1, "legacy", limit=50)
+        rows, _ = search.search_entries(conn, access.EVERYTHING, 1, "legacy", limit=50)
         assert len(rows) == 5
         assert len({r["id"] for r in rows}) == 5
     finally:
@@ -152,7 +152,7 @@ def test_backfill_idempotent_on_a_copy_of_a_real_server_db(env, client, user_fac
         assert before == 3
         search.ensure_search_schema(conn)
         assert _indexed_doc_count(conn) == before
-        rows, _ = search.search_entries(conn, 1, "real entry", limit=50)
+        rows, _ = search.search_entries(conn, access.EVERYTHING, 1, "real entry", limit=50)
         assert len(rows) == 3
     finally:
         conn.close()
@@ -167,7 +167,7 @@ def test_trigger_indexes_rows_inserted_after_ensure(tmp_path):
                      "'a fresh post-ensure decision', 'h-new', '2026-02-01T00:00:00Z')")
         conn.commit()
         assert _indexed_doc_count(conn) == 2
-        rows, _ = search.search_entries(conn, 1, "fresh post-ensure")
+        rows, _ = search.search_entries(conn, access.EVERYTHING, 1, "fresh post-ensure")
         assert len(rows) == 1 and "fresh post-ensure" in rows[0]["content_md"]
     finally:
         conn.close()
@@ -253,14 +253,14 @@ def test_ensure_heals_a_migration_whose_backfill_never_ran(tmp_path):
                      "'a fresh post-crash decision', 'h-new', '2026-02-01T00:00:00Z')")
         conn.commit()
         assert _indexed_doc_count(conn) == 1, "precondition: the trapped state"
-        assert search.search_entries(conn, 1, "legacy decision")[0] == []
+        assert search.search_entries(conn, access.EVERYTHING, 1, "legacy decision")[0] == []
 
         search.ensure_search_schema(conn)
 
         assert _indexed_doc_count(conn) == 6, "the next ensure must heal the index"
-        rows, _ = search.search_entries(conn, 1, "legacy decision", limit=50)
+        rows, _ = search.search_entries(conn, access.EVERYTHING, 1, "legacy decision", limit=50)
         assert len(rows) == 5
-        rows, _ = search.search_entries(conn, 1, "post-crash", limit=50)
+        rows, _ = search.search_entries(conn, access.EVERYTHING, 1, "post-crash", limit=50)
         assert len(rows) == 1, "and must not duplicate the row the trigger indexed"
     finally:
         conn.close()
@@ -308,7 +308,7 @@ def test_verifying_a_migrated_database_writes_nothing(tmp_path):
     readonly = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         search.ensure_search_schema(readonly)
-        rows, _ = search.search_entries(readonly, 1, "one decision")
+        rows, _ = search.search_entries(readonly, access.EVERYTHING, 1, "one decision")
         assert len(rows) == 1
     finally:
         readonly.close()
@@ -335,7 +335,7 @@ def corpus(tmp_path):
 
 
 def test_ranks_the_on_topic_entry_first_with_snippet_and_rank(corpus):
-    rows, has_more = search.search_entries(corpus, 1, "bearer token authentication")
+    rows, has_more = search.search_entries(corpus, access.EVERYTHING, 1, "bearer token authentication")
     assert rows and has_more is False
     assert ON_TOPIC in rows[0]["content_md"]
     assert set(rows[0].keys()) == FROZEN_ENTRY_KEYS | {"snippet", "rank"}
@@ -347,7 +347,7 @@ def test_ranks_the_on_topic_entry_first_with_snippet_and_rank(corpus):
 
 
 def test_no_match_is_an_empty_result_not_an_error(corpus):
-    assert search.search_entries(corpus, 1, "zzqqxwyy") == ([], False)
+    assert search.search_entries(corpus, access.EVERYTHING, 1, "zzqqxwyy") == ([], False)
 
 
 def test_search_is_scoped_to_the_project(tmp_path):
@@ -360,7 +360,7 @@ def test_search_is_scoped_to_the_project(tmp_path):
                      "'2026-01-05T00:00:00Z')", (ON_TOPIC,))
         conn.commit()
         search.ensure_search_schema(conn)
-        rows, _ = search.search_entries(conn, 1, "bearer token", limit=50)
+        rows, _ = search.search_entries(conn, access.EVERYTHING, 1, "bearer token", limit=50)
         assert [r["id"] for r in rows] == [1]
     finally:
         conn.close()
@@ -369,7 +369,7 @@ def test_search_is_scoped_to_the_project(tmp_path):
 @pytest.mark.parametrize("hostile", HOSTILE_QUERIES)
 def test_hostile_queries_raise_invalid_query_never_operational_error(corpus, hostile):
     try:
-        rows, has_more = search.search_entries(corpus, 1, hostile)
+        rows, has_more = search.search_entries(corpus, access.EVERYTHING, 1, hostile)
     except search.InvalidQuery:
         return
     assert isinstance(rows, list) and isinstance(has_more, bool)
@@ -385,7 +385,7 @@ def test_a_query_echoed_into_the_error_message_is_still_a_client_error(corpus):
     for query in ("*interrupted", "* interrupted", "-interrupted*", "*out of memory",
                   "*database is locked", "*disk i/o error", "-corrupt*"):
         with pytest.raises(search.InvalidQuery):
-            search.search_entries(corpus, 1, query)
+            search.search_entries(corpus, access.EVERYTHING, 1, query)
 
 
 def test_infrastructure_faults_are_never_disguised_as_invalid_query(tmp_path):
@@ -403,7 +403,7 @@ def test_infrastructure_faults_are_never_disguised_as_invalid_query(tmp_path):
                        "content_md, content_hash, created_at) VALUES (1, 1, 's', 'x', "
                        "'h-x', '2026-03-01T00:00:00Z')")
         with pytest.raises(sqlite3.OperationalError) as excinfo:
-            search.search_entries(reader, 1, "bearer token")
+            search.search_entries(reader, access.EVERYTHING, 1, "bearer token")
         assert excinfo.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
         assert not isinstance(excinfo.value, search.InvalidQuery)
     finally:
@@ -414,7 +414,7 @@ def test_infrastructure_faults_are_never_disguised_as_invalid_query(tmp_path):
 
 def test_invalid_query_is_a_value_error_and_hides_the_sqlite_message(corpus):
     with pytest.raises(search.InvalidQuery) as excinfo:
-        search.search_entries(corpus, 1, '"unbalanced')
+        search.search_entries(corpus, access.EVERYTHING, 1, '"unbalanced')
     assert isinstance(excinfo.value, ValueError)
     assert "unbalanced" not in str(excinfo.value), "must not echo the user's query"
 
@@ -423,7 +423,7 @@ def test_query_terms_are_bound_never_interpolated(corpus):
     """A payload that would be catastrophic if concatenated into the SQL."""
     payload = "x\") ; DROP TABLE entries; --"
     try:
-        search.search_entries(corpus, 1, payload)
+        search.search_entries(corpus, access.EVERYTHING, 1, payload)
     except search.InvalidQuery:
         pass
     assert corpus.execute("SELECT count(*) FROM entries").fetchone()[0] == 4
@@ -442,21 +442,21 @@ def test_plain_words_are_terms_not_fts5_grammar(corpus):
                  "'2026-01-09T00:00:00Z')")
     conn.commit()
     for query in ("fresh post-ensure", "note: fix", "post-ensure, decision"):
-        rows, _ = search.search_entries(conn, 1, query, limit=50)
+        rows, _ = search.search_entries(conn, access.EVERYTHING, 1, query, limit=50)
         assert len(rows) == 1, f"{query!r} found {len(rows)} rows"
         assert rows[0]["session_id"] == "s-h"
 
 
 def test_plain_words_are_and_ed(corpus):
-    assert search.search_entries(corpus, 1, "bearer palette")[0] == []
+    assert search.search_entries(corpus, access.EVERYTHING, 1, "bearer palette")[0] == []
 
 
 def test_explicit_fts5_expressions_are_honoured(corpus):
-    rows, _ = search.search_entries(corpus, 1, '"vacuum the database"', limit=50)
+    rows, _ = search.search_entries(corpus, access.EVERYTHING, 1, '"vacuum the database"', limit=50)
     assert len(rows) == 1
-    rows, _ = search.search_entries(corpus, 1, "bearer OR palette", limit=50)
+    rows, _ = search.search_entries(corpus, access.EVERYTHING, 1, "bearer OR palette", limit=50)
     assert len(rows) == 2
-    rows, _ = search.search_entries(corpus, 1, "authent*", limit=50)
+    rows, _ = search.search_entries(corpus, access.EVERYTHING, 1, "authent*", limit=50)
     assert len(rows) == 1
 
 
@@ -483,28 +483,28 @@ def test_the_term_branch_is_unreachable_for_a_query_carrying_a_quote(corpus):
     """
     for query in ('x" OR "a', 'x" NEAR "a', 'zzqq" OR "wyyz'):
         assert search._fts_expression(query) == query
-        rows, _ = search.search_entries(corpus, 1, query, limit=50)
+        rows, _ = search.search_entries(corpus, access.EVERYTHING, 1, query, limit=50)
         assert rows == [], "an injected operator must not turn into a match-all"
 
 
 def test_blank_and_oversized_queries_are_invalid(corpus):
     for query in ("", "   ", "x" * (search.MAX_QUERY_LEN + 1)):
         with pytest.raises(search.InvalidQuery):
-            search.search_entries(corpus, 1, query)
+            search.search_entries(corpus, access.EVERYTHING, 1, query)
 
 
 def test_limit_caps_the_rows_and_reports_has_more(corpus):
-    rows, has_more = search.search_entries(corpus, 1, "the OR a OR weekly OR CI OR palette",
+    rows, has_more = search.search_entries(corpus, access.EVERYTHING, 1, "the OR a OR weekly OR CI OR palette",
                                            limit=2)
     assert len(rows) == 2 and has_more is True
-    rows, has_more = search.search_entries(corpus, 1, "bearer", limit=2)
+    rows, has_more = search.search_entries(corpus, access.EVERYTHING, 1, "bearer", limit=2)
     assert len(rows) == 1 and has_more is False
 
 
 def test_since_composes_with_the_query(corpus):
-    rows, _ = search.search_entries(corpus, 1, "weekly OR palette", limit=50)
+    rows, _ = search.search_entries(corpus, access.EVERYTHING, 1, "weekly OR palette", limit=50)
     assert len(rows) == 2
-    rows, _ = search.search_entries(corpus, 1, "weekly OR palette",
+    rows, _ = search.search_entries(corpus, access.EVERYTHING, 1, "weekly OR palette",
                                     since="2026-01-03T00:00:00Z", limit=50)
     assert len(rows) == 1 and "palette" in rows[0]["content_md"]
 
@@ -512,15 +512,15 @@ def test_since_composes_with_the_query(corpus):
 def test_item_type_filter_composes_with_the_query(corpus):
     corpus.execute("INSERT INTO entry_item_types (entry_id, item_type) VALUES (1, 'method')")
     corpus.commit()
-    rows, _ = search.search_entries(corpus, 1, "bearer OR weekly", item_type="method", limit=50)
+    rows, _ = search.search_entries(corpus, access.EVERYTHING, 1, "bearer OR weekly", item_type="method", limit=50)
     assert [r["id"] for r in rows] == [1]
-    rows, _ = search.search_entries(corpus, 1, "bearer OR weekly", item_type="task", limit=50)
+    rows, _ = search.search_entries(corpus, access.EVERYTHING, 1, "bearer OR weekly", item_type="task", limit=50)
     assert rows == []
 
 
 def test_unknown_item_type_is_refused_by_the_substrate(corpus):
     with pytest.raises(ValueError):
-        search.search_entries(corpus, 1, "bearer", item_type="banana")
+        search.search_entries(corpus, access.EVERYTHING, 1, "bearer", item_type="banana")
 
 
 # --------------------------------------------------------------------------- #
@@ -563,7 +563,7 @@ def test_concurrent_insert_and_search_neither_raise_nor_lose_rows(env):
             c = db.connect(env)
             try:
                 while not stop.is_set():
-                    search.search_entries(c, 1, "zeta", limit=50)
+                    search.search_entries(c, access.EVERYTHING, 1, "zeta", limit=50)
             finally:
                 c.close()
         except Exception as exc:  # noqa: BLE001
@@ -582,7 +582,7 @@ def test_concurrent_insert_and_search_neither_raise_nor_lose_rows(env):
     assert errors == []
     conn = db.connect(env)
     try:
-        rows, _ = search.search_entries(conn, 1, "zeta", limit=100)
+        rows, _ = search.search_entries(conn, access.EVERYTHING, 1, "zeta", limit=100)
         integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
     finally:
         conn.close()

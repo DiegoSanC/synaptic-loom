@@ -17,7 +17,7 @@ import sqlite3
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from server import feedback, items, links, ui_render
+from server import access, feedback, items, links, ui_render
 
 TYPE_ORDER = ("decision", "task", "method", "fact")   # the `current` tab's groups
 TYPE_HEADINGS = {"decision": "Decisions", "task": "Tasks", "method": "Methods",
@@ -72,8 +72,8 @@ def _items(conn: sqlite3.Connection, project_id: int, entry_ids: list[int], *,
     found: list[dict] = []
     for start in range(0, len(entry_ids), items.MAX_ENTRY_IDS):
         found.extend(items.items_for_entries(
-            conn, project_id, entry_ids[start:start + items.MAX_ENTRY_IDS],
-            item_type=item_type, q=q))
+            conn, access.EVERYTHING, project_id,
+            entry_ids[start:start + items.MAX_ENTRY_IDS], item_type=item_type, q=q))
     for item in found:
         item["id"] = items.public_id(item["entry_id"], item["ordinal"])
     return found
@@ -147,7 +147,8 @@ def overview(conn: sqlite3.Connection) -> list[dict]:
 
 def pulse(conn: sqlite3.Connection) -> dict:
     """The team totals of the last seven days (``feedback.stats``: names nobody)."""
-    return feedback.stats(conn, _iso(datetime.now(timezone.utc) - timedelta(days=7)))
+    return feedback.stats(conn, access.EVERYTHING,
+                          _iso(datetime.now(timezone.utc) - timedelta(days=7)))
 
 
 # --------------------------------------------------------------------------- #
@@ -353,4 +354,4 @@ def usage(conn: sqlite3.Connection, window: str) -> dict:
     """``feedback.stats`` over one of ``USAGE_WINDOWS`` — team totals, names nobody."""
     days = USAGE_WINDOWS[window]
     floor = None if days is None else _iso(datetime.now(timezone.utc) - timedelta(days=days))
-    return feedback.stats(conn, floor)
+    return feedback.stats(conn, access.EVERYTHING, floor)

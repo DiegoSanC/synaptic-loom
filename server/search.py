@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import sqlite3
 
+from server import access
+
 # Closed label vocabulary (t-entry-item-types). Duplicated client-side in the
 # processor by design: server and client are separate packages and the vocabulary
 # is a frozen contract, not shared code.
@@ -288,16 +290,23 @@ _SELECT = (
     "LEFT JOIN users u ON u.id = e.user_id "
     "WHERE entries_fts MATCH ? AND e.project_id = ?"
 )
-# The label filter, in one place: the ranked branch here and the unranked listing in
-# app.py must agree on what `?type=` MEANS, so they share the fragment instead of
-# each carrying a copy. It appends to a WHERE whose entries table is aliased `e`, and
-# binds one parameter (the label).
+# The label filter, in one place: the ranked and the unranked listing must agree on what
+# `?type=` MEANS, so they share the fragment instead of each carrying a copy. It appends
+# to a WHERE whose entries table is aliased `e`, and binds one parameter (the label).
 ITEM_TYPE_FILTER_SQL = (
     " AND EXISTS (SELECT 1 FROM entry_item_types t "
     "WHERE t.entry_id = e.id AND t.item_type = ?)"
 )
 _SINCE_CLAUSE = " AND e.created_at > ?"
 _ORDER = " ORDER BY rank ASC, e.created_at DESC, e.id DESC LIMIT ?"
+# The unranked listing: the same seven fields, newest first.
+_LIST_SELECT = (
+    "SELECT e.id, e.session_id, e.created_at, e.covered_from, e.covered_to, "
+    "e.content_md, u.name AS author "
+    "FROM entries e LEFT JOIN users u ON u.id = e.user_id "
+    "WHERE e.project_id = ?"
+)
+_LIST_ORDER = " ORDER BY e.created_at DESC, e.id DESC LIMIT ?"
 
 
 def _is_expression(q: str) -> bool:
@@ -358,8 +367,53 @@ def any_term_expression(q: str) -> str | None:
     return " OR ".join(words) if len(words) > 1 else None
 
 
+def _narrow(sql: str, params: list, scope: access.Scope, item_type: str | None,
+            since: str | None) -> str:
+    """``sql`` (entries aliased ``e``) with the scope and the optional filters added to
+    its WHERE; ``params`` gains what they bind."""
+    in_scope, scope_params = scope.where("e.project_id")
+    sql += f" AND {in_scope}"
+    params.extend(scope_params)
+    if item_type is not None:
+        # Server-side filter (never a post-filter of a page): entries with no label
+        # rows — everything written before Block T — simply do not match.
+        sql += ITEM_TYPE_FILTER_SQL
+        params.append(item_type)
+    if since:
+        sql += _SINCE_CLAUSE
+        params.append(since)
+    return sql
+
+
+def list_entries(
+    conn: sqlite3.Connection,
+    scope: access.Scope,
+    project_id: int,
+    *,
+    item_type: str | None = None,
+    since: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+) -> tuple[list[sqlite3.Row], bool]:
+    """The unranked listing: ``(rows, has_more)``, newest first; no row when the project
+    is outside ``scope``. The filters and the limit are those of :func:`search_entries`."""
+    if item_type is not None and item_type not in ITEM_TYPES:
+        raise ValueError("item_type must be one of ITEM_TYPES")
+    limit = max(1, min(int(limit), MAX_LIMIT))
+    params: list = [project_id]
+    sql = _narrow(_LIST_SELECT, params, scope, item_type, since) + _LIST_ORDER
+    params.append(limit + 1)
+    cur = conn.cursor()
+    cur.row_factory = sqlite3.Row
+    try:
+        rows = cur.execute(sql, params).fetchall()
+    finally:
+        cur.close()
+    return rows[:limit], len(rows) > limit
+
+
 def search_entries(
     conn: sqlite3.Connection,
+    scope: access.Scope,
     project_id: int,
     q: str,
     *,
@@ -368,7 +422,8 @@ def search_entries(
     limit: int = DEFAULT_LIMIT,
     any_term: bool = False,
 ) -> tuple[list[sqlite3.Row], bool]:
-    """BM25-ranked hits with snippet/rank. Raises InvalidQuery on FTS5 syntax errors.
+    """BM25-ranked hits with snippet/rank, none when the project is outside ``scope``.
+    Raises InvalidQuery on FTS5 syntax errors.
 
     ``q`` is a user query, mapped to a MATCH expression by `_fts_expression`; it is
     always bound, never concatenated. Rows carry the seven frozen entry fields plus
@@ -389,16 +444,9 @@ def search_entries(
             return [], False
         match_expression = loose
 
-    sql = _SELECT
     params: list = [_SNIPPET_OPEN, _SNIPPET_CLOSE, _SNIPPET_ELLIPSIS, _SNIPPET_TOKENS,
                     match_expression, project_id]
-    if item_type is not None:
-        sql += ITEM_TYPE_FILTER_SQL
-        params.append(item_type)
-    if since:
-        sql += _SINCE_CLAUSE
-        params.append(since)
-    sql += _ORDER
+    sql = _narrow(_SELECT, params, scope, item_type, since) + _ORDER
     # One row over the limit: the cheapest honest `has_more` (same trick as the
     # unranked listing).
     params.append(limit + 1)

@@ -20,8 +20,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
-from server import (auth, auth_events, client_ip, db, extracts, feedback, items, links, plugins,
-                    public_url, recall, search, ui_auth, ui_pages, ui_render)
+from server import (access, auth, auth_events, client_ip, db, extracts, feedback, items, links,
+                    plugins, public_url, recall, search, ui_auth, ui_pages, ui_render)
 # Imported for their side effect: both register their routes on `ui_pages.router` (and
 # their writes in `ui_pages.WRITE_ROUTES`), so they must be imported before
 # `app.include_router(ui_pages.router)` below.
@@ -145,9 +145,52 @@ _PROJECT_SELECT = (
 )
 
 
-def _conflict(conn: sqlite3.Connection, project_id: int) -> JSONResponse:
+def _list_projects(conn: sqlite3.Connection, scope: access.Scope) -> list[sqlite3.Row]:
+    in_scope, params = scope.where("p.id")
+    return conn.execute(f"{_PROJECT_SELECT} WHERE {in_scope} ORDER BY p.id", params).fetchall()
+
+
+def _project_by_remote(conn: sqlite3.Connection, scope: access.Scope,
+                       canonical: str) -> sqlite3.Row | None:
+    in_scope, params = scope.where("p.id")
+    return conn.execute(f"{_PROJECT_SELECT} WHERE p.canonical_remote = ? AND {in_scope}",
+                        (canonical, *params)).fetchone()
+
+
+def _project_by_path(conn: sqlite3.Connection, scope: access.Scope, user_id: int,
+                     hostname: str, path: str) -> sqlite3.Row | None:
+    """The project this user registered from that path of that machine."""
+    in_scope, params = scope.where("p.id")
+    return conn.execute(
+        f"{_PROJECT_SELECT} JOIN project_paths pp ON pp.project_id = p.id "
+        f"WHERE pp.user_id = ? AND pp.hostname = ? AND pp.path = ? AND {in_scope}",
+        (user_id, hostname, path, *params)).fetchone()
+
+
+def _project_exists(conn: sqlite3.Connection, scope: access.Scope, project_id: int) -> bool:
+    in_scope, params = scope.where("id")
+    return conn.execute(f"SELECT 1 FROM projects WHERE id = ? AND {in_scope}",
+                        (project_id, *params)).fetchone() is not None
+
+
+def _projects_of_entries(conn: sqlite3.Connection, scope: access.Scope,
+                         *entry_ids: int) -> dict[int, int]:
+    """{entry id: its project id}, without the entries that do not exist in ``scope``."""
+    in_scope, params = scope.where("project_id")
+    marks = ", ".join("?" for _ in entry_ids)
+    return {row["id"]: row["project_id"] for row in conn.execute(
+        f"SELECT id, project_id FROM entries WHERE id IN ({marks}) AND {in_scope}",
+        (*entry_ids, *params))}
+
+
+def _entry_action(content_md: str) -> str:
+    """What storing this entry does: a digest states a whole project's current decisions,
+    so it is curation; any other entry is a write."""
+    return access.CURATE if ui_render.is_digest(content_md) else access.WRITE
+
+
+def _conflict(row: sqlite3.Row) -> JSONResponse:
     """409 `already_registered` body with the project and who registered it, and when."""
-    row = conn.execute(_PROJECT_SELECT + " WHERE p.id = ?", (project_id,)).fetchone()
     return _err(
         409,
         "already_registered",
@@ -820,13 +863,12 @@ def create_project(payload: ProjectCreate, request: Request):
     uid = request.state.user_id
     conn = db.connect()
     try:
+        scope = access.scope(conn, request, access.SEE)
         if payload.remote_url:
             canonical = normalize(payload.remote_url)
-            existing = conn.execute(
-                "SELECT id FROM projects WHERE canonical_remote = ?", (canonical,)
-            ).fetchone()
+            existing = _project_by_remote(conn, scope, canonical)
             if existing:
-                return _conflict(conn, existing["id"])
+                return _conflict(existing)
             name = payload.name or canonical.rsplit("/", 1)[-1]
             try:
                 cur = conn.execute(
@@ -838,10 +880,10 @@ def create_project(payload: ProjectCreate, request: Request):
             except sqlite3.IntegrityError:
                 # Race: another registration created the same remote between check and insert.
                 conn.rollback()
-                existing = conn.execute(
-                    "SELECT id FROM projects WHERE canonical_remote = ?", (canonical,)
-                ).fetchone()
-                return _conflict(conn, existing["id"])
+                existing = _project_by_remote(conn, scope, canonical)
+                if existing is None:
+                    raise  # a conflict is told only about a project in scope (D25)
+                return _conflict(existing)
             return JSONResponse(
                 status_code=201,
                 # D22: a new project keeps extracts (the column's default).
@@ -850,12 +892,9 @@ def create_project(payload: ProjectCreate, request: Request):
             )
 
         if payload.path and payload.hostname:
-            existing = conn.execute(
-                "SELECT project_id FROM project_paths WHERE user_id = ? AND hostname = ? AND path = ?",
-                (uid, payload.hostname, payload.path),
-            ).fetchone()
+            existing = _project_by_path(conn, scope, uid, payload.hostname, payload.path)
             if existing:
-                return _conflict(conn, existing["project_id"])
+                return _conflict(existing)
             name = payload.name or os.path.basename(payload.path.rstrip("/")) or payload.path
             try:
                 cur = conn.execute(
@@ -873,11 +912,10 @@ def create_project(payload: ProjectCreate, request: Request):
             except sqlite3.IntegrityError:
                 # UNIQUE(user_id, hostname, path): the path was already registered (race).
                 conn.rollback()
-                existing = conn.execute(
-                    "SELECT project_id FROM project_paths WHERE user_id = ? AND hostname = ? AND path = ?",
-                    (uid, payload.hostname, payload.path),
-                ).fetchone()
-                return _conflict(conn, existing["project_id"])
+                existing = _project_by_path(conn, scope, uid, payload.hostname, payload.path)
+                if existing is None:
+                    raise  # as for a remote
+                return _conflict(existing)
             return JSONResponse(
                 status_code=201,
                 content={"id": pid, "canonical_remote": None, "name": name,
@@ -893,16 +931,14 @@ def create_project(payload: ProjectCreate, request: Request):
 def get_projects(request: Request, remote: str | None = None):
     conn = db.connect()
     try:
+        scope = access.scope(conn, request, access.SEE)
         if remote is not None:
             canonical = normalize(remote)
-            row = conn.execute(
-                _PROJECT_SELECT + " WHERE p.canonical_remote = ?", (canonical,)
-            ).fetchone()
+            row = _project_by_remote(conn, scope, canonical)
             if row is None:
                 return _err(404, "project_not_found", f"No project registered for remote '{canonical}'")
             return {"project": _project_dict(row)}
-        rows = conn.execute(_PROJECT_SELECT + " ORDER BY p.id").fetchall()
-        return {"projects": [_project_dict(r) for r in rows]}
+        return {"projects": [_project_dict(r) for r in _list_projects(conn, scope)]}
     finally:
         conn.close()
 
@@ -921,9 +957,8 @@ def create_entry(payload: EntryCreate, request: Request):
             return _err(422, "invalid_items", str(exc))
     conn = db.connect()
     try:
-        proj = conn.execute(
-            "SELECT id, store_extracts FROM projects WHERE canonical_remote = ?", (canonical,)
-        ).fetchone()
+        scope = access.scope(conn, request, _entry_action(payload.content_md))
+        proj = _project_by_remote(conn, scope, canonical)
         if proj is None:
             return _err(404, "project_not_found", f"No project registered for remote '{canonical}'")
         # D22: a project switched off keeps the entry and drops the extract.
@@ -974,7 +1009,7 @@ def create_entry(payload: EntryCreate, request: Request):
 
 
 @app.get("/api/entries/{entry_id}/extract")
-def get_entry_extract(entry_id: int):
+def get_entry_extract(entry_id: int, request: Request):
     """``GET /api/entries/{id}/extract`` (D22) — 200 · 404 ``extract_not_found``.
 
     The redacted text the entry was summarized from. An unknown entry, and one stored
@@ -982,7 +1017,8 @@ def get_entry_extract(entry_id: int):
     """
     conn = db.connect()
     try:
-        found = extracts.fetch(conn, entry_id) if db.is_row_id(entry_id) else None
+        scope = access.scope(conn, request, access.READ_EXTRACT)
+        found = extracts.fetch(conn, scope, entry_id) if db.is_row_id(entry_id) else None
     finally:
         conn.close()
     if found is None:
@@ -1021,11 +1057,8 @@ def create_link(payload: LinkCreate, request: Request):
     """
     conn = db.connect()
     try:
-        rows = conn.execute(
-            "SELECT id, project_id FROM entries WHERE id IN (?, ?)",
-            (payload.from_entry, payload.to_entry),
-        ).fetchall()
-        project_of = {row["id"]: row["project_id"] for row in rows}
+        project_of = _projects_of_entries(conn, access.scope(conn, request, access.CURATE),
+                                          payload.from_entry, payload.to_entry)
         if payload.from_entry not in project_of or payload.to_entry not in project_of:
             return _err(404, "entry_not_found",
                         "Both 'from_entry' and 'to_entry' must be existing entries")
@@ -1091,7 +1124,8 @@ def create_item_link(payload: ItemLinkCreate, request: Request):
     """
     conn = db.connect()
     try:
-        new_id = items.create_link(conn, from_id=payload.from_item, to_id=payload.to_item,
+        new_id = items.create_link(conn, access.scope(conn, request, access.CURATE),
+                                   from_id=payload.from_item, to_id=payload.to_item,
                                    kind=payload.kind, rationale=payload.rationale,
                                    user_id=request.state.user_id, created_at=db.iso_now(),
                                    origin=payload.origin)
@@ -1111,8 +1145,9 @@ def revoke_item_link(link_id: int, payload: ItemLinkRevoke, request: Request):
     """
     conn = db.connect()
     try:
-        return items.revoke_link(conn, link_id, user_id=request.state.user_id,
-                                 reason=payload.reason, revoked_at=db.iso_now())
+        return items.revoke_link(conn, access.scope(conn, request, access.CURATE), link_id,
+                                 user_id=request.state.user_id, reason=payload.reason,
+                                 revoked_at=db.iso_now())
     except items.LinkRefused as exc:
         return _err(exc.status, exc.code, exc.detail)
     finally:
@@ -1130,7 +1165,8 @@ def create_feedback(payload: FeedbackCreate, request: Request):
     """
     conn = db.connect()
     try:
-        found = items.find_item(conn, payload.item)
+        found = items.find_item(conn, access.scope(conn, request, access.WRITE),
+                                payload.item)
         if found is None:
             return _err(404, "item_not_found",
                         f"No item {payload.item}: the entry does not exist or has no items")
@@ -1151,7 +1187,7 @@ def create_feedback(payload: FeedbackCreate, request: Request):
 
 
 @app.get("/api/stats")
-def get_stats(since: str | None = None):
+def get_stats(request: Request, since: str | None = None):
     """``GET /api/stats[?since=<ISO>]`` (slice F) — the pilot's team totals: recalls by
     source, feedback by verdict, the ten most useful items. No field names a person."""
     floor = None
@@ -1161,7 +1197,7 @@ def get_stats(since: str | None = None):
             return _err(422, "invalid_since", "'since' must be an ISO-8601 date or time")
     conn = db.connect()
     try:
-        return feedback.stats(conn, floor)
+        return feedback.stats(conn, access.scope(conn, request, access.READ), floor)
     finally:
         conn.close()
 
@@ -1257,6 +1293,7 @@ def _invalid_fallback() -> JSONResponse:
 @app.get("/api/projects/{project_id}/items")
 def list_items(
     project_id: int,
+    request: Request,
     entry_ids: str | None = None,
     q: str | None = None,
     item_type: str | None = Query(None, alias="type"),
@@ -1283,11 +1320,12 @@ def list_items(
                     f"{items.MAX_ENTRY_IDS} comma-separated entry ids")
     conn = db.connect()
     try:
-        if conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+        scope = access.scope(conn, request, access.READ)
+        if not _project_exists(conn, scope, project_id):
             return _err(404, "project_not_found", f"No project with id {project_id}")
         try:
             found = items.items_for_entries(
-                conn, project_id, ids, item_type=item_type, q=q,
+                conn, scope, project_id, ids, item_type=item_type, q=q,
                 any_term=fallback == search.MATCH_ANY_TERM)
         except search.InvalidQuery:
             return _err(422, "invalid_query",
@@ -1321,7 +1359,8 @@ def list_entries(
         return _invalid_fallback()
     conn = db.connect()
     try:
-        if conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+        scope = access.scope(conn, request, access.READ)
+        if not _project_exists(conn, scope, project_id):
             return _err(404, "project_not_found", f"No project with id {project_id}")
 
         if q is not None:
@@ -1333,7 +1372,7 @@ def list_entries(
             any_term = False
             try:
                 rows, has_more = search.search_entries(
-                    conn, project_id, q, item_type=item_type, since=since, limit=limit
+                    conn, scope, project_id, q, item_type=item_type, since=since, limit=limit
                 )
                 if (fallback == search.MATCH_ANY_TERM and not has_more
                         and all(ui_render.is_digest(row["content_md"]) for row in rows)
@@ -1347,7 +1386,7 @@ def list_entries(
                     # client's own test (`curate.is_digest`) agrees on the frontmatter
                     # okf writes, `type: digest` unquoted.
                     loose, loose_more = search.search_entries(
-                        conn, project_id, q, item_type=item_type, since=since,
+                        conn, scope, project_id, q, item_type=item_type, since=since,
                         limit=limit, any_term=True)
                     if loose:
                         rows, has_more, any_term = loose, loose_more, True
@@ -1359,28 +1398,8 @@ def list_entries(
                 for entry in entries:
                     entry["match_mode"] = search.MATCH_ANY_TERM
         else:
-            sql = (
-                "SELECT e.id, e.session_id, e.created_at, e.covered_from, e.covered_to, "
-                "e.content_md, u.name AS author "
-                "FROM entries e LEFT JOIN users u ON u.id = e.user_id "
-                "WHERE e.project_id = ?"
-            )
-            params: list = [project_id]
-            if item_type is not None:
-                # Server-side filter (never a post-filter of a page): entries with no
-                # label rows — everything written before Block T — simply do not match.
-                # Same fragment the ranked branch uses, so the two cannot drift apart.
-                sql += search.ITEM_TYPE_FILTER_SQL
-                params.append(item_type)
-            if since:
-                sql += " AND e.created_at > ?"
-                params.append(since)
-            sql += " ORDER BY e.created_at DESC, e.id DESC LIMIT ?"
-            params.append(limit + 1)
-
-            rows = conn.execute(sql, params).fetchall()
-            has_more = len(rows) > limit
-            rows = rows[:limit]
+            rows, has_more = search.list_entries(
+                conn, scope, project_id, item_type=item_type, since=since, limit=limit)
             entries = _with_links(conn, [_entry_dict(r) for r in rows])
         entries = _with_occurred_at(conn, entries)
 

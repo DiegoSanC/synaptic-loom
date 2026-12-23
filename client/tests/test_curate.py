@@ -79,7 +79,7 @@ def test_pool_query_finds_the_related_entry_through_the_real_index(tmp_path):
     shows exactly that — the raw text finds NOTHING, the OR expression finds the
     reversal it is looking for.
     """
-    from server import search
+    from server import access, search
 
     conn = _fts_corpus(tmp_path / "pool.db", [OLD_REST, *NOISE])
     try:
@@ -87,12 +87,13 @@ def test_pool_query_finds_the_related_entry_through_the_real_index(tmp_path):
         # `search_entries` rewrites into an implicit AND, so the entry's own words
         # demand a candidate containing ALL of them.
         raw_hits, _ = search.search_entries(
-            conn, 1, "Switch the sync API to gRPC reverses the earlier REST decision")
+            conn, access.EVERYTHING, 1,
+            "Switch the sync API to gRPC reverses the earlier REST decision")
         assert raw_hits == [], "control: the raw entry text ANDs every term (wave-i)"
 
         query = curate.pool_query(NEW_GRPC)
         assert query is not None and " OR " in query and len(query) <= 512
-        hits, _ = search.search_entries(conn, 1, query, limit=8)
+        hits, _ = search.search_entries(conn, access.EVERYTHING, 1, query, limit=8)
         assert hits, "an OR expression must return a non-empty candidate pool"
         assert any("Use REST for the sync API" in h["content_md"] for h in hits)
     finally:
@@ -654,8 +655,9 @@ class _LocalApi:
                 # built by `_corpus_db` has no `entry_items` table, which the handler
                 # answers as the server with no items would: nothing itemized.
                 try:
-                    resp = app_module.list_items(1, entry_ids=(params or {}).get(
-                        "entry_ids"), q=None, item_type=None)
+                    resp = app_module.list_items(
+                        1, SimpleNamespace(state=SimpleNamespace(user_id=1)),
+                        entry_ids=(params or {}).get("entry_ids"), q=None, item_type=None)
                 except sqlite3.OperationalError:
                     return _Resp(200, {"items": []})
                 if isinstance(resp, dict):
@@ -682,7 +684,8 @@ class _LocalApi:
                 if index in self.fail_posts:
                     return _Resp(500, {"error": "internal_error"})
                 resp = app_module.create_link(
-                    app_module.LinkCreate(**body_json), None)
+                    app_module.LinkCreate(**body_json),
+                    SimpleNamespace(state=SimpleNamespace(user_id=1)))
                 return _Resp(resp.status_code, _JSON.loads(resp.body))
             if method == "POST" and path == "/api/item-links":
                 index = len(self.posted)
@@ -1590,11 +1593,11 @@ def test_curate_without_a_usable_scanner_refuses_before_any_llm_call(tmp_path, m
 # --- `origin`: who decided the link (DESIGN §6.2) ---------------------------- #
 def _served_origins(db_path) -> list[tuple]:
     """(from, to, origin) of every link into entry 1's items, as the server serves them."""
-    from server import db, items
+    from server import access, db, items
 
     conn = db.connect(str(db_path))
     try:
-        served = items.items_for_entries(conn, 1, [1])
+        served = items.items_for_entries(conn, access.EVERYTHING, 1, [1])
     finally:
         conn.close()
     return [(link["from"], f"{item['entry_id']}.{item['ordinal']}", link["origin"])
