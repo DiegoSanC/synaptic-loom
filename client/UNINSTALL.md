@@ -70,9 +70,10 @@ rm -rf ~/.loom
 ```
 
 This removes the marker queue, the pointer (`state.json`), the registration cache, the
-quarantine, the `failed/` directory, the logs, the copied prompt, the copied hook and the
-venv. It does not affect your Claude Code transcripts (`~/.claude/projects/`) nor the data
-already uploaded to the central server.
+`undelivered/` directory (summaries not uploaded yet: session content), the quarantine
+(session content too), the `failed/` directory, the logs, the copied prompt, the copied hook
+and the venv. It does not affect your Claude Code transcripts (`~/.claude/projects/`) nor
+the data already uploaded to the central server.
 
 ## 3. The venv
 

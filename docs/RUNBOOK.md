@@ -403,6 +403,32 @@ running `off --purge` again rewrites it.
 Backups and volume snapshots taken **before** the purge (§3) keep the extracts until
 their retention removes them (D8/D18).
 
+#### Deploying session time and link origin (`occurred_at`, `origin`)
+
+The release that stores when a session happened (`occurred_at` on `POST /api/entries`) and
+who decided a link (`origin` on `POST /api/item-links`) adds one column to each of two
+existing tables at boot: `entries.occurred_at` and `item_links.origin`. Existing rows keep
+`NULL`, which reads as "unknown". Order matters, because an **old server answers `201` and
+silently drops** both fields:
+
+1. Take an on-demand snapshot first (§3a), as for every release that migrates at boot.
+2. `fly deploy --ha=false`, then check `GET /api/health` and prove the new server is the one
+   answering: an authenticated `POST /api/item-links` with
+   `{"from": "999999.1", "to": "999998.1", "kind": "supersedes", "origin": "deploy probe"}`
+   must be a `422 validation_error` that names `origin`. A `404 item_not_found` is the old
+   server. Neither stores anything.
+3. Only then update the clients (`install.sh --update`).
+
+**What the wrong order loses for good:** the session time of every entry, and the origin of
+every link, that an updated client posts before the server is upgraded. Sending them again
+does not repair it: the upgraded server answers `409` (`duplicate_entry`, `duplicate_link`)
+and keeps the row without the value. There is no backfill. The entries and links themselves
+are stored whole.
+
+An older client works against the new server: its entries have no session time and its links
+no origin. Rolling the image back after step 2 keeps the values already stored, although the
+old image does not serve them; what it accepts in that window is stored without them.
+
 #### Rollback restores the IMAGE, not the data
 
 Fly's own wording. `fly deploy --image` puts an old image back; it does **not** roll back
@@ -1380,6 +1406,21 @@ you the verbose pass). To force one pass immediately:
 - **Quarantine** (a secret detected in a summary): review the file in
   `~/.loom/quarantine/`, redact it and upload it with
   `~/.loom/venv/bin/loom push-quarantine <file>` (it rescans; rejects if still dirty).
+- **Undelivered summaries** (`~/.loom/undelivered/`): the summary of a session whose upload
+  has not been confirmed, one file per summary (directory `0700`, files `0600`). The next
+  pass posts it instead of paying for a second model call. **The files hold session
+  content**, like quarantine. There is nothing to do by hand: a file goes when its entry is
+  delivered, quarantined or dropped, when its marker leaves `queue/`, and when its project
+  is not enabled on this machine (opt-in mode) — `loom disable` deletes it at once, with the server down
+  or capture paused too. Deleting one yourself is safe and costs one model call. In
+  `~/.loom/log/processor.log`:
+
+  | Line | Means | Action |
+  |---|---|---|
+  | `summary_replayed  no summarizer call` | a stored summary was used again; a later line of the same session says how its upload ended | none, unless it repeats on every pass: then read that later line (`kept_network_error`, `kept_auth_rejected`, `kept_registry_error`, `error  unexpected status …`) |
+  | `summary_not_stored  <error>` | the file could not be written; the entry was posted anyway, and only a failed upload costs a second model call | check the free space and the permissions of `~/.loom/undelivered/` |
+  | `undelivered_not_pruned  <error>` | a cleanup of the directory failed, so a file may have outlived its marker or its project; the next pass tries again | if it repeats, check the permissions of `~/.loom/`; deleting the files by hand is safe |
+
 - **Stuck marker** (`failed/`, `adapter_error`, `registry_error`, `pipeline_error`): shows up in
   `loom status`. Diagnose in `~/.loom/log/processor.log` and `~/.loom/log/hook.log`.
   - `registry_error` / `kept_server_unreachable` are self-healing: they retry on the next
@@ -1798,8 +1839,9 @@ or rehearsal on macOS can substitute.
 ## 8. Uninstalling
 
 **Stopping one repository, not the client:** `loom disable` inside the repo (D9). From
-then on this machine skips that project's sessions with `dropped_not_enabled`; nothing
-already uploaded is touched (entries are append-only). `loom enable` reverses it.
+then on this machine skips that project's sessions with `dropped_not_enabled`, and any
+summary of it still waiting in `~/.loom/undelivered/` is deleted; nothing already uploaded
+is touched (entries are append-only). `loom enable` captures again from then on.
 
 Client: remove the periodic trigger **first**, while the checkout is still around — it
 handles both branches (systemd units and/or the crontab block), backs the crontab up before

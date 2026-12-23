@@ -205,7 +205,7 @@ touches your global Python — the venv sits inside `~/.loom`. With `CLAUDE_CONF
 
 | What | Change | Undo |
 |---|---|---|
-| `~/.loom/` | New directory: the venv, `config.json` (chmod 600, holds your token), the marker queue, quarantine, `failed/`, logs, prompts, the session hook, backups. | `rm -rf ~/.loom` |
+| `~/.loom/` | New directory: the venv, `config.json` (chmod 600, holds your token), the marker queue, `undelivered/` and quarantine (both hold **session content**: summaries not uploaded yet, and entries stopped by the secret scan), `failed/`, logs, prompts, the session hook, backups. | `rm -rf ~/.loom` |
 | `~/.claude/settings.json` | Adds one SessionEnd hook entry. Merged with `jq`, never overwritten; every other setting preserved. | timestamped `settings.json.bak-<ts>` |
 | `~/.claude/CLAUDE.md` | Adds one block between `<!-- loom:start -->` and `<!-- loom:end -->`: the rule that makes your agent run `loom check` when a task begins. Not one byte outside the markers is touched; the file is created if absent. | timestamped backup, or delete the block |
 | `~/.claude/skills/` | Three skills: `loom`, `loom-register`, `loom-feedback`. | delete the three directories |
@@ -232,6 +232,7 @@ One request per captured session (`client/loom/processor.py`, the entry payload)
   "session_id":     "…",
   "covered_from":   "<uuid>",                // the range summarized
   "covered_to":     "<uuid>",
+  "occurred_at":    "2026-07-24T12:20:15Z",  // when that range ended, below
   "content_md":     "## Decisions\n- …",     // THE SUMMARY
   "content_hash":   "sha256:…",
   "model":          "sonnet",
@@ -241,6 +242,11 @@ One request per captured session (`client/loom/processor.py`, the entry payload)
   "extract":        "[user]: …\n[assistant]: …"  // D22, below
 }
 ```
+
+**`occurred_at`** is the time of the last message the entry covers, in UTC, to the second.
+It tells the server, and any teammate who reads the entry through its API, **when that part
+of your session ended**, so roughly when you were working, also when the entry is uploaded
+hours later. It is left out when the transcript does not date that message.
 
 **The extract** is the text the summarizer read: the session's new turns, your messages,
 the agent's replies and its tool calls and results, with every value gitleaks finds
@@ -459,6 +465,9 @@ Stop capturing one repo, from this machine, keeping everything else:
 ```bash
 cd <project> && ~/.loom/venv/bin/loom disable
 ```
+
+It also deletes the project's summaries still waiting in `~/.loom/undelivered/`, with or
+without a connection. What is already uploaded stays.
 
 Stop the background job but keep the client:
 

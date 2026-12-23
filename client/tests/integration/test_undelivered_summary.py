@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -335,6 +336,12 @@ def test_no_stored_file_outlives_its_marker(env, summarizer, how):
     assert summarizer.runs == 1
 
 
+def _without_ages(status: str) -> str:
+    """``loom status`` with its two relative times, the age of a marker and that of the
+    registry cache, blanked: they change with the clock and nothing else."""
+    return re.sub(r"(\(age |refreshed )\d+[dhms](?: \d+[dhms])*", r"\1<age>", status)
+
+
 def test_status_and_doctor_count_the_session_once_and_report_no_error_for_the_store(
         env, summarizer, monkeypatch, capsys):
     Server(env, 503)
@@ -347,12 +354,13 @@ def test_status_and_doctor_count_the_session_once_and_report_no_error_for_the_st
     def both() -> tuple[str, list[str]]:
         cli.main(["status"])
         # The stub answers `--version` with a new number every time: leave that part out.
-        status = capsys.readouterr().out.split("Claude Code version:")[0]
+        status = _without_ages(capsys.readouterr().out.split("Claude Code version:")[0])
         cli.main(["doctor"])
         return status, [line for line in capsys.readouterr().out.splitlines()
                         if line.lstrip().startswith(("✗", "⚠")) and "Summary of" not in line]
 
     status, doctor = both()
+    assert "(age <age>)" in status and "1 project(s), refreshed <age> ago" in status
     assert "Pending markers (queue/): 1" in status
     assert "Parked (failed/): 0" in status and "Quarantine (quarantine/): 0" in status
     path.unlink()
@@ -397,3 +405,132 @@ def test_each_session_gets_its_own_stored_summary(env, summarizer, tmp_path):
     summaries = {e["session_id"]: e["content_md"] for e in server.held.values()}
     assert "Summary of run 1." in summaries["sess-a"]
     assert "Summary of run 2." in summaries["sess-b"]
+
+
+# --- A project switched off on this machine (D9) keeps no stored summary ------------------
+def _expire_registry_cache(env) -> None:
+    path = env.home / "projects_cache.json"
+    cache = json.loads(path.read_text("utf-8"))
+    path.write_text(json.dumps({**cache, "fetched_at": "2026-07-01T00:00:00Z"}), "utf-8")
+
+
+def _break(env, how: str) -> None:
+    """Put the machine in the state ``how`` names; all but ``online`` keep a pass from
+    ever reaching the local gate of step 3b."""
+    data = env.config_json()
+    if how == "paused":
+        data["scanner"] = {"engine": "regex"}           # an engine capture refuses (D16)
+    elif how == "server-down":
+        data["server_url"] = "http://127.0.0.1:1"
+        _expire_registry_cache(env)
+    elif how == "401":
+        _expire_registry_cache(env)
+        env.httpserver.clear_all_handlers()
+        env.httpserver.expect_request("/api/projects").respond_with_json(
+            {"error": "unauthorized", "detail": "Device token revoked"}, status=401)
+    (env.home / "config.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+SWITCHED_OFF = [("server-down", "kept_server_unreachable", True),
+                ("401", "kept_server_unreachable", True),
+                ("paused", "paused_no_scanner", True),
+                ("online", "dropped_not_enabled", False)]
+
+
+@pytest.mark.parametrize("how, action, marker_kept", SWITCHED_OFF)
+def test_disable_deletes_the_stored_summary_and_leaves_the_marker_to_the_pass(
+        env, summarizer, monkeypatch, how, action, marker_kept):
+    Server(env, 503)
+    env.set_local_state("enabled")
+    cfg = env.config(summarizer.bin, capture_mode="opt_in")
+    marker = env.drop_marker("sess-off")
+    processor.run_once(cfg)
+    assert len(_stored(env)) == 1
+    before = marker.read_bytes()
+    _break(env, how)
+    monkeypatch.setenv("LOOM_HOME", str(env.home))
+    monkeypatch.chdir(env.repo)
+    requests = len(env.httpserver.log)
+
+    assert cli.main(["disable"]) == 0
+    assert _stored(env) == []
+    assert len(env.httpserver.log) == requests          # decided here, no server call
+    assert marker.read_bytes() == before
+
+    assert _actions(processor.run_once(processor.Config.load(env.home))) == [action]
+    assert marker.exists() is marker_kept
+    assert not marker_kept or marker.read_bytes() == before
+    assert _stored(env) == []
+    assert summarizer.runs == 1 and len(env.posted_entries()) == 1
+
+
+@pytest.mark.parametrize("decision", ["disabled", "undecided"])
+@pytest.mark.parametrize("how, action, marker_kept", SWITCHED_OFF)
+def test_a_pass_deletes_the_stored_summary_of_a_project_not_enabled_here(
+        env, summarizer, how, action, marker_kept, decision):
+    """The decision did not go through ``loom disable`` (a file edited by hand), or a pass
+    stored the summary after it."""
+    Server(env, 503)
+    env.set_local_state("enabled")
+    cfg = env.config(summarizer.bin, capture_mode="opt_in")
+    marker = env.drop_marker("sess-off")
+    processor.run_once(cfg)
+    assert len(_stored(env)) == 1
+    _break(env, how)
+    if decision == "disabled":
+        env.set_local_state("disabled")
+    else:
+        (env.home / "projects_local.json").unlink()
+
+    assert _actions(processor.run_once(processor.Config.load(env.home))) == [action]
+
+    assert _stored(env) == []
+    assert marker.exists() is marker_kept
+    assert summarizer.runs == 1 and len(env.posted_entries()) == 1
+
+
+def test_a_project_disabled_while_its_summary_is_posted_keeps_none_after_the_pass(
+        env, summarizer):
+    Server(env)
+    env.httpserver.clear_all_handlers()
+    env.register_projects()
+
+    def disable_then_refuse(_request):
+        env.set_local_state("disabled")
+        return Response(status=503)
+
+    env.httpserver.expect_request("/api/entries").respond_with_handler(disable_then_refuse)
+    env.set_local_state("enabled")
+    marker = env.drop_marker("sess-midpass")
+
+    report = processor.run_once(env.config(summarizer.bin, capture_mode="opt_in"))
+
+    assert _actions(report) == ["kept_network_error"]
+    assert marker.exists()
+    assert _stored(env) == []
+
+
+@pytest.mark.parametrize("how, action", [
+    ("server-down", "kept_server_unreachable"), ("401", "kept_server_unreachable"),
+    ("paused", "paused_no_scanner")])
+def test_disabling_one_project_keeps_the_stored_summary_of_an_enabled_one(
+        env, summarizer, monkeypatch, tmp_path, how, action):
+    Server(env, 503)
+    env.set_local_state("enabled")
+    env.config(summarizer.bin, capture_mode="opt_in")
+    env.drop_marker("sess-on")
+    processor.run_once(processor.Config.load(env.home))
+    [kept] = _stored(env)
+    before = kept.read_bytes()
+    other = tmp_path / "other-repo"
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    subprocess.run(["git", "-C", str(other), "remote", "add", "origin",
+                    "git@github.com:org/other.git"], check=True)
+    _break(env, how)
+    monkeypatch.setenv("LOOM_HOME", str(env.home))
+    monkeypatch.chdir(other)
+
+    assert cli.main(["disable"]) == 0
+    assert _actions(processor.run_once(processor.Config.load(env.home))) == [action]
+
+    assert [p.read_bytes() for p in _stored(env)] == [before]

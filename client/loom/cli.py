@@ -69,7 +69,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from loom import auth, curate, okf, plugins, processor, projects_local, scan_engine
+from loom import (auth, curate, okf, plugins, processor, projects_local, scan_engine,
+                  undelivered)
 from loom.api_client import ApiClient, ServerUnreachable
 from loom.config import (
     CAPTURE_MODE_ALL_REGISTERED,
@@ -588,6 +589,7 @@ def cmd_disable(args: argparse.Namespace) -> int:
         print(f"Capture disabled on this machine for {canonical}.")
     else:
         print(f"{canonical} was already disabled on this machine.")
+    undelivered.discard_not_enabled(cfg)
     return 0
 
 
