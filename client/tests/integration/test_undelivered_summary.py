@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -335,6 +336,12 @@ def test_no_stored_file_outlives_its_marker(env, summarizer, how):
     assert summarizer.runs == 1
 
 
+def _without_ages(status: str) -> str:
+    """``loom status`` with its two relative times, the age of a marker and that of the
+    registry cache, blanked: they change with the clock and nothing else."""
+    return re.sub(r"(\(age |refreshed )\d+[dhms](?: \d+[dhms])*", r"\1<age>", status)
+
+
 def test_status_and_doctor_count_the_session_once_and_report_no_error_for_the_store(
         env, summarizer, monkeypatch, capsys):
     Server(env, 503)
@@ -347,12 +354,13 @@ def test_status_and_doctor_count_the_session_once_and_report_no_error_for_the_st
     def both() -> tuple[str, list[str]]:
         cli.main(["status"])
         # The stub answers `--version` with a new number every time: leave that part out.
-        status = capsys.readouterr().out.split("Claude Code version:")[0]
+        status = _without_ages(capsys.readouterr().out.split("Claude Code version:")[0])
         cli.main(["doctor"])
         return status, [line for line in capsys.readouterr().out.splitlines()
                         if line.lstrip().startswith(("✗", "⚠")) and "Summary of" not in line]
 
     status, doctor = both()
+    assert "(age <age>)" in status and "1 project(s), refreshed <age> ago" in status
     assert "Pending markers (queue/): 1" in status
     assert "Parked (failed/): 0" in status and "Quarantine (quarantine/): 0" in status
     path.unlink()
