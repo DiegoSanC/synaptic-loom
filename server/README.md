@@ -12,7 +12,6 @@ Normative contracts in `DESIGN.md §6.2`; schema in `DESIGN.md §6.1` / `server/
 | `client_ip.py` | `LOOM_CLIENT_IP_SOURCE`: which address keys those windows and the audit line (D17) |
 | `db.py` | `sqlite3` connection (WAL, `foreign_keys=ON`, `busy_timeout`), idempotent schema, `hash_token` / `iso_now` helpers |
 | `normalize.py` | Normalization of the git remote into a canonical identity (server-side authority) |
-| `access.py` | D25: `Scope`, the set of projects a request may touch for one action, and the one function that produces it |
 | `admin.py` | Admin CLI: `invite` / `listdevices` / `revokedevice` (machines) · `listusers` / `deactivate` / `promote` / `demote` (people; roles are D20's) · `extracts` (a project's stored extracts, D22) · `adduser` (break-glass, see below) |
 | `extracts.py` | D22: the redacted extract kept next to each entry (`entry_extracts`, zlib, never indexed) and the per-project `store_extracts` switch |
 | `schema.sql` | Literal schema (never rewritten) |

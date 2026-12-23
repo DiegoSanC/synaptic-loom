@@ -291,8 +291,8 @@ _SELECT = (
     "WHERE entries_fts MATCH ? AND e.project_id = ?"
 )
 # The label filter, in one place: the ranked and the unranked listing must agree on what
-# `?type=` MEANS, so they share the fragment instead of each carrying a copy. It appends to a WHERE whose entries table is aliased `e`, and
-# binds one parameter (the label).
+# `?type=` MEANS, so they share the fragment instead of each carrying a copy. It appends
+# to a WHERE whose entries table is aliased `e`, and binds one parameter (the label).
 ITEM_TYPE_FILTER_SQL = (
     " AND EXISTS (SELECT 1 FROM entry_item_types t "
     "WHERE t.entry_id = e.id AND t.item_type = ?)"
