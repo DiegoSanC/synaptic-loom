@@ -5,7 +5,16 @@ import re
 import httpx
 import pytest
 
-from server import db
+from server import db, rate_limit
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The rate limiter's clock, which moves only when the test sets ``clock[0]``: the
+    seconds it tells a client to wait must not depend on how fast the test runs."""
+    now = [1_000.0]
+    monkeypatch.setattr(rate_limit, "monotonic", lambda: now[0])
+    return now
 
 
 # --------------------------------------------------------------------------- #
@@ -17,7 +26,7 @@ def test_health_needs_no_auth(client):
     assert r.json() == {"status": "ok", "version": "0.1.0"}
 
 
-def test_health_allows_proxy_checks_but_bounds_a_one_ip_burst(client):
+def test_health_allows_proxy_checks_but_bounds_a_one_ip_burst(client, clock):
     headers = {"Fly-Client-IP": "192.0.2.40"}
 
     for _ in range(120):
@@ -127,7 +136,7 @@ def test_each_bearer_auth_failure_shape_is_audited(
     assert f"outcome={outcome}" in caplog.text
 
 
-def test_one_ip_is_rate_limited_after_ten_failed_auth_attempts(client, caplog):
+def test_one_ip_is_rate_limited_after_ten_failed_auth_attempts(client, caplog, clock):
     headers = {
         "Authorization": "Bearer always-invalid",
         "Fly-Client-IP": "203.0.113.18",
@@ -149,11 +158,7 @@ def test_one_ip_is_rate_limited_after_ten_failed_auth_attempts(client, caplog):
     assert client.get("/api/projects", headers=other_ip).status_code == 401
 
 
-def test_failed_auth_allowance_recovers_after_one_minute(client, monkeypatch):
-    from server import rate_limit
-
-    now = [1_000.0]
-    monkeypatch.setattr(rate_limit, "monotonic", lambda: now[0])
+def test_failed_auth_allowance_recovers_after_one_minute(client, clock):
     headers = {
         "Authorization": "Bearer always-invalid",
         "Fly-Client-IP": "203.0.113.23",
@@ -163,7 +168,7 @@ def test_failed_auth_allowance_recovers_after_one_minute(client, monkeypatch):
         assert client.get("/api/projects", headers=headers).status_code == 401
     assert client.get("/api/projects", headers=headers).status_code == 429
 
-    now[0] += 61
+    clock[0] += 61
     assert client.get("/api/projects", headers=headers).status_code == 401
 
 
