@@ -298,7 +298,9 @@ quarantine and `failed/` per P4/P5 (§1).
 | secret detected | entry → `quarantine/`, advance the pointer, no POST | `loom status` + `loom push-quarantine` |
 | POST 201 or 409 | advance the pointer, clear the marker | — |
 | POST 5xx / network | keep the marker (no attempts); the next pass posts the stored summary, no model call (step 9) | `loom status` |
-| POST 404 (project deleted on the server) | keep the marker, `registry_error` | `loom status` |
+| POST 401 / 403 (the credential is refused) | keep the marker (no attempts), log `kept_auth_rejected`; the next pass posts the stored summary, no model call (step 9) | `loom status`: "AUTH REJECTED"; `loom doctor` |
+| POST 404 (project deleted on the server) | keep the marker (no attempts), `registry_error`; the next pass posts the stored summary, no model call (step 9) | `loom status` |
+| POST 422, or any status not listed here | keep the marker (no attempts), log `error` with the status; every pass posts the stored summary again, no model call (step 9), until the server accepts it or the delta, the model or the prompt version changes | `loom status` |
 | marker file is not a JSON object (durable corruption) | move it to `failed/` unread | `loom status` |
 | `_process_marker` raised (bug or environment) | keep the marker, `attempts+1`, flag `pipeline_error`; ≥3 → move to `failed/` | `loom status` |
 | a second concurrent processor | flock → exit 0 | — |
