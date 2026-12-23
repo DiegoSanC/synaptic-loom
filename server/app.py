@@ -1155,7 +1155,7 @@ def create_feedback(payload: FeedbackCreate, request: Request):
 
 
 @app.get("/api/stats")
-def get_stats(since: str | None = None):
+def get_stats(request: Request, since: str | None = None):
     """``GET /api/stats[?since=<ISO>]`` (slice F) — the pilot's team totals: recalls by
     source, feedback by verdict, the ten most useful items. No field names a person."""
     floor = None
@@ -1165,7 +1165,7 @@ def get_stats(since: str | None = None):
             return _err(422, "invalid_since", "'since' must be an ISO-8601 date or time")
     conn = db.connect()
     try:
-        return feedback.stats(conn, floor)
+        return feedback.stats(conn, access.scope(conn, request, access.READ), floor)
     finally:
         conn.close()
 

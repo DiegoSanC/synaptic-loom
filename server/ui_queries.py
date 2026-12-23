@@ -147,7 +147,8 @@ def overview(conn: sqlite3.Connection) -> list[dict]:
 
 def pulse(conn: sqlite3.Connection) -> dict:
     """The team totals of the last seven days (``feedback.stats``: names nobody)."""
-    return feedback.stats(conn, _iso(datetime.now(timezone.utc) - timedelta(days=7)))
+    return feedback.stats(conn, access.EVERYTHING,
+                          _iso(datetime.now(timezone.utc) - timedelta(days=7)))
 
 
 # --------------------------------------------------------------------------- #
@@ -353,4 +354,4 @@ def usage(conn: sqlite3.Connection, window: str) -> dict:
     """``feedback.stats`` over one of ``USAGE_WINDOWS`` — team totals, names nobody."""
     days = USAGE_WINDOWS[window]
     floor = None if days is None else _iso(datetime.now(timezone.utc) - timedelta(days=days))
-    return feedback.stats(conn, floor)
+    return feedback.stats(conn, access.EVERYTHING, floor)

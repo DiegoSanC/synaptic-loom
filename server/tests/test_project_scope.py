@@ -8,7 +8,7 @@ import zlib
 
 import pytest
 
-from server import access, db, extracts, items
+from server import access, db, extracts, feedback, items
 
 ALPHA, BETA = access.only({1}), access.only({2})
 NOTHING, EVERYTHING = access.only(()), access.EVERYTHING
@@ -192,3 +192,43 @@ def test_items_for_entries_reads_only_the_projects_in_scope(conn, scope, alpha, 
     assert served(1) == alpha
     assert served(2) == beta
     assert served(UNUSED) == []
+
+
+# --------------------------------------------------------------------------- #
+# feedback.stats                                                               #
+# --------------------------------------------------------------------------- #
+TOP_ALPHA = {"item": "1.1", "project": "alpha", "item_type": "decision", "useful": 1}
+TOP_BETA = {"item": "3.1", "project": "beta", "item_type": "decision", "useful": 2}
+
+
+@pytest.mark.parametrize("scope, recalls, verdicts, top", [
+    (ALPHA, (1, 0), (1, 0, 0), [TOP_ALPHA]),
+    (BETA, (1, 1), (2, 0, 1), [TOP_BETA]),
+    (NOTHING, (0, 0), (0, 0, 0), []),
+    (access.only({UNUSED}), (0, 0), (0, 0, 0), []),
+    (EVERYTHING, (2, 1), (3, 0, 1), [TOP_BETA, TOP_ALPHA]),
+])
+def test_stats_counts_only_the_projects_in_scope(conn, scope, recalls, verdicts, top):
+    assert feedback.stats(conn, scope, None) == {
+        "since": None,
+        "recalls": dict(zip(("skill", "cli"), recalls)),
+        "feedback": dict(zip(("useful", "not_applicable", "stale"), verdicts)),
+        "top_useful": top,
+    }
+
+
+def test_the_most_useful_items_are_chosen_among_those_in_scope(conn):
+    """Ten items of beta that two people found useful fill the whole list; the one of
+    alpha that one person did is still the first of alpha's."""
+    for n in range(2, 12):
+        conn.execute("INSERT INTO entry_items (id, entry_id, ordinal, item_type, labelled, "
+                     "text_md) VALUES (?, 3, ?, 'fact', 1, 'x')", (300 + n, n))
+        for user in (1, 2):
+            conn.execute(
+                "INSERT INTO recall_feedback (user_id, project_id, item_id, verdict, note, "
+                "feedback_hash, created_at) VALUES (?, 2, ?, 'useful', 'n', ?, "
+                "'2026-03-04T00:00:00Z')", (user, 300 + n, f"g{n}-{user}"))
+    conn.commit()
+    everywhere = feedback.stats(conn, EVERYTHING, None)["top_useful"]
+    assert len(everywhere) == 10 and TOP_ALPHA not in everywhere
+    assert feedback.stats(conn, ALPHA, None)["top_useful"] == [TOP_ALPHA]
