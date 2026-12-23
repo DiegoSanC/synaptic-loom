@@ -23,7 +23,8 @@ from markupsafe import Markup, escape
 from starlette.responses import HTMLResponse, Response
 from starlette.routing import compile_path
 
-from server import auth_events, db, feedback, public_url, search, ui_auth, ui_queries, ui_render
+from server import (access, auth_events, db, feedback, public_url, search, ui_auth, ui_queries,
+                    ui_render)
 
 UI_DIR = Path(__file__).with_name("ui")
 
@@ -283,7 +284,8 @@ def home(request: Request):
     """A — the projects overview, and the person-free pulse of the last seven days."""
     conn = db.connect()
     try:
-        projects, pulse = ui_queries.overview(conn), ui_queries.pulse(conn)
+        scope = access.scope(conn, request, access.READ)
+        projects, pulse = ui_queries.overview(conn, scope), ui_queries.pulse(conn, scope)
     finally:
         conn.close()
     return render("home.html", request, projects=projects, pulse=pulse)
@@ -324,25 +326,27 @@ def project_page(
             error = "'Since' must be a date (YYYY-MM-DD)."
     conn = db.connect()
     try:
-        proj = ui_queries.project(conn, project_id)
+        scope = access.scope(conn, request, access.READ)
+        proj = ui_queries.project(conn, scope, project_id)
         if proj is None:
             return not_found(request)
         if tab == "current":
             try:
-                view = ui_queries.current_view(conn, project_id, item_type=item_type,
-                                               author=author, q=q,
+                view = ui_queries.current_view(conn, scope, project_id,
+                                               item_type=item_type, author=author, q=q,
                                                show_replaced=bool(show_replaced))
             except search.InvalidQuery:
                 error, view = "The search is not a valid search expression.", _EMPTY_CURRENT
         elif tab == "timeline":
-            view = ui_queries.timeline(conn, project_id, author=author, since=since_floor,
+            view = ui_queries.timeline(conn, scope, project_id, author=author,
+                                       since=since_floor,
                                        before=int(before) if before else None)
             if view["older"] is not None:
                 older_url = f"/ui/projects/{project_id}?" + urlencode(
                     {"tab": "timeline", **({"author": author} if author else {}),
                      **({"since": since} if since_floor else {}), "before": view["older"]})
         else:
-            view = ui_queries.curation(conn, project_id)
+            view = ui_queries.curation(conn, scope, project_id)
     finally:
         conn.close()
     return render(
@@ -362,7 +366,8 @@ def item_page(request: Request, entry_id: int, ordinal: int):
         return not_found(request)
     conn = db.connect()
     try:
-        item = ui_queries.item_detail(conn, entry_id, ordinal)
+        scope = access.scope(conn, request, access.READ)
+        item = ui_queries.item_detail(conn, scope, entry_id, ordinal)
     finally:
         conn.close()
     if item is None:
@@ -377,7 +382,8 @@ def entry_page(request: Request, entry_id: int):
         return not_found(request)
     conn = db.connect()
     try:
-        entry = ui_queries.entry_detail(conn, entry_id)
+        scope = access.scope(conn, request, access.READ)
+        entry = ui_queries.entry_detail(conn, scope, entry_id)
     finally:
         conn.close()
     if entry is None:
@@ -395,7 +401,8 @@ def usage_page(request: Request, since: str = "7d"):
         return not_found(request)
     conn = db.connect()
     try:
-        stats = ui_queries.usage(conn, since)
+        scope = access.scope(conn, request, access.READ)
+        stats = ui_queries.usage(conn, scope, since)
     finally:
         conn.close()
     return render("usage.html", request, stats=stats, window=since,

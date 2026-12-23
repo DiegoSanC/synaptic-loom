@@ -5,16 +5,7 @@ import re
 import httpx
 import pytest
 
-from server import db, rate_limit
-
-
-@pytest.fixture
-def clock(monkeypatch):
-    """The rate limiter's clock, which moves only when the test sets ``clock[0]``: the
-    seconds it tells a client to wait must not depend on how fast the test runs."""
-    now = [1_000.0]
-    monkeypatch.setattr(rate_limit, "monotonic", lambda: now[0])
-    return now
+from server import db
 
 
 # --------------------------------------------------------------------------- #
@@ -168,7 +159,12 @@ def test_failed_auth_allowance_recovers_after_one_minute(client, clock):
         assert client.get("/api/projects", headers=headers).status_code == 401
     assert client.get("/api/projects", headers=headers).status_code == 429
 
-    clock[0] += 61
+    # Part of the window has passed: what is left of it, not the whole of it.
+    clock[0] += 40
+    waiting = client.get("/api/projects", headers=headers)
+    assert (waiting.status_code, waiting.headers["Retry-After"]) == (429, "20")
+
+    clock[0] += 21
     assert client.get("/api/projects", headers=headers).status_code == 401
 
 

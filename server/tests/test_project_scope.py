@@ -8,7 +8,7 @@ import zlib
 
 import pytest
 
-from server import access, app, db, extracts, feedback, items, search
+from server import access, app, db, extracts, feedback, items, search, ui_queries
 
 ALPHA, BETA = access.only({1}), access.only({2})
 NOTHING, EVERYTHING = access.only(()), access.EVERYTHING
@@ -328,6 +328,123 @@ def test_a_project_outside_the_scope_does_not_exist(conn, scope, alpha, beta):
     assert app._project_exists(conn, scope, 1) is bool(alpha)
     assert app._project_exists(conn, scope, 2) is bool(beta)
     assert app._project_exists(conn, scope, UNUSED) is False
+
+
+# --------------------------------------------------------------------------- #
+# The read models of the web UI                                                #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("scope, alpha, beta", ONE_PROJECT)
+def test_a_page_finds_its_project_only_in_scope(conn, scope, alpha, beta):
+    assert _ids(ui_queries.project(conn, scope, 1)) == alpha
+    assert _ids(ui_queries.project(conn, scope, 2)) == beta
+    assert ui_queries.project(conn, scope, UNUSED) is None
+
+
+# The name, then how many entries, current items, replaced items and signals.
+ROW_ALPHA, ROW_BETA = ("alpha", 2, 1, 1, 0), ("beta", 2, 1, 1, 1)
+
+
+@pytest.mark.parametrize("scope, rows", [
+    (ALPHA, [ROW_ALPHA]), (BETA, [ROW_BETA]), (NOTHING, []),
+    (access.only({UNUSED}), []), (EVERYTHING, [ROW_BETA, ROW_ALPHA]),
+])
+def test_the_overview_lists_only_the_projects_in_scope(conn, scope, rows):
+    assert [tuple(row[key] for key in ("name", "entries", "current", "replaced", "signals"))
+            for row in ui_queries.overview(conn, scope)] == rows
+
+
+@pytest.mark.parametrize("scope, ever, lately", [
+    (ALPHA, (1, 0, 1, 0), (0, 0, 0, 0)), (BETA, (1, 2, 3, 1), (0, 1, 1, 0)),
+    (NOTHING, (0, 0, 0, 0), (0, 0, 0, 0)), (EVERYTHING, (2, 2, 4, 1), (0, 1, 1, 0)),
+])
+def test_the_totals_of_a_page_count_only_the_projects_in_scope(conn, scope, ever, lately):
+    """The corpus is older than 30 days; one recall and one feedback of beta are of now."""
+    conn.executescript("""
+        INSERT INTO recall_events (user_id, project_id, source, query, result_count, created_at)
+        VALUES (2, 2, 'cli', NULL, 2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));
+        INSERT INTO recall_feedback (user_id, project_id, item_id, verdict, note,
+                                     feedback_hash, created_at)
+        VALUES (2, 2, 41, 'useful', 'n', 'f5', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));""")
+
+    def totals(stats):
+        return (stats["recalls"]["skill"], stats["recalls"]["cli"],
+                stats["feedback"]["useful"], stats["feedback"]["stale"])
+
+    assert totals(ui_queries.usage(conn, scope, "all")) == ever
+    assert totals(ui_queries.usage(conn, scope, "30d")) == lately
+    assert totals(ui_queries.usage(conn, scope, "7d")) == lately
+    assert totals(ui_queries.pulse(conn, scope)) == lately
+
+
+NO_FILTER = {"item_type": None, "author": None, "q": None, "show_replaced": False}
+
+
+@pytest.mark.parametrize("scope, alpha, beta", ONE_PROJECT)
+@pytest.mark.parametrize("filters", [
+    {}, {"item_type": "fact"}, {"q": "deadline"}, {"show_replaced": True},
+], ids=["none", "type", "q", "show_replaced"])
+def test_the_current_items_are_only_of_a_project_in_scope(conn, scope, alpha, beta, filters):
+    def view(project_id):
+        return ui_queries.current_view(conn, scope, project_id, **{**NO_FILTER, **filters})
+
+    replaced = "show_replaced" in filters
+    for project_id, found, author, shown in [
+            (1, alpha, "dev1", ["1.1", "2.1"] if replaced else ["2.1"]),
+            (2, beta, "dev2", ["3.1", "4.1"] if replaced else ["4.1"])]:
+        served = view(project_id)
+        if found:
+            assert [item["id"] for group in served["groups"] for item in group["items"]] == shown
+            assert served["authors"] == [author]
+        else:
+            assert served == view(UNUSED) == {
+                "groups": [], "digest": None, "unitemized": [], "authors": []}
+
+
+@pytest.mark.parametrize("scope, alpha, beta", ONE_PROJECT)
+def test_the_timeline_is_only_of_a_project_in_scope(conn, scope, alpha, beta, monkeypatch):
+    monkeypatch.setattr(ui_queries, "TIMELINE_PAGE", 1)
+
+    def view(project_id, **filters):
+        return ui_queries.timeline(conn, scope, project_id,
+                                   **{"author": None, "since": None, "before": None, **filters})
+
+    for project_id, found, newest, author in [(1, alpha, 2, "dev1"), (2, beta, 4, "dev2")]:
+        served = view(project_id)
+        if found:
+            assert [entry["id"] for entry in served["entries"]] == [newest]
+            assert (served["older"], served["authors"]) == (newest, [author])
+            assert [entry["id"] for entry in view(project_id, before=newest)["entries"]] == [
+                newest - 1]
+        else:
+            assert served == view(UNUSED) == {"entries": [], "older": None, "authors": []}
+
+
+@pytest.mark.parametrize("scope, alpha, beta", ONE_PROJECT)
+def test_the_curation_tab_is_only_of_a_project_in_scope(conn, scope, alpha, beta):
+    for project_id, found, signals, links in [(1, alpha, [], [1]), (2, beta, ["4.1"], [2])]:
+        served = ui_queries.curation(conn, scope, project_id)
+        if found:
+            assert [item["id"] for item in served["signals"]] == signals
+            assert [link["id"] for link in served["history"]] == links
+        else:
+            assert served == ui_queries.curation(conn, scope, UNUSED) == {
+                "signals": [], "uncurated": [], "history": []}
+
+
+@pytest.mark.parametrize("scope, alpha, beta", ONE_PROJECT)
+def test_an_entry_or_an_item_is_shown_only_in_scope(conn, scope, alpha, beta):
+    for entry_id, found, name, verdicts in [(1, alpha, "alpha", ["useful"]),
+                                            (3, beta, "beta", ["useful", "useful"])]:
+        entry = ui_queries.entry_detail(conn, scope, entry_id)
+        item = ui_queries.item_detail(conn, scope, entry_id, 1)
+        if found:
+            assert (entry["id"], entry["project"]["name"]) == (entry_id, name)
+            assert (item["id"], item["project"]["name"]) == (f"{entry_id}.1", name)
+            assert [row["verdict"] for row in item["feedback"]] == verdicts
+        else:
+            assert entry is None and item is None
+    assert ui_queries.entry_detail(conn, scope, UNUSED) is None
+    assert ui_queries.item_detail(conn, scope, UNUSED, 1) is None
 
 
 # --------------------------------------------------------------------------- #

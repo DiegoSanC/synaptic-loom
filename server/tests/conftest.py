@@ -37,6 +37,17 @@ def client(env):
 
 
 @pytest.fixture
+def clock(monkeypatch):
+    """The rate limiter's clock, which moves only when the test sets ``clock[0]``: the
+    seconds it tells a client to wait must not depend on how fast the test runs."""
+    from server import rate_limit
+
+    now = [1_000.0]
+    monkeypatch.setattr(rate_limit, "monotonic", lambda: now[0])
+    return now
+
+
+@pytest.fixture
 def user_factory(env):
     """Create users directly in the DB and return the token + auth header."""
     from server import db

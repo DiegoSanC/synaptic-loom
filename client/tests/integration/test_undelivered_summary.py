@@ -572,6 +572,28 @@ def test_a_stored_summary_that_cannot_be_deleted_is_logged(
     assert ["undelivered", "undelivered_not_pruned", "PermissionError"] in lines
 
 
+def test_an_entry_that_cannot_be_examined_does_not_hide_the_stored_summary(
+        env, summarizer, monkeypatch):
+    """A link that points to itself: asking whether it is a file fails."""
+    Server(env, 503)
+    env.set_local_state("enabled")
+    cfg = env.config(summarizer.bin, capture_mode="opt_in")
+    env.drop_marker("sess-beside-a-loop")
+    processor.run_once(cfg)
+    [path] = _stored(env)
+    loop = path.with_name("loop.json")
+    loop.symlink_to(loop.name)
+    cfg.log_file.unlink()
+    monkeypatch.setenv("LOOM_HOME", str(env.home))
+    monkeypatch.chdir(env.repo)
+
+    assert cli.main(["disable"]) == 0
+
+    assert [p.name for p in path.parent.iterdir()] == ["loop.json"]
+    lines = [line.split("\t")[1:] for line in cfg.log_file.read_text("utf-8").splitlines()]
+    assert lines == [["undelivered", "undelivered_not_pruned", "OSError"]]
+
+
 def test_a_cleanup_with_nothing_stored_logs_nothing(env, summarizer, monkeypatch):
     """Most machines never store a summary: the directory is not there."""
     cfg = env.config(summarizer.bin, capture_mode="opt_in")

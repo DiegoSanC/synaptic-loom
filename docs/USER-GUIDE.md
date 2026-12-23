@@ -205,7 +205,7 @@ touches your global Python — the venv sits inside `~/.loom`. With `CLAUDE_CONF
 
 | What | Change | Undo |
 |---|---|---|
-| `~/.loom/` | New directory: the venv, `config.json` (chmod 600, holds your token), the marker queue, `undelivered/` and quarantine (both hold **session content**: summaries not uploaded yet, and entries stopped by the secret scan), `plugins_spool/` when a client plugin is installed (**session content** too: entries, with their extracts, that it has still to process), `failed/`, state files and caches, logs, prompts, the session hook, gitleaks, backups. [UNINSTALL](../client/UNINSTALL.md#2-delete-the-local-state) names every file. | `rm -rf ~/.loom` |
+| `~/.loom/` | New directory: the venv, `config.json` (chmod 600, holds your token), the marker queue, `undelivered/` and quarantine (both hold **session content**: summaries not uploaded yet, and entries stopped by the secret scan), `plugins_spool/` when a client plugin is installed (**session content** too: entries, with their extracts, that it has still to process), `failed/`, state files and caches, logs, prompts, the session hook, gitleaks, backups. [UNINSTALL](../client/UNINSTALL.md#2-delete-the-local-state) lists the files. | `rm -rf ~/.loom` |
 | `~/.claude/settings.json` | Adds one SessionEnd hook entry. Merged with `jq`, never overwritten; every other setting preserved. | timestamped `settings.json.bak-<ts>` |
 | `~/.claude/CLAUDE.md` | Adds one block between `<!-- loom:start -->` and `<!-- loom:end -->`: the rule that makes your agent run `loom check` when a task begins. Not one byte outside the markers is touched; the file is created if absent. | timestamped backup, or delete the block |
 | `~/.claude/skills/` | Three skills: `loom`, `loom-register`, `loom-feedback`. | delete the three directories |
@@ -225,7 +225,8 @@ Your Claude Code transcripts in `~/.claude/projects/` are never modified or dele
 ## What actually leaves your machine
 
 Capture sends one request per captured session (`client/loom/processor.py`, the entry
-payload), and a search sends its words ([below](#what-a-search-sends)):
+payload), a search sends its words ([below](#what-a-search-sends)), and `loom feedback` sends
+your note ([below](#what-feedback-sends)):
 
 ```jsonc
 {
@@ -275,6 +276,16 @@ on this machine. The server keeps them in clear, in two places:
 - Its request log: the words are part of the address of the request, which the server
   process writes to its output by default.
 
+A search in the web UI sends its words too, also as you typed them. The server keeps them in
+its request log only: the database gets no row.
+
+<a id="what-feedback-sends"></a>
+**The note of `loom feedback`.** The command sends the item, the verdict and your note as you
+typed it. The note is not scanned for secrets, and it is sent from any repo whose project is
+registered, also when you have not enabled it on this machine. The server stores it in its
+database with your user, and the web UI shows it with your name
+([Feedback](#feedback-the-only-part-that-needs-you)). It is not in the request log.
+
 **Client plugins** (D23). The client can be extended by Python packages installed in its
 own environment (`~/.loom/venv`). After a capture pass has stored an entry, each plugin is
 run once with that entry, in a process of its own, and can call the model the way the
@@ -296,7 +307,8 @@ What never leaves, under any configuration of Loom itself:
   summarizer runs with no tools at all (`--safe-mode --tools ""`, see `contract/FLAGS.md`).
 - **Your token.** It authenticates the request; it is never part of one.
 - **Anything from a repo you have not enabled on this machine** — nor anything said in it
-  before you enabled it. The words of a search you run there are the exception, above.
+  before you enabled it. The exceptions are what you type to send it: the words of a search
+  and the note of `loom feedback`, above.
 
 **Secrets are caught before the upload, not after.** The extract is redacted, and scanned
 again, before the summarizer reads it; every summary is scanned before it is posted (I4,
@@ -490,14 +502,14 @@ Stop the background job but keep the client:
 bash client/install.sh --uninstall-trigger
 ```
 
-Remove the client completely: five steps in any order, with the exact commands — including
+Remove the client completely: five steps, with the exact commands — including
 a `jq` filter that strips only Loom's hook and leaves your other settings untouched — in
 [`client/UNINSTALL.md`](../client/UNINSTALL.md):
 
 1. Remove the SessionEnd hook from `~/.claude/settings.json`.
 2. Remove the block from `~/.claude/CLAUDE.md`.
 3. Remove the loom skills from `~/.claude/skills/`.
-4. Remove the scheduled job.
+4. Remove the scheduled job, before the next step.
 5. `rm -rf ~/.loom` (this also removes the venv).
 
 Uninstalling does not touch your transcripts and does not withdraw entries already posted.

@@ -13,9 +13,10 @@ the same code as a first attempt.
 The files hold session content: mode 0600 in a 0700 directory, and none outlives the
 marker it waits on or the project being enabled on this machine (D9; step 9 names the
 exceptions). Losing one costs a model call and nothing else, so no failure here reaches the
-capture: a directory that cannot be listed, or a file that cannot be deleted, is one
-``undelivered_not_pruned`` line in the log. Every function runs
-under the processor's lock, except :func:`discard_not_enabled`, which needs none.
+capture: a directory that cannot be listed, an entry of it that cannot be examined, or a
+file that cannot be deleted, is one ``undelivered_not_pruned`` line in the log. Every
+function runs under the processor's lock, except :func:`discard_not_enabled`, which needs
+none.
 """
 from __future__ import annotations
 
@@ -115,15 +116,21 @@ def prune(cfg: Config, pending: Collection[str]) -> None:
 
 
 def _files(cfg: Config) -> list[Path]:
+    files: list[Path] = []
     try:
         # `scandir` tells a file apart in a directory whose files cannot be reached.
         with os.scandir(cfg.loom_home / UNDELIVERED_DIR) as found:
-            return [Path(entry) for entry in found if entry.is_file()]
+            for entry in found:
+                try:
+                    if entry.is_file():
+                        files.append(Path(entry))
+                except OSError as exc:    # a link that points to itself; the rest is listed
+                    _log_not_pruned(cfg, exc)
     except FileNotFoundError:    # nothing was ever stored
-        return []
+        pass
     except OSError as exc:
         _log_not_pruned(cfg, exc)
-        return []
+    return files
 
 
 def _unlink(cfg: Config, path: Path) -> None:

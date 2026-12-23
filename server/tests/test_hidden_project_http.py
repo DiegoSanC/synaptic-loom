@@ -5,11 +5,13 @@ to a database that holds project 2, and to one where project 2 was never created
 answers must be equal: status, body, headers, and the rows that the request wrote. It is the
 same request with the same ids, so the comparison needs no rewriting of either answer.
 
-The routes come from the table in `test_route_table.py`: a new `project:<action>` row with no
-case here fails, and so does a query parameter that no case sends. `KNOWN` holds the answers
+The routes, pages of the web UI included, come from the table in `test_route_table.py`: a new
+`project:<action>` row with no case here fails, and so does a query parameter that no case
+sends. `KNOWN` holds the answers
 that do differ, with the reason of each: the list of DESIGN.md §6.2.
 """
 import json
+import re
 import shutil
 import sqlite3
 from collections import Counter
@@ -21,10 +23,10 @@ import pytest
 from fastapi.testclient import TestClient
 from test_route_table import ROUTES, _routes
 
-from server import access, db
+from server import access, db, ui_auth, ui_pages
 from server.app import app
 
-TOKEN = "token-of-dev1"
+TOKEN, SESSION = "token-of-dev1", "browser-session-of-dev1"
 VISIBLE = access.only({1})
 
 # In both databases: two people, and project 1.
@@ -46,8 +48,11 @@ VALUES (1, 1, 'skill', 'webhook', 2, '2026-03-02T00:00:00Z');
 INSERT INTO recall_feedback (user_id, project_id, item_id, verdict, note, feedback_hash,
                              created_at) VALUES
   (1, 1, 11, 'useful', 'n', 'f1', '2026-03-03T00:00:00Z');
+INSERT INTO ui_sessions (user_id, session_hash, created_at, expires_at) VALUES
+  (1, '{db.hash_token(SESSION)}', '2026-01-01T00:00:00Z', '2999-01-01T00:00:00Z');
 """
-# Only in the database with the hidden project. `x'...'` is zlib.compress(b"said").
+# Only in the database with the hidden project. `x'...'` is zlib.compress(b"said"). One recall
+# and one feedback are of now, for the pages that count the last days.
 HIDDEN = """
 INSERT INTO projects (id, canonical_remote, name, created_by, created_at) VALUES
   (2, 'github.com/acme/hidden', 'hidden', 2, '2026-01-02T00:00:00Z');
@@ -70,10 +75,12 @@ INSERT INTO item_links (id, from_item, to_item, kind, created_by, created_at, re
   (1, 41, 31, 'supersedes', 2, '2026-03-01T00:00:00Z', NULL, NULL, NULL),
   (2, 41, 31, 'duplicates', 2, '2026-03-01T00:00:00Z', '2026-03-02T00:00:00Z', 2, 'wrong');
 INSERT INTO recall_events (user_id, project_id, source, query, result_count, created_at)
-VALUES (2, 2, 'cli', NULL, 2, '2026-03-02T00:00:00Z');
+VALUES (2, 2, 'cli', NULL, 2, '2026-03-02T00:00:00Z'),
+       (2, 2, 'cli', NULL, 2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));
 INSERT INTO recall_feedback (user_id, project_id, item_id, verdict, note, feedback_hash,
                              created_at) VALUES
-  (2, 2, 31, 'useful', 'n', 'f2', '2026-03-03T00:00:00Z');
+  (2, 2, 31, 'useful', 'n', 'f2', '2026-03-03T00:00:00Z'),
+  (2, 2, 41, 'stale', 'n', 'f3', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));
 """
 
 
@@ -88,7 +95,7 @@ class Ask:
 
 class Answer(NamedTuple):
     status: int
-    body: dict
+    body: dict | str    # what JSON holds; the text of a page
     headers: dict
     written: Counter    # the rows that the request added or changed
 
@@ -161,12 +168,29 @@ CASES = {
         Ask({"project_id": 2}, {"q": "webhook unheard", "fallback": "any_term"}),
         Ask({"project_id": 1}), Ask({"project_id": 1}, {"type": "fact"}),
         Ask({"project_id": 1}, {"limit": 1}), Ask({"project_id": 1}, {"since": "2026-02-02"}),
+        Ask({"project_id": 1}, {"limit": 2}),    # all it holds: `has_more` is false
         Ask({"project_id": 1}, {"q": "webhook"}, known="rank"),
         Ask({"project_id": 1}, {"q": "webhook unheard", "fallback": "any_term"},
             known="rank"),
         Ask({"project_id": 1}, {"q": "retries deadline", "fallback": "any_term"},
             known="order"),
         Ask({"project_id": 1}, {"q": "retries OR deadline", "limit": 1}, known="order")],
+    ("GET", "/ui/"): [Ask()],
+    # Each filter of each tab, on the hidden project and on the one in scope.
+    ("GET", "/ui/projects/{project_id:int}"): [
+        Ask({"project_id": project_id}, query) for project_id in (2, 1) for query in (
+            {}, {"type": "fact"}, {"author": "dev2"}, {"q": "retries"}, {"q": '"unbalanced'},
+            {"show_replaced": "1"}, {"tab": "current"}, {"tab": "timeline"},
+            {"tab": "timeline", "author": "dev2"}, {"tab": "timeline", "since": "2026-02-02"},
+            {"tab": "timeline", "since": "yesterday"}, {"tab": "timeline", "before": "5"},
+            {"tab": "curation"})],
+    ("GET", "/ui/items/{entry_id:int}.{ordinal:int}"): [
+        Ask({"entry_id": entry_id, "ordinal": 1}) for entry_id in (3, 4, 5, 1)],
+    ("GET", "/ui/entries/{entry_id:int}"): [
+        Ask({"entry_id": entry_id}) for entry_id in (3, 4, 5, 1)],
+    ("GET", "/ui/usage"): [
+        Ask(), Ask(query={"since": "7d"}), Ask(query={"since": "30d"}),
+        Ask(query={"since": "all"})],
 }
 
 
@@ -283,9 +307,11 @@ def send(tmp_path, env, monkeypatch):
         conn = db.init_db(str(tmp_path / f"{name}.db"))
         conn.executescript(corpus)
         conn.close()
-    # The handler's 500 is an answer here, not an exception of the test.
+    # The handler's 500 is an answer here, not an exception of the test. `/api` reads the
+    # token and `/ui` the cookie, each only its own.
     client = TestClient(app, raise_server_exceptions=False,
                         headers={"Authorization": f"Bearer {TOKEN}",
+                                 "Cookie": f"{ui_auth.SESSION_COOKIE}={SESSION}",
                                  "X-Loom-Source": "cli"})    # so that a read is recorded
     copies = iter(range(1000))
 
@@ -296,9 +322,12 @@ def send(tmp_path, env, monkeypatch):
         monkeypatch.setenv("LOOM_DB", str(copy))
         monkeypatch.setattr(access, "scope", lambda conn, request, action: scope)
         before = _rows(copy)
-        response = client.request(method, path.format(**ask.ids), params=ask.query,
-                                  json=ask.body)
-        return Answer(response.status_code, json.loads(response.content),
+        # `{entry_id:int}` is the route's template: the converter is no part of the address.
+        response = client.request(method, re.sub(r":int\}", "}", path).format(**ask.ids),
+                                  params=ask.query, json=ask.body)
+        page = response.headers["content-type"].startswith("text/html")
+        return Answer(response.status_code,
+                      response.text if page else json.loads(response.content),
                       dict(response.headers), _rows(copy) - before)
 
     return _send
@@ -347,6 +376,12 @@ def test_each_query_parameter_of_a_route_is_sent_to_the_hidden_project(send, rou
     for parameter in _routes()[route].dependant.query_params:
         assert any(parameter.alias in ask.query and _reaches_the_hidden_project(send, route, ask)
                    for ask in CASES[route]), f"no case for ?{parameter.alias}="
+
+
+def test_each_tab_of_the_project_page_is_sent_to_both_projects():
+    sent = {(ask.ids["project_id"], ask.query.get("tab"))
+            for ask in CASES["GET", "/ui/projects/{project_id:int}"]}
+    assert {(project_id, tab) for project_id in (1, 2) for tab, _ in ui_pages.TABS} <= sent
 
 
 @each_project_route

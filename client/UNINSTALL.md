@@ -1,6 +1,7 @@
 # Uninstalling the loom client
 
-Reverts what `client/install.sh` did (DESIGN.md §4.1). Five steps; the order does not matter.
+Reverts what `client/install.sh` did (DESIGN.md §4.1). Six steps. Do step 1d before step 2;
+the order of the others does not matter.
 
 > Every path below assumes the default installation (`LOOM_HOME=~/.loom`, settings in
 > `~/.claude/settings.json`). If you installed with a different `LOOM_HOME`, substitute
@@ -63,6 +64,21 @@ If the file held nothing but the block (install.sh created it), delete it instea
 rm -rf ~/.claude/skills/loom ~/.claude/skills/loom-register ~/.claude/skills/loom-feedback
 ```
 
+## 1d. Remove the scheduled job
+
+From your checkout of the repository:
+
+```bash
+bash client/install.sh --uninstall-trigger
+```
+
+It removes the systemd user timer and the crontab block tagged `# loom-process`, whichever
+this machine has, and keeps every other crontab entry. Without this step the scheduler still
+starts `~/.loom/venv/bin/loom` every 15 minutes after step 2 has deleted it. Before it changes
+a crontab it saves a copy in `~/.loom/backup/`, so if you run it after step 2, that directory
+is there again: delete it. If the checkout is gone, `docs/RUNBOOK.md` has the commands to do it
+by hand.
+
 ## 2. Delete the local state
 
 ```bash
@@ -79,6 +95,13 @@ This removes everything the client keeps on this machine:
   process).
 - `queue/` and `failed/` (markers), `state.json` (the pointer), `projects_local.json` (which
   projects you enabled here) and `projects_cache.json` (the registration cache).
+- `state.json.corrupt-<n>`, if `state.json` could not be read once: the copy set aside, which
+  holds the paths of your transcripts.
+- Temporary files, if a process was killed while it wrote one of the files above. In
+  `~/.loom` itself: `.loom-*.tmp`, `config.json.tmp`, `.config.json.*` (these two hold **your
+  token**), `.projects_local.json.*` and `.auth_rejected.json.*`. In `queue/`: `.loom-*.tmp`
+  and `<session>.json.tmp`. In `undelivered/` and `quarantine/`: `.loom-*.tmp`, and in
+  `plugins_spool/`: `.*.tmp` (**session content**). In `bin/`: `gitleaks.tmp`.
 - `curation_state.json`, if you ran `loom curate`: its progress, and the links it has still
   to post, each with its one-line reason.
 - Records of the last passes: `sweep_last_run.json`, `coverage_cache.json`, `attention.json`,
@@ -101,5 +124,6 @@ everything, delete `~/.loom/venv` and run `install.sh` again.
 
 ```bash
 jq '.hooks.SessionEnd' ~/.claude/settings.json   # must not list any .../.loom/hooks/sessionend.sh path
+crontab -l 2>/dev/null | grep -F '# loom-process' || echo "no loom entry in the crontab"
 test -d ~/.loom && echo "~/.loom still present" || echo "~/.loom removed"
 ```
