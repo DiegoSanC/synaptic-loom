@@ -1412,13 +1412,15 @@ you the verbose pass). To force one pass immediately:
   content**, like quarantine. There is nothing to do by hand: a file goes when its entry is
   delivered, quarantined or dropped, when its marker leaves `queue/`, and when its project
   is not enabled on this machine (opt-in mode) — `loom disable` deletes it at once, with the server down
-  or capture paused too. Deleting one yourself is safe and costs one model call. In
-  `~/.loom/log/processor.log`:
+  or capture paused too. In two rare cases it stays longer: if the repo's remote was renamed
+  after the summary was stored, until a pass has the server or a cached project list; if
+  `loom disable` ended `all_registered` mode while a pass was running, until the next pass.
+  Deleting one yourself is safe and costs one model call. In `~/.loom/log/processor.log`:
 
   | Line | Means | Action |
   |---|---|---|
   | `summary_replayed  no summarizer call` | a stored summary was used again; a later line of the same session says how its upload ended | none, unless it repeats on every pass: then read that later line (`kept_network_error`, `kept_auth_rejected`, `kept_registry_error`, `error  unexpected status …`) |
-  | `summary_not_stored  <error>` | the file could not be written; the entry was posted anyway, and only a failed upload costs a second model call | check the free space and the permissions of `~/.loom/undelivered/` |
+  | `summary_not_stored  <error>` | the file could not be written; the entry was posted anyway, and only a failed upload costs a second model call | `FileNotFoundError` is usually `loom disable`, run in any repo while the pass was writing the file: nothing to do. Any other error: check the free space and the permissions of `~/.loom/undelivered/` |
   | `undelivered_not_pruned  <error>` | a cleanup of the directory failed, so a file may have outlived its marker or its project; the next pass tries again | if it repeats, check the permissions of `~/.loom/`; deleting the files by hand is safe |
 
 - **Stuck marker** (`failed/`, `adapter_error`, `registry_error`, `pipeline_error`): shows up in
@@ -1840,7 +1842,7 @@ or rehearsal on macOS can substitute.
 
 **Stopping one repository, not the client:** `loom disable` inside the repo (D9). From
 then on this machine skips that project's sessions with `dropped_not_enabled`, and any
-summary of it still waiting in `~/.loom/undelivered/` is deleted; nothing already uploaded
+summary of it still waiting in `~/.loom/undelivered/` is deleted (§6 names two rare delays); nothing already uploaded
 is touched (entries are append-only). `loom enable` captures again from then on.
 
 Client: remove the periodic trigger **first**, while the checkout is still around — it

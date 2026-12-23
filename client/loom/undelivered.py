@@ -11,13 +11,16 @@ delta it was made from. The payload is NOT stored: a replay is built, scanned an
 the same code as a first attempt.
 
 The files hold session content: mode 0600 in a 0700 directory, and none outlives the
-marker it waits on or the project being enabled on this machine (D9). Losing one costs a
-model call and nothing else, so no failure here reaches the capture. Every function runs
+marker it waits on or the project being enabled on this machine (D9; step 9 names the
+exceptions). Losing one costs a model call and nothing else, so no failure here reaches the
+capture: a directory that cannot be listed, or a file that cannot be deleted, is one
+``undelivered_not_pruned`` line in the log. Every function runs
 under the processor's lock, except :func:`discard_not_enabled`, which needs none.
 """
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Collection
 from pathlib import Path
 
@@ -78,7 +81,7 @@ def discard(cfg: Config, session_id: str, *, keep: str | None = None) -> None:
         record = _read(path)
         if (record and record.get("session_id") == session_id
                 and record["content_hash"] != keep):
-            _unlink(path)
+            _unlink(cfg, path)
 
 
 def discard_not_enabled(cfg: Config) -> None:
@@ -86,7 +89,8 @@ def discard_not_enabled(cfg: Config) -> None:
     this machine: the condition of the local gate (step 3b), without the server.
 
     Safe without the lock: a pass that is posting holds its summary in memory, and one
-    whose file is gone summarizes again.
+    whose file is gone summarizes again. The temporary file of a pass that is storing a
+    summary goes too: that pass logs ``summary_not_stored`` and posts.
     """
     if cfg.capture_mode != CAPTURE_MODE_OPT_IN:
         return
@@ -94,7 +98,7 @@ def discard_not_enabled(cfg: Config) -> None:
         remote = (_read(path) or {}).get("project_remote")
         if (not isinstance(remote, str)
                 or projects_local.state_of(cfg, remote) != projects_local.ENABLED):
-            _unlink(path)
+            _unlink(cfg, path)
 
 
 def prune(cfg: Config, pending: Collection[str]) -> None:
@@ -107,18 +111,27 @@ def prune(cfg: Config, pending: Collection[str]) -> None:
     for path in _files(cfg):
         record = _read(path)
         if record is None or str(record.get("session_id")) not in pending:
-            _unlink(path)
+            _unlink(cfg, path)
 
 
 def _files(cfg: Config) -> list[Path]:
     try:
-        return [p for p in (cfg.loom_home / UNDELIVERED_DIR).iterdir() if p.is_file()]
-    except OSError:
+        # `scandir` tells a file apart in a directory whose files cannot be reached.
+        with os.scandir(cfg.loom_home / UNDELIVERED_DIR) as found:
+            return [Path(entry) for entry in found if entry.is_file()]
+    except FileNotFoundError:    # nothing was ever stored
+        return []
+    except OSError as exc:
+        _log_not_pruned(cfg, exc)
         return []
 
 
-def _unlink(path: Path) -> None:
+def _unlink(cfg: Config, path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        _log_not_pruned(cfg, exc)
+
+
+def _log_not_pruned(cfg: Config, exc: OSError) -> None:
+    processor._log(cfg, "undelivered", "undelivered_not_pruned", type(exc).__name__)

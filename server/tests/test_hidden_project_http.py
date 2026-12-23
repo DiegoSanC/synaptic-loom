@@ -2,19 +2,24 @@
 
 `access.scope` is patched to answer `only({1})`. Each request of `CASES` is then sent twice:
 to a database that holds project 2, and to one where project 2 was never created. The two
-answers must be equal, status and body. It is the same request with the same ids, so the
-comparison needs no rewriting of either answer.
+answers must be equal: status, body, headers, and the rows that the request wrote. It is the
+same request with the same ids, so the comparison needs no rewriting of either answer.
 
 The routes come from the table in `test_route_table.py`: a new `project:<action>` row with no
-case here fails. `KNOWN` holds the three answers that do differ, with the reason of each.
+case here fails, and so does a query parameter that no case sends. `KNOWN` holds the answers
+that do differ, with the reason of each: the list of DESIGN.md §6.2.
 """
 import json
 import shutil
+import sqlite3
+from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import pytest
 from fastapi.testclient import TestClient
-from test_route_table import ROUTES
+from test_route_table import ROUTES, _routes
 
 from server import access, db
 from server.app import app
@@ -35,6 +40,7 @@ INSERT INTO entries (id, project_id, user_id, session_id, content_md, content_ha
   (2, 1, 1, 's2', 'webhook deadline', 'c2', '2026-02-02T00:00:00Z');
 INSERT INTO entry_items (id, entry_id, ordinal, item_type, labelled, text_md) VALUES
   (11, 1, 1, 'decision', 1, 'webhook retries'), (21, 2, 1, 'fact', 1, 'webhook deadline');
+INSERT INTO entry_item_types (entry_id, item_type) VALUES (1, 'decision'), (2, 'fact');
 INSERT INTO recall_events (user_id, project_id, source, query, result_count, created_at)
 VALUES (1, 1, 'skill', 'webhook', 2, '2026-03-02T00:00:00Z');
 INSERT INTO recall_feedback (user_id, project_id, item_id, verdict, note, feedback_hash,
@@ -50,11 +56,15 @@ INSERT INTO project_paths (project_id, user_id, path, hostname, created_at) VALU
 INSERT INTO entries (id, project_id, user_id, session_id, content_md, content_hash,
                      created_at) VALUES
   (3, 2, 2, 's3', 'webhook retries of the hidden project', 'c3', '2026-02-03T00:00:00Z'),
-  (4, 2, 2, 's4', 'webhook deadline of the hidden project', 'c4', '2026-02-04T00:00:00Z');
+  (4, 2, 2, 's4', 'webhook deadline of the hidden project', 'c4', '2026-02-04T00:00:00Z'),
+  (5, 2, 2, 's5', 'another deadline', 'c5', '2026-02-05T00:00:00Z');
 INSERT INTO entry_extracts (entry_id, body, chars, created_at) VALUES
   (3, x'789c2b4ecc4c0100042901a2', 4, '2026-02-03T00:00:00Z');
 INSERT INTO entry_items (id, entry_id, ordinal, item_type, labelled, text_md) VALUES
   (31, 3, 1, 'decision', 1, 'webhook retries'), (41, 4, 1, 'fact', 1, 'webhook deadline');
+INSERT INTO entry_item_types (entry_id, item_type) VALUES (3, 'decision'), (4, 'fact');
+INSERT INTO entry_links (id, from_entry, to_entry, kind, created_at) VALUES
+  (1, 5, 3, 'supersedes', '2026-03-01T00:00:00Z');
 INSERT INTO item_links (id, from_item, to_item, kind, created_by, created_at, revoked_at,
                         revoked_by, revoke_reason) VALUES
   (1, 41, 31, 'supersedes', 2, '2026-03-01T00:00:00Z', NULL, NULL, NULL),
@@ -76,6 +86,13 @@ class Ask:
     known: str | None = None
 
 
+class Answer(NamedTuple):
+    status: int
+    body: dict
+    headers: dict
+    written: Counter    # the rows that the request added or changed
+
+
 def _entry(remote: str, content_hash: str, content_md: str = "Work") -> dict:
     return {"project_remote": remote, "session_id": "s9", "content_md": content_md,
             "content_hash": content_hash}
@@ -89,8 +106,8 @@ def _item_link(newer: str, older: str) -> dict:
     return {"from": newer, "to": older, "kind": "duplicates"}
 
 
-def _feedback(project_id: int, item: str) -> dict:
-    return {"project_id": project_id, "item": item, "verdict": "useful", "note": "n"}
+def _feedback(project_id: int, item: str, note: str = "n") -> dict:
+    return {"project_id": project_id, "item": item, "verdict": "useful", "note": note}
 
 
 CASES = {
@@ -99,104 +116,177 @@ CASES = {
     ("POST", "/api/projects"): [
         Ask(body={"remote_url": "github.com/acme/visible"}),
         Ask(body={"remote_url": "github.com/acme/hidden"}, known="registration"),
-        Ask(body={"path": "/src/hidden", "hostname": "laptop"}, known="registration")],
+        Ask(body={"path": "/src/hidden", "hostname": "laptop"}, known="registration"),
+        Ask(body={"remote_url": "github.com/acme/new"}, known="created_id")],
     ("POST", "/api/entries"): [
         Ask(body=_entry("github.com/acme/hidden", "new")),
         Ask(body=_entry("github.com/acme/hidden", "c3")),
         Ask(body=_entry("github.com/acme/hidden", "new", "---\ntype: digest\n---\n\n# Now\n")),
-        Ask(body=_entry("github.com/acme/visible", "c3"), known="duplicate_entry")],
+        Ask(body=_entry("github.com/acme/visible", "c3"), known="duplicate_entry"),
+        Ask(body=_entry("github.com/acme/visible", "new"), known="created_id")],
     ("GET", "/api/entries/{entry_id}/extract"): [
         Ask({"entry_id": 3}), Ask({"entry_id": 4})],
     ("POST", "/api/links"): [
-        Ask(body=_link(4, 3)), Ask(body=_link(4, 1)), Ask(body=_link(2, 3))],
+        Ask(body=_link(4, 3)), Ask(body=_link(4, 1)), Ask(body=_link(2, 3)),
+        Ask(body=_link(2, 1), known="created_id")],
     ("POST", "/api/item-links"): [
         Ask(body=_item_link("4.1", "3.1")), Ask(body=_item_link("4.1", "1.1")),
-        Ask(body=_item_link("2.1", "3.1"))],
+        Ask(body=_item_link("2.1", "3.1")),
+        Ask(body=_item_link("2.1", "1.1"), known="created_id")],
     ("POST", "/api/item-links/{link_id}/revoke"): [
         Ask({"link_id": 1}, body={"reason": "wrong"}),
         Ask({"link_id": 2}, body={"reason": "wrong"})],    # already revoked
     ("POST", "/api/feedback"): [
         Ask(body=_feedback(2, "3.1")), Ask(body=_feedback(1, "3.1")),
-        Ask(body=_feedback(2, "1.1"))],
+        Ask(body=_feedback(2, "1.1")),
+        Ask(body=_feedback(1, "1.1", "another note"), known="created_id")],
     ("GET", "/api/stats"): [
         Ask(), Ask(query={"since": "2026-03-01"})],
     ("GET", "/api/projects/{project_id}/items"): [
         Ask({"project_id": 2}, {"entry_ids": "3,4"}),
         Ask({"project_id": 2}, {"entry_ids": "3", "q": '"unbalanced'}),
+        Ask({"project_id": 2}, {"entry_ids": "3,4", "type": "fact"}),
+        Ask({"project_id": 2}, {"entry_ids": "3,4", "q": "retries unheard",
+                                "fallback": "any_term"}),
         Ask({"project_id": 1}, {"entry_ids": "1,2,3,4"}),
-        Ask({"project_id": 1}, {"entry_ids": "1,2,3,4", "q": "retries"})],
+        Ask({"project_id": 1}, {"entry_ids": "1,2,3,4", "q": "retries"}),
+        Ask({"project_id": 1}, {"entry_ids": "1,2,3,4", "type": "fact"}),
+        Ask({"project_id": 1}, {"entry_ids": "1,2,3,4", "q": "retries unheard",
+                                "fallback": "any_term"})],
     ("GET", "/api/projects/{project_id}/entries"): [
         Ask({"project_id": 2}), Ask({"project_id": 2}, {"q": "webhook"}),
-        Ask({"project_id": 2}, {"q": '"unbalanced'}), Ask({"project_id": 1}),
+        Ask({"project_id": 2}, {"q": '"unbalanced'}),
+        Ask({"project_id": 2}, {"type": "fact"}), Ask({"project_id": 2}, {"limit": 1}),
+        Ask({"project_id": 2}, {"since": "2026-02-02"}),
+        Ask({"project_id": 2}, {"q": "webhook unheard", "fallback": "any_term"}),
+        Ask({"project_id": 1}), Ask({"project_id": 1}, {"type": "fact"}),
+        Ask({"project_id": 1}, {"limit": 1}), Ask({"project_id": 1}, {"since": "2026-02-02"}),
         Ask({"project_id": 1}, {"q": "webhook"}, known="rank"),
         Ask({"project_id": 1}, {"q": "webhook unheard", "fallback": "any_term"},
-            known="rank")],
+            known="rank"),
+        Ask({"project_id": 1}, {"q": "retries deadline", "fallback": "any_term"},
+            known="order"),
+        Ask({"project_id": 1}, {"q": "retries OR deadline", "limit": 1}, known="order")],
 }
 
 
 # --------------------------------------------------------------------------- #
-# The three answers that differ                                                #
+# The answers that differ                                                      #
 # --------------------------------------------------------------------------- #
 def _registration(hidden, missing):
     """A remote, or a path of one machine, belongs to one project of the whole server. The
     lookup that would name that project finds none in scope, the insert meets the unique
     constraint, and the answer is the generic fault. It names no project, but a remote that
     nobody registered is created."""
-    assert hidden == (500, {"error": "internal_error",
-                            "detail": "The server could not complete the request."})
+    assert hidden[:2] == (500, {"error": "internal_error",
+                                "detail": "The server could not complete the request."})
     assert missing[0] == 201
+    assert not hidden.written
 
 
 def _duplicate_entry(hidden, missing):
     """`content_hash` is unique across all projects, which is what makes an upload
     idempotent. An entry sent to a project in scope with the hash of an entry outside it is
     a duplicate, so the answer says that some project holds that content."""
-    assert hidden == (409, {"error": "duplicate_entry",
-                            "detail": "An entry with this content_hash already exists"})
+    assert hidden[:2] == (409, {"error": "duplicate_entry",
+                                "detail": "An entry with this content_hash already exists"})
     assert missing[0] == 201
+    assert not hidden.written
 
 
 def _rank(hidden, missing):
-    """`bm25` weighs a word by its frequency in the whole index, and the index holds every
-    project. The hits, their order and every other field are the same; the number is not."""
+    """`bm25` weighs a word by its frequency in the whole index, and an entry by its length
+    against the average of the whole index, which holds every project. The hits and every
+    other field are the same; the number is not. In these cases the order is the same too,
+    because the two entries match alike; `_order` is where it is not."""
     def split(answer):
-        status, body = answer
-        ranks = [entry.pop("rank") for entry in body["entries"]]
-        return (status, body), ranks
+        ranks = [entry.pop("rank") for entry in answer.body["entries"]]
+        return answer[:2], ranks
 
+    assert hidden.written == missing.written
     (hidden, hidden_ranks), (missing, missing_ranks) = split(hidden), split(missing)
     assert hidden == missing and hidden[0] == 200
     assert len(hidden_ranks) == len(missing_ranks) == 2
     assert hidden_ranks != missing_ranks
 
 
-KNOWN = {"registration": _registration, "duplicate_entry": _duplicate_entry, "rank": _rank}
+def _order(hidden, missing):
+    """The hits are sorted by the number of `_rank`, and `limit` cuts after the sort. So a
+    hidden project can change which hit comes first, and which hits a page holds. Here entry 1 holds one word and entry 2 the other: they weigh the same,
+    and the newer entry is first, until the hidden project makes the word of entry 2 the more
+    frequent one."""
+    page = len(missing.body["entries"])
+    assert page in (1, 2)
+    assert [entry["id"] for entry in missing.body["entries"]] == [2, 1][:page]
+    assert [entry["id"] for entry in hidden.body["entries"]] == [1, 2][:page]
+    assert hidden.status == missing.status == 200
+    assert hidden.body["has_more"] == missing.body["has_more"] == (page == 1)
+    assert hidden.written == missing.written
 
 
-def test_exactly_three_answers_are_known_to_differ():
+def _created_id(hidden, missing):
+    """Each table numbers its rows for all projects together, so the id of a new row counts
+    the rows of the projects outside the scope too. Nothing else in the answer changes."""
+    assert hidden.written == missing.written    # compared without their ids
+    hidden_id, missing_id = hidden.body.pop("id"), missing.body.pop("id")
+    assert hidden[:2] == missing[:2] and hidden.status == 201
+    assert hidden_id > missing_id
+
+
+KNOWN = {"registration": _registration, "duplicate_entry": _duplicate_entry, "rank": _rank,
+         "order": _order, "created_id": _created_id}
+
+
+def test_the_answers_known_to_differ_are_exactly_these():
     assert {(route, ask.known) for route, asks in CASES.items() for ask in asks
             if ask.known is not None} == {
         (("POST", "/api/projects"), "registration"),
         (("POST", "/api/entries"), "duplicate_entry"),
         (("GET", "/api/projects/{project_id}/entries"), "rank"),
+        (("GET", "/api/projects/{project_id}/entries"), "order"),
+        (("POST", "/api/projects"), "created_id"),
+        (("POST", "/api/entries"), "created_id"),
+        (("POST", "/api/links"), "created_id"),
+        (("POST", "/api/item-links"), "created_id"),
+        (("POST", "/api/feedback"), "created_id"),
     }
-    assert set(KNOWN) == {"registration", "duplicate_entry", "rank"}
+    assert set(KNOWN) == {"registration", "duplicate_entry", "rank", "order", "created_id"}
 
 
 # --------------------------------------------------------------------------- #
 # The requests                                                                 #
 # --------------------------------------------------------------------------- #
+# What differs between two equal writes: the id counts every project's rows (`_created_id`),
+# and the time is the clock's.
+NOT_COMPARED = {"id", "created_at"}
+
+
+def _rows(path) -> Counter:
+    """Every row of every table but those of the search index, without `NOT_COMPARED`."""
+    rows = Counter()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.row_factory = sqlite3.Row
+        for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'"
+                                     ).fetchall():
+            if "_fts" not in table:
+                rows.update((table, *((name, row[name]) for name in row.keys()
+                                      if name not in NOT_COMPARED))
+                            for row in conn.execute(f"SELECT * FROM {table}"))
+    return rows
+
+
 @pytest.fixture
 def send(tmp_path, env, monkeypatch):
-    """`send(route, ask, scope, hidden=…)`: the (status, body) of one request, by a user
-    with that scope, to a fresh copy of the database with or without the hidden project."""
+    """`send(route, ask, scope, hidden=…)`: the `Answer` to one request, by a user with that
+    scope, to a fresh copy of the database with or without the hidden project."""
     for name, corpus in (("missing", WITHOUT_HIDDEN), ("hidden", WITHOUT_HIDDEN + HIDDEN)):
         conn = db.init_db(str(tmp_path / f"{name}.db"))
         conn.executescript(corpus)
         conn.close()
     # The handler's 500 is an answer here, not an exception of the test.
     client = TestClient(app, raise_server_exceptions=False,
-                        headers={"Authorization": f"Bearer {TOKEN}"})
+                        headers={"Authorization": f"Bearer {TOKEN}",
+                                 "X-Loom-Source": "cli"})    # so that a read is recorded
     copies = iter(range(1000))
 
     def _send(route, ask, scope, *, hidden):
@@ -205,9 +295,11 @@ def send(tmp_path, env, monkeypatch):
         shutil.copy(tmp_path / ("hidden.db" if hidden else "missing.db"), copy)
         monkeypatch.setenv("LOOM_DB", str(copy))
         monkeypatch.setattr(access, "scope", lambda conn, request, action: scope)
+        before = _rows(copy)
         response = client.request(method, path.format(**ask.ids), params=ask.query,
                                   json=ask.body)
-        return response.status_code, json.loads(response.content)
+        return Answer(response.status_code, json.loads(response.content),
+                      dict(response.headers), _rows(copy) - before)
 
     return _send
 
@@ -231,14 +323,30 @@ def test_a_hidden_project_answers_as_a_missing_one(send, route):
             assert hidden[0] < 500, ask    # two equal faults would say nothing
         else:
             KNOWN[ask.known](hidden, missing)
+            # The length follows the body, which is what is known to differ.
+            assert ({**hidden.headers, "content-length": None}
+                    == {**missing.headers, "content-length": None}), ask
+
+
+def _reaches_the_hidden_project(send, route, ask) -> bool:
+    everything = send(route, ask, access.EVERYTHING, hidden=True)
+    return everything[:2] != send(route, ask, VISIBLE, hidden=True)[:2]
 
 
 @each_project_route
 def test_the_cases_of_a_route_reach_the_hidden_project(send, route):
     """The control: with everything in scope, some case of the route is answered otherwise.
     Without it, requests that never touch project 2 would pass the test above."""
-    assert any(send(route, ask, access.EVERYTHING, hidden=True)
-               != send(route, ask, VISIBLE, hidden=True) for ask in CASES[route])
+    assert any(_reaches_the_hidden_project(send, route, ask) for ask in CASES[route])
+
+
+@each_project_route
+def test_each_query_parameter_of_a_route_is_sent_to_the_hidden_project(send, route):
+    """The same control for one parameter: a handler can treat a request that carries it in
+    another way."""
+    for parameter in _routes()[route].dependant.query_params:
+        assert any(parameter.alias in ask.query and _reaches_the_hidden_project(send, route, ask)
+                   for ask in CASES[route]), f"no case for ?{parameter.alias}="
 
 
 @each_project_route

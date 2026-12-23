@@ -266,8 +266,19 @@ For each marker (oldest first):
    on this machine**, with no server call and before anything can end the pass: when
    `loom disable` runs, at the start of every pass (ahead of the scanner check, so a paused
    pass does it too) and at its end. Only the file goes: the marker keeps the disposition
-   steps 1–9 give it.
-   A summary that cannot be written is logged
+   steps 1–9 give it. Two known exceptions, and one side effect:
+   - The remote of the repository was renamed after the summary was stored. The file keeps
+     the old name, also after a replay, so a "no" to the new name does not delete it while the
+     old one is enabled. It goes at step 3b, which needs the server or a cached listing.
+     Until then the summary stays on this disk; it is not posted.
+   - `loom disable` moves the machine from `all_registered` to `opt_in` while a pass is
+     running, before that pass stores a summary. The pass keeps the mode it started with, so
+     its end deletes nothing. If its POST fails, the file stays until the next pass.
+   - `loom disable` runs, for any project, while a pass is writing the summary of an enabled
+     one. It can delete the temporary file. The pass logs `summary_not_stored` and posts the
+     entry; if that POST fails, the next pass needs a second model call.
+   A file that cannot be listed or deleted (permissions) stays, and is logged
+   (`undelivered_not_pruned`). A summary that cannot be written is logged
    (`summary_not_stored`) and posted anyway; an unreadable one is summarized again. No
    disposition, attempts counter or parking rule depends on it.
 10. (D23) After the last marker, once the pass has released its lock: every entry the
@@ -530,8 +541,13 @@ exceptions. No request meets them while every scope is every project:
   answer names none.
 - `POST /api/entries` to a project in scope, with the `content_hash` of an entry outside it:
   `409 duplicate_entry`. The hash is unique across all projects.
-- `rank` on a `q=` hit: `bm25` weighs a word by its frequency in the whole index. The hits
-  and their fields other than `rank` are those of the scope.
+- `GET /api/projects/{id}/entries` with `q=`: `bm25` computes `rank` from the whole index,
+  which holds every project. The hits are sorted by it before `limit` cuts, so their order,
+  and which hits a page holds, depend on the whole index too. Each hit is an entry of the
+  scope, and its fields other than `rank` do not change.
+- The `id` of a row that a request creates (`POST /api/projects`, `/api/entries`,
+  `/api/links`, `/api/item-links`, `/api/feedback`): each table numbers the rows of all
+  projects together, so the id counts rows outside the scope.
 
 **Session time — owner decision of 2026-12-22.** `POST /api/entries` accepts an optional
 `occurred_at`, the time of the last transcript message the entry covers (the one

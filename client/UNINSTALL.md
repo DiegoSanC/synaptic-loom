@@ -69,11 +69,26 @@ rm -rf ~/.claude/skills/loom ~/.claude/skills/loom-register ~/.claude/skills/loo
 rm -rf ~/.loom
 ```
 
-This removes the marker queue, the pointer (`state.json`), the registration cache, the
-`undelivered/` directory (summaries not uploaded yet: session content), the quarantine
-(session content too), the `failed/` directory, the logs, the copied prompt, the copied hook
-and the venv. It does not affect your Claude Code transcripts (`~/.claude/projects/`) nor
-the data already uploaded to the central server.
+This removes everything the client keeps on this machine:
+
+- `config.json`, which holds **your token**. Deleting the file does not revoke the token on
+  the server.
+- **Session content**: `undelivered/` (summaries not uploaded yet), `quarantine/` (entries
+  stopped by the secret scan, with the secret in them) and, when a client plugin is
+  installed, `plugins_spool/` (entries, with their extracts, that the plugins have still to
+  process).
+- `queue/` and `failed/` (markers), `state.json` (the pointer), `projects_local.json` (which
+  projects you enabled here) and `projects_cache.json` (the registration cache).
+- `curation_state.json`, if you ran `loom curate`: its progress, and the links it has still
+  to post, each with its one-line reason.
+- Records of the last passes: `sweep_last_run.json`, `coverage_cache.json`, `attention.json`,
+  `auth_rejected.json` and `scanner_paused.json`; and `log/`.
+- The lock files `lock`, `curate.lock` and `plugins.lock`.
+- What the installer put there: `venv/`, `bin/` (gitleaks), `prompts/`, `hooks/` and
+  `backup/` (copies of your previous crontab).
+
+It does not affect your Claude Code transcripts (`~/.claude/projects/`) nor the data already
+uploaded to the central server.
 
 ## 3. The venv
 

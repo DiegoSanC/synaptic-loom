@@ -534,3 +534,53 @@ def test_disabling_one_project_keeps_the_stored_summary_of_an_enabled_one(
     assert _actions(processor.run_once(processor.Config.load(env.home))) == [action]
 
     assert [p.read_bytes() for p in _stored(env)] == [before]
+
+
+NOT_PRUNED = [pytest.param(0o000, id="not-listed"), pytest.param(0o400, id="not-read"),
+              pytest.param(0o500, id="not-deleted")]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the permission bits")
+@pytest.mark.parametrize("mode", NOT_PRUNED)
+@pytest.mark.parametrize("how", ["disable", "pass"])
+def test_a_stored_summary_that_cannot_be_deleted_is_logged(
+        env, summarizer, monkeypatch, capsys, how, mode):
+    Server(env, 503)
+    env.set_local_state("enabled")
+    cfg = env.config(summarizer.bin, capture_mode="opt_in")
+    env.drop_marker("sess-stuck")
+    processor.run_once(cfg)
+    [path] = _stored(env)
+    cfg.log_file.unlink()
+    monkeypatch.setenv("LOOM_HOME", str(env.home))
+    monkeypatch.chdir(env.repo)
+
+    path.parent.chmod(mode)
+    try:
+        if how == "disable":
+            assert cli.main(["disable"]) == 0
+            assert capsys.readouterr() == (
+                "Capture disabled on this machine for github.com/org/b.\n", "")
+        else:
+            env.set_local_state("disabled")
+            assert _actions(processor.run_once(cfg)) == ["dropped_not_enabled"]
+        lines = [line.split("\t")[1:] for line in cfg.log_file.read_text("utf-8").splitlines()]
+    finally:
+        path.parent.chmod(0o700)
+
+    assert _stored(env) == [path]
+    assert ["undelivered", "undelivered_not_pruned", "PermissionError"] in lines
+
+
+def test_a_cleanup_with_nothing_stored_logs_nothing(env, summarizer, monkeypatch):
+    """Most machines never store a summary: the directory is not there."""
+    cfg = env.config(summarizer.bin, capture_mode="opt_in")
+    env.set_local_state("enabled")
+    monkeypatch.setenv("LOOM_HOME", str(env.home))
+    monkeypatch.chdir(env.repo)
+
+    assert cli.main(["disable"]) == 0
+    processor.run_once(cfg)
+
+    assert not (env.home / "undelivered").exists()
+    assert not cfg.log_file.exists() or "undelivered" not in cfg.log_file.read_text("utf-8")
