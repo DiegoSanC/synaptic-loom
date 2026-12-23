@@ -268,6 +268,18 @@ def test_a_malformed_search_is_refused_the_same_whatever_the_scope(conn):
             search.search_entries(conn, scope, project_id, '"unbalanced')
 
 
+@pytest.mark.parametrize("not_a_scope", [None, True, set(), frozenset({1}), "1", object()],
+                         ids=["None", "True", "set", "frozenset", "str", "object"])
+@pytest.mark.parametrize("q", ["webhook", "webhook unheard"])
+@pytest.mark.parametrize("any_term", [False, True])
+def test_a_search_refuses_what_is_not_a_scope_whatever_it_looks_for(conn, any_term, q,
+                                                                    not_a_scope):
+    """One word has no any-term reading, so that search finds nothing without a query; the
+    scope it was given is still checked."""
+    with pytest.raises(AttributeError):
+        search.search_entries(conn, not_a_scope, 1, q, any_term=any_term)
+
+
 def test_the_unranked_listing_refuses_an_unknown_label(conn):
     with pytest.raises(ValueError):
         search.list_entries(conn, EVERYTHING, 1, item_type="banana")

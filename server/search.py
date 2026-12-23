@@ -437,6 +437,9 @@ def search_entries(
         # in the closed vocabulary can only be a bug or an injection attempt.
         raise ValueError("item_type must be one of ITEM_TYPES")
     limit = max(1, min(int(limit), MAX_LIMIT))
+    # Before any return: a value that is not a Scope is an error whatever `q` is (D25).
+    narrowed: list = []
+    sql = _narrow(_SELECT, narrowed, scope, item_type, since) + _ORDER
     match_expression = _fts_expression(q)  # raises InvalidQuery before any DB work
     if any_term:
         loose = any_term_expression(q)
@@ -444,12 +447,10 @@ def search_entries(
             return [], False
         match_expression = loose
 
-    params: list = [_SNIPPET_OPEN, _SNIPPET_CLOSE, _SNIPPET_ELLIPSIS, _SNIPPET_TOKENS,
-                    match_expression, project_id]
-    sql = _narrow(_SELECT, params, scope, item_type, since) + _ORDER
     # One row over the limit: the cheapest honest `has_more` (same trick as the
     # unranked listing).
-    params.append(limit + 1)
+    params = [_SNIPPET_OPEN, _SNIPPET_CLOSE, _SNIPPET_ELLIPSIS, _SNIPPET_TOKENS,
+              match_expression, project_id, *narrowed, limit + 1]
 
     # A cursor-level row_factory keeps the caller's connection untouched: callers
     # that opened their own plain connection still get mapping-style rows.
