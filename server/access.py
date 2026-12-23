@@ -4,6 +4,8 @@ Every function that queries project data for an ``/api`` route takes a :class:`S
 required argument and applies :meth:`Scope.where` inside its SQL, before it counts, orders
 or limits. A project outside the scope then answers what a project that does not exist
 answers, because it is the same query that finds neither.
+A helper that is handed ids such a query has just returned (``links.links_for_entries``)
+takes no scope.
 
 :func:`scope` is the one place that produces a scope for a request. Every signed-in user
 may touch every project, so it answers :data:`EVERYTHING`.
