@@ -249,12 +249,20 @@ def test_the_setup_code_ttl_is_loom_setup_code_ttl_s(client, people, monkeypatch
     monkeypatch.setenv("LOOM_SETUP_CODE_TTL_S", "1")
     browser = Browser(people["dev1"]["token"])
     stale = _setup_code(browser)
+    row = _query(client.env, "SELECT created_at, expires_at FROM enrolment_codes "
+                             "WHERE code_hash = ?", db.hash_token(stale))[0]
+    lives = (datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+             - datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")))
+    assert lives.total_seconds() == 1
     time.sleep(2.1)
 
     late = client.post("/api/enroll", json={"code": stale, "device_name": "late"},
                        headers={"Fly-Client-IP": _ip()})
 
     assert late.status_code == 401
+    # With a TTL that no pause of this machine can outlast: a code of 1 s ends with the
+    # second it was issued in, which may be over before the next request.
+    monkeypatch.setenv("LOOM_SETUP_CODE_TTL_S", "3600")
     _enroll(client, _setup_code(browser), "quick")
 
 
