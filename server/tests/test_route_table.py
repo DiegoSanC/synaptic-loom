@@ -5,10 +5,10 @@ decides its class, and a row whose route is gone fails it too:
 
 - `public`: answered without a credential;
 - `account`: a signed-in user, and nothing of any project;
-- `project:<action>`: an `/api` route that touches project data within the scope of its
-  user for that action of `server/access.py`. `test_hidden_project_http.py` takes these rows
-  from here and asks each route about a project outside the scope;
-- `page`: a page of the web UI that shows project data. It asks for no scope.
+- `project:<action>`: a route that touches project data, a page of the web UI included,
+  within the scope of its user for that action of `server/access.py`.
+  `test_hidden_project_http.py` takes these rows from here and asks each route about a
+  project outside the scope.
 """
 import ast
 import inspect
@@ -51,11 +51,11 @@ ROUTES = {
     ("GET", "/ui/static/login.js"): "public",
     ("GET", "/ui/static/favicon.svg"): "public",
     ("GET", "/ui/static/ui.css"): "public",
-    ("GET", "/ui/"): "page",
-    ("GET", "/ui/projects/{project_id:int}"): "page",
-    ("GET", "/ui/items/{entry_id:int}.{ordinal:int}"): "page",
-    ("GET", "/ui/entries/{entry_id:int}"): "page",
-    ("GET", "/ui/usage"): "page",
+    ("GET", "/ui/"): "project:read",
+    ("GET", "/ui/projects/{project_id:int}"): "project:read",
+    ("GET", "/ui/items/{entry_id:int}.{ordinal:int}"): "project:read",
+    ("GET", "/ui/entries/{entry_id:int}"): "project:read",
+    ("GET", "/ui/usage"): "project:read",
     ("POST", "/ui/signout"): "account",
     ("GET", "/ui/machines"): "account",
     ("POST", "/ui/machines/setup-code"): "account",
@@ -109,17 +109,9 @@ def test_the_table_lists_exactly_the_routes_of_the_application():
     assert set(ROUTES) - routes == set(), "rows whose route no longer exists"
 
 
-def test_every_class_is_one_of_the_four():
-    assert set(ROUTES.values()) <= {"public", "account", "page"} | {
+def test_every_class_is_one_of_the_three():
+    assert set(ROUTES.values()) <= {"public", "account"} | {
         f"project:{action}" for action in access.ACTIONS}
-
-
-def test_a_scope_is_claimed_for_api_routes_and_never_for_a_page():
-    for (_, path), kind in ROUTES.items():
-        if kind.startswith("project:"):
-            assert path.startswith("/api/"), f"{path} asks for no scope"
-        if kind == "page":
-            assert path.startswith("/ui/"), f"{path} is no page: it needs a scope"
 
 
 def test_the_public_rows_are_exactly_the_paths_that_need_no_credential():
@@ -140,8 +132,8 @@ def _actions_asked_for(endpoint) -> list[str]:
     return asked
 
 
-@pytest.mark.parametrize("method, path", [key for key in ROUTES if key[1].startswith("/api/")])
-def test_an_api_route_asks_for_the_scope_its_row_says(method, path):
+@pytest.mark.parametrize("method, path", ROUTES)
+def test_a_route_asks_for_the_scope_its_row_says(method, path):
     kind = ROUTES[method, path]
     expected = [kind.removeprefix("project:")] if kind.startswith("project:") else []
     assert _actions_asked_for(_routes()[method, path].endpoint) == expected
