@@ -205,7 +205,7 @@ touches your global Python — the venv sits inside `~/.loom`. With `CLAUDE_CONF
 
 | What | Change | Undo |
 |---|---|---|
-| `~/.loom/` | New directory: the venv, `config.json` (chmod 600, holds your token), the marker queue, `undelivered/` and quarantine (both hold **session content**: summaries not uploaded yet, and entries stopped by the secret scan), `failed/`, logs, prompts, the session hook, backups. | `rm -rf ~/.loom` |
+| `~/.loom/` | New directory: the venv, `config.json` (chmod 600, holds your token), the marker queue, `undelivered/` and quarantine (both hold **session content**: summaries not uploaded yet, and entries stopped by the secret scan), `plugins_spool/` when a client plugin is installed (**session content** too: entries, with their extracts, that it has still to process), `failed/`, state files and caches, logs, prompts, the session hook, gitleaks, backups. [UNINSTALL](../client/UNINSTALL.md#2-delete-the-local-state) names every file. | `rm -rf ~/.loom` |
 | `~/.claude/settings.json` | Adds one SessionEnd hook entry. Merged with `jq`, never overwritten; every other setting preserved. | timestamped `settings.json.bak-<ts>` |
 | `~/.claude/CLAUDE.md` | Adds one block between `<!-- loom:start -->` and `<!-- loom:end -->`: the rule that makes your agent run `loom check` when a task begins. Not one byte outside the markers is touched; the file is created if absent. | timestamped backup, or delete the block |
 | `~/.claude/skills/` | Three skills: `loom`, `loom-register`, `loom-feedback`. | delete the three directories |
@@ -224,7 +224,8 @@ Your Claude Code transcripts in `~/.claude/projects/` are never modified or dele
 
 ## What actually leaves your machine
 
-One request per captured session (`client/loom/processor.py`, the entry payload):
+Capture sends one request per captured session (`client/loom/processor.py`, the entry
+payload), and a search sends its words ([below](#what-a-search-sends)):
 
 ```jsonc
 {
@@ -261,6 +262,19 @@ backups age out with them). Your client reads a cached listing, refreshed hourly
 up to an hour after a switch-off it may still send one; the server drops it. `loom enable`, `loom register`,
 `loom status` and `loom doctor` name the projects you capture whose extracts are kept.
 
+<a id="what-a-search-sends"></a>
+**The words of a search.** `loom log --grep "<words>"`, which is also what the `/loom` skill
+runs, sends the words to the server as you typed them. They are not scanned for secrets, and
+they are sent from any repo whose project is registered, also when you have not enabled it
+on this machine. The server keeps them in clear, in two places:
+
+- Its database (`recall_events`): one row per `loom log` that gets an answer, with your user, the project,
+  whether the agent or you asked, the words, the number of results and the time. It is there
+  to measure whether the logbook is used. No API answer and no page of the web UI shows the
+  words; `loom stats` shows only totals. Whoever can read the database can read the row.
+- Its request log: the words are part of the address of the request, which the server
+  process writes to its output by default.
+
 **Client plugins** (D23). The client can be extended by Python packages installed in its
 own environment (`~/.loom/venv`). After a capture pass has stored an entry, each plugin is
 run once with that entry, in a process of its own, and can call the model the way the
@@ -282,7 +296,7 @@ What never leaves, under any configuration of Loom itself:
   summarizer runs with no tools at all (`--safe-mode --tools ""`, see `contract/FLAGS.md`).
 - **Your token.** It authenticates the request; it is never part of one.
 - **Anything from a repo you have not enabled on this machine** — nor anything said in it
-  before you enabled it.
+  before you enabled it. The words of a search you run there are the exception, above.
 
 **Secrets are caught before the upload, not after.** The extract is redacted, and scanned
 again, before the summarizer reads it; every summary is scanned before it is posted (I4,
@@ -467,7 +481,8 @@ cd <project> && ~/.loom/venv/bin/loom disable
 ```
 
 It also deletes the project's summaries still waiting in `~/.loom/undelivered/`, with or
-without a connection. What is already uploaded stays.
+without a connection. If you renamed the repo's remote, or a capture pass is running, one
+can stay on your disk until a later pass. What is already uploaded stays.
 
 Stop the background job but keep the client:
 
