@@ -403,6 +403,32 @@ running `off --purge` again rewrites it.
 Backups and volume snapshots taken **before** the purge (§3) keep the extracts until
 their retention removes them (D8/D18).
 
+#### Deploying session time and link origin (`occurred_at`, `origin`)
+
+The release that stores when a session happened (`occurred_at` on `POST /api/entries`) and
+who decided a link (`origin` on `POST /api/item-links`) adds one column to each of two
+existing tables at boot: `entries.occurred_at` and `item_links.origin`. Existing rows keep
+`NULL`, which reads as "unknown". Order matters, because an **old server answers `201` and
+silently drops** both fields:
+
+1. Take an on-demand snapshot first (§3a), as for every release that migrates at boot.
+2. `fly deploy --ha=false`, then check `GET /api/health` and prove the new server is the one
+   answering: an authenticated `POST /api/item-links` with
+   `{"from": "999999.1", "to": "999998.1", "kind": "supersedes", "origin": "deploy probe"}`
+   must be a `422 validation_error` that names `origin`. A `404 item_not_found` is the old
+   server. Neither stores anything.
+3. Only then update the clients (`install.sh --update`).
+
+**What the wrong order loses for good:** the session time of every entry, and the origin of
+every link, that an updated client posts before the server is upgraded. Sending them again
+does not repair it: the upgraded server answers `409` (`duplicate_entry`, `duplicate_link`)
+and keeps the row without the value. There is no backfill. The entries and links themselves
+are stored whole.
+
+An older client works against the new server: its entries have no session time and its links
+no origin. Rolling the image back after step 2 keeps the values already stored, although the
+old image does not serve them; what it accepts in that window is stored without them.
+
 #### Rollback restores the IMAGE, not the data
 
 Fly's own wording. `fly deploy --image` puts an old image back; it does **not** roll back
