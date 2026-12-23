@@ -161,6 +161,7 @@ CASES = {
         Ask({"project_id": 2}, {"q": "webhook unheard", "fallback": "any_term"}),
         Ask({"project_id": 1}), Ask({"project_id": 1}, {"type": "fact"}),
         Ask({"project_id": 1}, {"limit": 1}), Ask({"project_id": 1}, {"since": "2026-02-02"}),
+        Ask({"project_id": 1}, {"limit": 2}),    # all it holds: `has_more` is false
         Ask({"project_id": 1}, {"q": "webhook"}, known="rank"),
         Ask({"project_id": 1}, {"q": "webhook unheard", "fallback": "any_term"},
             known="rank"),
