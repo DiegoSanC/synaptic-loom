@@ -132,7 +132,7 @@ def test_a_consistent_setting_warns_about_nothing(source, caplog, value, fly_app
 # --------------------------------------------------------------------------- #
 # Which address keys the failure window and the audit line                     #
 # --------------------------------------------------------------------------- #
-def test_peer_mode_ignores_client_sent_proxy_headers(source, caplog):
+def test_peer_mode_ignores_client_sent_proxy_headers(source, caplog, clock):
     """A client cannot buy a fresh bucket by sending a header, nor plant one in the log."""
     source("peer")
     with caplog.at_level(logging.INFO, logger=AUDIT_LOGGER), _client() as client:
