@@ -5,13 +5,17 @@ decides its class, and a row whose route is gone fails it too:
 
 - `public`: answered without a credential;
 - `account`: a signed-in user, and nothing of any project;
-- `project:<action>`: project data, for that action of `server/access.py`.
+- `project:<action>`: an `/api` route that touches project data within the scope of its
+  user for that action of `server/access.py`. `test_hidden_project_http.py` takes these rows
+  from here and asks each route about a project outside the scope;
+- `page`: a page of the web UI that shows project data. It asks for no scope.
 """
 import ast
 import inspect
 import textwrap
 
 import pytest
+from fastapi import APIRouter, FastAPI
 
 from server import access
 from server import app as app_module
@@ -47,11 +51,11 @@ ROUTES = {
     ("GET", "/ui/static/login.js"): "public",
     ("GET", "/ui/static/favicon.svg"): "public",
     ("GET", "/ui/static/ui.css"): "public",
-    ("GET", "/ui/"): "project:read",
-    ("GET", "/ui/projects/{project_id:int}"): "project:read",
-    ("GET", "/ui/items/{entry_id:int}.{ordinal:int}"): "project:read",
-    ("GET", "/ui/entries/{entry_id:int}"): "project:read",
-    ("GET", "/ui/usage"): "project:read",
+    ("GET", "/ui/"): "page",
+    ("GET", "/ui/projects/{project_id:int}"): "page",
+    ("GET", "/ui/items/{entry_id:int}.{ordinal:int}"): "page",
+    ("GET", "/ui/entries/{entry_id:int}"): "page",
+    ("GET", "/ui/usage"): "page",
     ("POST", "/ui/signout"): "account",
     ("GET", "/ui/machines"): "account",
     ("POST", "/ui/machines/setup-code"): "account",
@@ -64,17 +68,39 @@ ROUTES = {
 }
 
 
+def _opaque(routes) -> list:
+    """What `routes` holds that is not a route with methods, so that no row can name what
+    it answers: the router of an included router (FastAPI wraps it in one opaque entry),
+    or the entry itself (a mounted application)."""
+    return [getattr(route, "original_router", route) for route in routes
+            if not hasattr(route, "methods")]
+
+
 def _routes() -> dict[tuple[str, str], object]:
-    """{(method, path): route}, `HEAD` left out where it only accompanies a `GET`. The
-    pages router is walked too: FastAPI wraps an included router in one opaque entry of
-    `app.routes`."""
+    """{(method, path): route} of the application and of the one router it includes, `HEAD`
+    left out where it only accompanies a `GET`."""
     found = {}
     for route in [*app_module.app.routes, *ui_pages.router.routes]:
-        if route.__class__.__name__ == "_IncludedRouter":
-            continue
-        for method in route.methods - ({"HEAD"} if "GET" in route.methods else set()):
-            found[method, route.path] = route
+        for method in getattr(route, "methods", set()):
+            if method != "HEAD" or "GET" not in route.methods:
+                found[method, route.path] = route
     return found
+
+
+def test_every_included_router_is_one_the_table_is_checked_against():
+    assert _opaque(app_module.app.routes) == [ui_pages.router], (
+        "the application includes a router that `_routes` does not walk: its routes have no "
+        "class, and no other test here sees them")
+    assert _opaque(ui_pages.router.routes) == [], "as above, inside the web UI's router"
+
+
+def test_a_second_router_and_a_mounted_application_are_seen():
+    app, second = FastAPI(), APIRouter()
+    second.add_api_route("/api/leak", lambda: "every entry")
+    app.include_router(ui_pages.router)
+    app.include_router(second)
+    app.mount("/mounted", FastAPI())
+    assert _opaque(app.routes) == [ui_pages.router, second, app.routes[-1]]
 
 
 def test_the_table_lists_exactly_the_routes_of_the_application():
@@ -83,9 +109,17 @@ def test_the_table_lists_exactly_the_routes_of_the_application():
     assert set(ROUTES) - routes == set(), "rows whose route no longer exists"
 
 
-def test_every_class_is_one_of_the_three():
-    assert set(ROUTES.values()) <= {"public", "account"} | {
+def test_every_class_is_one_of_the_four():
+    assert set(ROUTES.values()) <= {"public", "account", "page"} | {
         f"project:{action}" for action in access.ACTIONS}
+
+
+def test_a_scope_is_claimed_for_api_routes_and_never_for_a_page():
+    for (_, path), kind in ROUTES.items():
+        if kind.startswith("project:"):
+            assert path.startswith("/api/"), f"{path} asks for no scope"
+        if kind == "page":
+            assert path.startswith("/ui/"), f"{path} is no page: it needs a scope"
 
 
 def test_the_public_rows_are_exactly_the_paths_that_need_no_credential():
