@@ -269,8 +269,9 @@ For each marker (oldest first):
    steps 1–9 give it. Two known exceptions, and one side effect:
    - The remote of the repository was renamed after the summary was stored. The file keeps
      the old name, also after a replay, so a "no" to the new name does not delete it while the
-     old one is enabled. It goes at step 3b, which needs the server or a cached listing.
-     Until then the summary stays on this disk; it is not posted.
+     old one is enabled. It goes at step 3b, which needs the server or a fresh cached
+     listing (less than `cache_ttl_s` old: one hour by default). Until then the summary
+     stays on this disk; it is not posted.
    - `loom disable` moves the machine from `all_registered` to `opt_in` while a pass is
      running, before that pass stores a summary. The pass keeps the mode it started with, so
      its end deletes nothing. If its POST fails, the file stays until the next pass.

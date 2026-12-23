@@ -1413,8 +1413,8 @@ you the verbose pass). To force one pass immediately:
   delivered, quarantined or dropped, when its marker leaves `queue/`, and when its project
   is not enabled on this machine (opt-in mode) — `loom disable` deletes it at once, with the server down
   or capture paused too. In two rare cases it stays longer: if the repo's remote was renamed
-  after the summary was stored, until a pass has the server or a cached project list; if
-  `loom disable` ended `all_registered` mode while a pass was running, until the next pass.
+  after the summary was stored, until a pass has the server or a fresh cached project list
+  (less than `cache_ttl_s` old: one hour by default); if `loom disable` ended `all_registered` mode while a pass was running, until the next pass.
   Deleting one yourself is safe and costs one model call. In `~/.loom/log/processor.log`:
 
   | Line | Means | Action |
