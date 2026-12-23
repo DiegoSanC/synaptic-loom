@@ -8,7 +8,7 @@ import zlib
 
 import pytest
 
-from server import access, db, extracts, feedback, items, search
+from server import access, app, db, extracts, feedback, items, search
 
 ALPHA, BETA = access.only({1}), access.only({2})
 NOTHING, EVERYTHING = access.only(()), access.EVERYTHING
@@ -271,3 +271,68 @@ def test_a_malformed_search_is_refused_the_same_whatever_the_scope(conn):
 def test_the_unranked_listing_refuses_an_unknown_label(conn):
     with pytest.raises(ValueError):
         search.list_entries(conn, EVERYTHING, 1, item_type="banana")
+
+
+# --------------------------------------------------------------------------- #
+# Projects: the listing, the lookups, the registration conflict                #
+# --------------------------------------------------------------------------- #
+ONE_PROJECT = [
+    (ALPHA, [1], []), (BETA, [], [2]), (NOTHING, [], []), (EVERYTHING, [1], [2]),
+]
+
+
+def _ids(row) -> list[int]:
+    return [] if row is None else [row["id"]]
+
+
+@pytest.mark.parametrize("scope, alpha, beta", ONE_PROJECT)
+def test_the_listing_holds_only_the_projects_in_scope(conn, scope, alpha, beta):
+    assert [row["name"] for row in app._list_projects(conn, scope)] == [
+        name for name, found in (("alpha", alpha), ("beta", beta)) if found]
+
+
+@pytest.mark.parametrize("scope, alpha, beta", ONE_PROJECT)
+def test_a_remote_is_looked_up_only_among_the_projects_in_scope(conn, scope, alpha, beta):
+    """The one lookup of `GET /api/projects?remote=`, of the registration conflict and of
+    `POST /api/entries`."""
+    assert _ids(app._project_by_remote(conn, scope, "github.com/acme/alpha")) == alpha
+    assert _ids(app._project_by_remote(conn, scope, "github.com/acme/beta")) == beta
+    assert app._project_by_remote(conn, scope, "github.com/acme/never") is None
+
+
+@pytest.mark.parametrize("scope, alpha, beta", ONE_PROJECT)
+def test_a_path_is_looked_up_only_among_the_projects_in_scope(conn, scope, alpha, beta):
+    conn.executemany(
+        "INSERT INTO project_paths (project_id, user_id, path, hostname, created_at) "
+        "VALUES (?, 1, ?, 'laptop', '2026-01-03T00:00:00Z')", [(1, "/src/a"), (2, "/src/b")])
+    assert _ids(app._project_by_path(conn, scope, 1, "laptop", "/src/a")) == alpha
+    assert _ids(app._project_by_path(conn, scope, 1, "laptop", "/src/b")) == beta
+    assert app._project_by_path(conn, scope, 1, "laptop", "/src/never") is None
+    assert app._project_by_path(conn, scope, 2, "laptop", "/src/a") is None
+
+
+@pytest.mark.parametrize("scope, alpha, beta", ONE_PROJECT)
+def test_a_project_outside_the_scope_does_not_exist(conn, scope, alpha, beta):
+    assert app._project_exists(conn, scope, 1) is bool(alpha)
+    assert app._project_exists(conn, scope, 2) is bool(beta)
+    assert app._project_exists(conn, scope, UNUSED) is False
+
+
+# --------------------------------------------------------------------------- #
+# Entries: the ends of a link, and the action a new one needs                  #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("scope, across", [
+    (ALPHA, {1: 1}), (BETA, {3: 2}), (NOTHING, {}), (EVERYTHING, {1: 1, 3: 2}),
+])
+def test_the_ends_of_a_link_are_looked_up_only_in_scope(conn, scope, across):
+    assert app._projects_of_entries(conn, scope, 3, 1) == across
+    assert app._projects_of_entries(conn, scope, UNUSED, UNUSED + 1) == {}
+
+
+@pytest.mark.parametrize("content_md, action", [
+    ("---\ntype: digest\n---\n\n# State\n", "curate"),
+    ("---\ntype: session\n---\n\n# Work\n", "write"),
+    ("type: digest", "write"), ("", "write"),
+])
+def test_a_digest_is_curation_and_any_other_entry_a_write(content_md, action):
+    assert app._entry_action(content_md) == action
