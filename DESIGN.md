@@ -252,15 +252,21 @@ For each marker (oldest first):
    advance the pointer (to the EOF as of the extraction), clear the marker. Network
    error/5xx → leave the marker (backoff, next cron run).
    **The summary is stored before the POST**, in `~/.loom/undelivered/<content_hash>.json`
-   (directory 0700, file 0600): the summary, its session, range, model and prompt version —
-   what a retry cannot rebuild without a model call, and never the payload, which every
+   (directory 0700, file 0600): the summary, its project, session, range, model and prompt
+   version — what a retry cannot rebuild without a model call, and never the payload, which every
    attempt builds from the transcript. The `content_hash` is computed before step 6, so the
    next pass finds the summary only for the same delta, model and prompt version; it goes
    through steps 7–9 again, the step 8 scan included (a finding or a failed scan
    quarantines it). A stored summary of the session with any other `content_hash` is
    deleted, never posted. It is also deleted when its marker is resolved (`201`, `409`,
    quarantine, any drop), and at the end of the pass when no marker in the queue waits on
-   it (parked, removed by hand). A summary that cannot be written is logged
+   it (parked, removed by hand).
+   (D9) In `opt_in` mode a stored summary also goes as soon as its project is **not enabled
+   on this machine**, with no server call and before anything can end the pass: when
+   `loom disable` runs, at the start of every pass (ahead of the scanner check, so a paused
+   pass does it too) and at its end. Only the file goes: the marker keeps the disposition
+   steps 1–9 give it.
+   A summary that cannot be written is logged
    (`summary_not_stored`) and posted anyway; an unreadable one is summarized again. No
    disposition, attempts counter or parking rule depends on it.
 10. (D23) After the last marker, once the pass has released its lock: every entry the

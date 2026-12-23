@@ -11,8 +11,9 @@ delta it was made from. The payload is NOT stored: a replay is built, scanned an
 the same code as a first attempt.
 
 The files hold session content: mode 0600 in a 0700 directory, and none outlives the
-marker it waits on. Losing one costs a model call and nothing else, so no failure here
-reaches the capture. Every function runs under the processor's lock.
+marker it waits on or the project being enabled on this machine (D9). Losing one costs a
+model call and nothing else, so no failure here reaches the capture. Every function runs
+under the processor's lock, except :func:`discard_not_enabled`, which needs none.
 """
 from __future__ import annotations
 
@@ -21,8 +22,8 @@ from collections.abc import Collection
 from pathlib import Path
 
 # Cycle by design, as in ``sweep``: used only at call time.
-from loom import processor
-from loom.config import Config
+from loom import processor, projects_local
+from loom.config import CAPTURE_MODE_OPT_IN, Config
 
 UNDELIVERED_DIR = "undelivered"
 
@@ -43,8 +44,8 @@ def _read(path: Path) -> dict | None:
     return None
 
 
-def store(cfg: Config, *, content_hash: str, session_id: str, covered_from: str | None,
-          covered_to: str | None, summary: str) -> None:
+def store(cfg: Config, *, content_hash: str, project_remote: str, session_id: str,
+          covered_from: str | None, covered_to: str | None, summary: str) -> None:
     """Store ``summary`` durably, replacing an earlier one for the same delta.
 
     Raises ``OSError`` when it cannot be written; the caller posts the entry anyway.
@@ -54,6 +55,7 @@ def store(cfg: Config, *, content_hash: str, session_id: str, covered_from: str 
     # Written through ``mkstemp``, so the file is 0600 from its first byte.
     processor._atomic_write_json(path, {
         "content_hash": content_hash,
+        "project_remote": project_remote,
         "session_id": session_id,
         "covered_from": covered_from,
         "covered_to": covered_to,
@@ -76,6 +78,22 @@ def discard(cfg: Config, session_id: str, *, keep: str | None = None) -> None:
         record = _read(path)
         if (record and record.get("session_id") == session_id
                 and record["content_hash"] != keep):
+            _unlink(path)
+
+
+def discard_not_enabled(cfg: Config) -> None:
+    """In ``opt_in`` mode, delete every file not known to belong to a project enabled on
+    this machine: the condition of the local gate (step 3b), without the server.
+
+    Safe without the lock: a pass that is posting holds its summary in memory, and one
+    whose file is gone summarizes again.
+    """
+    if cfg.capture_mode != CAPTURE_MODE_OPT_IN:
+        return
+    for path in _files(cfg):
+        remote = (_read(path) or {}).get("project_remote")
+        if (not isinstance(remote, str)
+                or projects_local.state_of(cfg, remote) != projects_local.ENABLED):
             _unlink(path)
 
 

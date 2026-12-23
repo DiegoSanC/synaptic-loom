@@ -1551,9 +1551,9 @@ def _process_marker(
     # retry, never this POST.
     if not replayed:
         try:
-            undelivered.store(cfg, content_hash=content_hash, session_id=session_id,
-                              covered_from=covered_from, covered_to=covered_to,
-                              summary=summary)
+            undelivered.store(cfg, content_hash=content_hash, project_remote=canonical,
+                              session_id=session_id, covered_from=covered_from,
+                              covered_to=covered_to, summary=summary)
         except (OSError, ValueError) as exc:
             _log(cfg, session_id, "summary_not_stored", type(exc).__name__)
     try:
@@ -1925,6 +1925,14 @@ def _plugin_names(cfg: Config) -> list[str] | None:
         return None
 
 
+def _discard_undelivered_not_enabled(cfg: Config) -> None:
+    """Delete the stored summaries of projects not enabled on this machine (D9). Total."""
+    try:
+        undelivered.discard_not_enabled(cfg)
+    except Exception as exc:  # noqa: BLE001 — cleanup never fails a pass.
+        _log(cfg, "undelivered", "undelivered_not_pruned", type(exc).__name__)
+
+
 def _prune_undelivered(cfg: Config) -> None:
     """Delete the stored summaries no marker in the queue waits on: its marker was parked
     or deleted by hand. Total — a queue that cannot be read prunes nothing."""
@@ -1954,6 +1962,10 @@ def run_once(cfg: Config) -> RunReport:
         except OSError:
             report.lock_held = True
             return report
+
+        # The person's "no" needs neither the scanner nor the server, so it is applied to
+        # the stored summaries before either can end the pass. No marker is touched.
+        _discard_undelivered_not_enabled(cfg)
 
         # D16 scanner gate: FIRST, before the token renewal, the registry, the sweep or
         # any marker. With no usable gitleaks nothing can be redacted (step 5b) nor
@@ -1997,6 +2009,7 @@ def run_once(cfg: Config) -> RunReport:
                 _handle_pipeline_failure(cfg, report, marker_path, exc, identity)
 
         _prune_undelivered(cfg)
+        _discard_undelivered_not_enabled(cfg)   # disabled while this pass ran
 
     finally:
         try:
