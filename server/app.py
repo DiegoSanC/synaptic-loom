@@ -1327,6 +1327,7 @@ def list_entries(
         return _invalid_fallback()
     conn = db.connect()
     try:
+        scope = access.scope(conn, request, access.READ)
         if conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
             return _err(404, "project_not_found", f"No project with id {project_id}")
 
@@ -1339,7 +1340,7 @@ def list_entries(
             any_term = False
             try:
                 rows, has_more = search.search_entries(
-                    conn, project_id, q, item_type=item_type, since=since, limit=limit
+                    conn, scope, project_id, q, item_type=item_type, since=since, limit=limit
                 )
                 if (fallback == search.MATCH_ANY_TERM and not has_more
                         and all(ui_render.is_digest(row["content_md"]) for row in rows)
@@ -1353,7 +1354,7 @@ def list_entries(
                     # client's own test (`curate.is_digest`) agrees on the frontmatter
                     # okf writes, `type: digest` unquoted.
                     loose, loose_more = search.search_entries(
-                        conn, project_id, q, item_type=item_type, since=since,
+                        conn, scope, project_id, q, item_type=item_type, since=since,
                         limit=limit, any_term=True)
                     if loose:
                         rows, has_more, any_term = loose, loose_more, True
@@ -1365,28 +1366,8 @@ def list_entries(
                 for entry in entries:
                     entry["match_mode"] = search.MATCH_ANY_TERM
         else:
-            sql = (
-                "SELECT e.id, e.session_id, e.created_at, e.covered_from, e.covered_to, "
-                "e.content_md, u.name AS author "
-                "FROM entries e LEFT JOIN users u ON u.id = e.user_id "
-                "WHERE e.project_id = ?"
-            )
-            params: list = [project_id]
-            if item_type is not None:
-                # Server-side filter (never a post-filter of a page): entries with no
-                # label rows — everything written before Block T — simply do not match.
-                # Same fragment the ranked branch uses, so the two cannot drift apart.
-                sql += search.ITEM_TYPE_FILTER_SQL
-                params.append(item_type)
-            if since:
-                sql += " AND e.created_at > ?"
-                params.append(since)
-            sql += " ORDER BY e.created_at DESC, e.id DESC LIMIT ?"
-            params.append(limit + 1)
-
-            rows = conn.execute(sql, params).fetchall()
-            has_more = len(rows) > limit
-            rows = rows[:limit]
+            rows, has_more = search.list_entries(
+                conn, scope, project_id, item_type=item_type, since=since, limit=limit)
             entries = _with_links(conn, [_entry_dict(r) for r in rows])
         entries = _with_occurred_at(conn, entries)
 

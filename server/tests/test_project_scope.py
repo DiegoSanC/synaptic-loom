@@ -8,7 +8,7 @@ import zlib
 
 import pytest
 
-from server import access, db, extracts, feedback, items
+from server import access, db, extracts, feedback, items, search
 
 ALPHA, BETA = access.only({1}), access.only({2})
 NOTHING, EVERYTHING = access.only(()), access.EVERYTHING
@@ -232,3 +232,42 @@ def test_the_most_useful_items_are_chosen_among_those_in_scope(conn):
     everywhere = feedback.stats(conn, EVERYTHING, None)["top_useful"]
     assert len(everywhere) == 10 and TOP_ALPHA not in everywhere
     assert feedback.stats(conn, ALPHA, None)["top_useful"] == [TOP_ALPHA]
+
+
+# --------------------------------------------------------------------------- #
+# search.search_entries, search.list_entries                                   #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("scope, alpha, beta", [
+    (ALPHA, [2, 1], []), (BETA, [], [4, 3]), (NOTHING, [], []), (EVERYTHING, [2, 1], [4, 3]),
+])
+@pytest.mark.parametrize("read", [
+    lambda conn, scope, project_id, **page: search.search_entries(
+        conn, scope, project_id, "webhook", **page),
+    lambda conn, scope, project_id, **page: search.search_entries(
+        conn, scope, project_id, "webhook unheard", any_term=True, **page),
+    search.list_entries,
+], ids=["ranked", "ranked-any-term", "unranked"])
+def test_entries_are_read_only_from_the_projects_in_scope(conn, read, scope, alpha, beta):
+    def served(project_id, **page):
+        rows, has_more = read(conn, scope, project_id, **page)
+        return [row["id"] for row in rows], has_more
+
+    assert served(1) == (alpha, False)
+    assert served(2) == (beta, False)
+    assert served(UNUSED) == ([], False)
+    # The page and its `has_more` are decided among the rows in scope.
+    assert served(1, limit=1) == (alpha[:1], bool(alpha))
+    assert served(2, limit=1) == (beta[:1], bool(beta))
+    assert served(2, item_type="decision") == ([3] if beta else [], False)
+    assert served(2, since="2026-02-03T00:00:00Z") == ([4] if beta else [], False)
+
+
+def test_a_malformed_search_is_refused_the_same_whatever_the_scope(conn):
+    for scope, project_id in [(EVERYTHING, 1), (ALPHA, 2), (ALPHA, UNUSED)]:
+        with pytest.raises(search.InvalidQuery):
+            search.search_entries(conn, scope, project_id, '"unbalanced')
+
+
+def test_the_unranked_listing_refuses_an_unknown_label(conn):
+    with pytest.raises(ValueError):
+        search.list_entries(conn, EVERYTHING, 1, item_type="banana")
