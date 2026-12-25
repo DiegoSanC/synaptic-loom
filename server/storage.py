@@ -11,9 +11,9 @@
 
 Anything ambiguous is a :class:`ConfigError`. Nothing falls back to another store.
 
-Known limits of PostgreSQL here, open until the owner decides: it cannot store a text with a
-NUL character, nor a text longer than about 2,700 bytes in a unique key. SQLite stores both.
-Such a request is a fault like any other (500) and stores nothing.
+PostgreSQL holds neither a NUL character in a text nor a long text in a unique index, and
+SQLite holds both. So a PostgreSQL connection stores text in the form of ``pg_text``, and the
+unique keys that take a caller's text are on its SHA-256 (:func:`digest`).
 
 A SQLite connection is the native ``sqlite3.Connection``. A PostgreSQL one is a
 :class:`PostgresConnection`, which offers the part of that interface the server uses, with
@@ -74,10 +74,10 @@ class LockTimeout(Error):
 
 class IntegrityError(Error):
     """PostgreSQL's constraint violations. ``violated`` is where a unique one was (schema,
-    table and index), and ``key`` the key of Loom's own tables that it is, if it is one."""
+    table and index), and ``key`` the index of Loom's own tables that it is, if it is one."""
 
     violated: tuple[str, str, str] | None = None
-    key: tuple[str, str] | None = None          # the index's name, and its columns
+    key: tuple[str, str, str] | None = None     # its table, its name, and what it is on
 
 
 # What an `except` names to cover both databases.
@@ -315,8 +315,7 @@ def _translated(exc: psycopg.Error, driver) -> Error:
     state = exc.sqlstate
     if state is None:
         if isinstance(exc, driver.DataError):
-            return Error("PostgreSQL: the driver refused a value (a NUL character in a "
-                         "text, for example)")
+            return Error("PostgreSQL: the driver refused a value")
         return Error(f"PostgreSQL: {type(exc).__name__} (no SQLSTATE: the connection or "
                      "the driver failed)")
     message = f"PostgreSQL: {type(exc).__name__} (SQLSTATE {state})"
@@ -347,12 +346,15 @@ _CONNECT_REASONS = (
 
 def open_postgres(chosen: PostgreSQL) -> PostgresConnection:
     driver = _driver()
+    from server import pg_text  # function-level: it imports the driver and this module
+
     known = driver.conninfo.conninfo_to_dict(chosen.url)
     asked = int(known.get("connect_timeout", 0))
     timeout = min(asked, _CONNECT_TIMEOUT_MAX_S) if asked > 0 else _CONNECT_TIMEOUT_S
     try:
         raw = driver.connect(chosen.url, autocommit=True, prepare_threshold=None,
-                             client_encoding="utf8", connect_timeout=timeout)
+                             client_encoding="utf8", connect_timeout=timeout,
+                             context=pg_text.ADAPTERS)
     except driver.Error as exc:
         raw, said = None, str(exc)
     if raw is not None:
@@ -424,45 +426,92 @@ def query(conn: Connection, sql: str, params: Sequence = ()) -> list[Row]:
         cursor.close()
 
 
+def digest(column: str) -> str:
+    """The SHA-256 of a text column of PostgreSQL, as an expression an index can have.
+
+    An index entry holds about 2,700 bytes at most, and this is 32 whatever the text. The
+    bytes hashed are those of the stored text: ``decode`` gives them back once each
+    backslash is doubled, and unlike ``convert_to`` it is ``IMMUTABLE``, as an index needs.
+    Spelled as PostgreSQL 17 prints it, because :func:`is_duplicate` compares the two. A
+    version that printed it in another way would turn each expected ``409`` into a ``500``,
+    never the reverse; the tests of a repeated entry fail then, so run them on a new version.
+    """
+    return f"sha256(decode(replace({column}, chr(92), repeat(chr(92), 2)), 'escape'::text))"
+
+
 # The unique keys whose violation is an expected answer, as SQLite names them in its error,
-# and the name of each one in PostgreSQL.
+# and each one in PostgreSQL: the name of its index, and what the index is on.
 _KEYS = {
-    "users.email": "users_email_key",
-    "projects.canonical_remote": "projects_canonical_remote_key",
-    "project_paths.user_id, project_paths.hostname, project_paths.path":
+    "users.email": ("users_email_key", digest("email")),
+    "projects.canonical_remote": ("projects_canonical_remote_key", digest("canonical_remote")),
+    "project_paths.user_id, project_paths.hostname, project_paths.path": (
         "project_paths_user_id_hostname_path_key",
-    "entries.content_hash": "entries_content_hash_key",
-    "entry_links.from_entry, entry_links.to_entry, entry_links.kind":
-        "entry_links_from_entry_to_entry_kind_key",
-    "item_links.from_item, item_links.to_item, item_links.kind": "idx_item_links_active",
-    "recall_feedback.feedback_hash": "recall_feedback_feedback_hash_key",
+        f"user_id, {digest('hostname')}, {digest('path')}"),
+    "entries.content_hash": ("entries_content_hash_key", digest("content_hash")),
+    "entry_links.from_entry, entry_links.to_entry, entry_links.kind": (
+        "entry_links_from_entry_to_entry_kind_key", "from_entry, to_entry, kind"),
+    "item_links.from_item, item_links.to_item, item_links.kind": (
+        "idx_item_links_active", "from_item, to_item, kind"),
+    "recall_feedback.feedback_hash": ("recall_feedback_feedback_hash_key", "feedback_hash"),
 }
 
 
 # The index of a unique violation, if it is on a table that a plain name reaches, as in
-# Loom's own statements: its name, and its columns as SQLite names them. An index name is
-# unique in its schema only, so a trigger can violate one of the same name elsewhere.
+# Loom's own statements: its table, its name, and what it is on as PostgreSQL prints it. An
+# index name is unique in its schema only, so a trigger can violate one of the same name
+# elsewhere, and one of the same name can be on something else.
 _OWN_KEY = """
-SELECT x.relname, string_agg(t.relname || '.' || a.attname, ', ' ORDER BY k.place)
+SELECT t.relname, x.relname, string_agg(
+    pg_get_indexdef(i.indexrelid, place, false), ', ' ORDER BY place)
 FROM pg_index i
 JOIN pg_class x ON x.oid = i.indexrelid
 JOIN pg_class t ON t.oid = i.indrelid
 JOIN pg_namespace n ON n.oid = t.relnamespace
-CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum, place)
-JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+CROSS JOIN LATERAL generate_series(1, i.indnatts::int) place
 WHERE n.nspname = %s AND t.relname = %s AND x.relname = %s AND pg_table_is_visible(t.oid)
-GROUP BY x.relname
+GROUP BY t.relname, x.relname
 """
 
 
 def is_duplicate(exc: Exception, table: str) -> bool:
     """Does this integrity error come from the expected unique key of ``table``?
 
-    Any other violation, another unique key included, is a fault: a caller must not answer
-    "already stored" for a row that is not.
+    Any other violation, another unique key included, is a fault. This says which key was
+    violated and not by which row: a trigger can write one too. Before it answers "already
+    stored", a caller asks :func:`already_stored`, or reads the row again itself.
     """
     columns = next(key for key in _KEYS if key.startswith(f"{table}."))
     if isinstance(exc, IntegrityError):
-        return exc.key == (_KEYS[columns], columns)
+        return exc.key == (table, *_KEYS[columns])
     return (getattr(exc, "sqlite_errorname", "") == "SQLITE_CONSTRAINT_UNIQUE"
             and str(exc) == f"UNIQUE constraint failed: {columns}")
+
+
+# A row that is history does not count for its key.
+_KEY_FILTERS = {"item_links": " AND revoked_at IS NULL"}
+
+
+def already_stored(conn: Connection, exc: Exception, table: str, *values) -> bool:
+    """Was a write refused because the expected unique key of ``table`` holds ``values``?
+
+    ``values`` are what the request asked to store, in the order of the key's columns, and
+    they are looked up as they are. Roll back first: inside the failed transaction this
+    would also find a row of its own, which is about to disappear. The answer says nothing
+    of the project the row belongs to.
+    """
+    if conn.in_transaction:
+        raise Error("roll the transaction back before asking what is stored")
+    if not is_duplicate(exc, table):
+        return False
+    key = next(key for key in _KEYS if key.startswith(f"{table}."))
+    clauses, params = [], []
+    for name, value in zip(key.split(", "), values, strict=True):
+        column = name.partition(".")[2]
+        clauses.append(f"{column} = ?")
+        params.append(value)
+        if is_postgres(conn) and digest(column) in _KEYS[key][1]:
+            # What the index is on, so that it is used; the text above is what decides.
+            clauses.append(f"{digest(column)} = {digest('CAST(? AS text)')}")
+            params.append(value)
+    return conn.execute(f"SELECT 1 FROM {table} WHERE {' AND '.join(clauses)}"
+                        f"{_KEY_FILTERS.get(table, '')}", params).fetchone() is not None

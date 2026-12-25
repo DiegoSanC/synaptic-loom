@@ -43,13 +43,16 @@ to implementers, extended by adding cases, never by weakening one — and they a
 registered in `GOAL_WAVE_DIRS` and the collection floor of
 `client/tests/e2e/test_blockt_e2e.py` like every other wave. Wave `m`'s boundary is Docker
 (`AGENTS.md` §10), so it needs a working Docker daemon; under `LOOM_GATE=1` a missing
-daemon is a FAILURE, not a skip. **Amendment to waves `m` and `t` (owner decision: a new
+daemon is a FAILURE, not a skip. **Amendment to waves `m`, `r` and `t` (owner decision: a new
 deployment uses PostgreSQL unless SQLite is chosen).** The image names no database any more.
 One assertion of wave `m` changed: `test_ac4_loom_db_agrees_across_fly_config_the_image_and_the_mount`
 required the image's `LOOM_DB` to equal `fly.toml`'s; it now requires that the image sets no
 database variable, and that a container with none exits 78 and writes nothing. The SQLite
-containers of both waves pass `LOOM_DB=/data/loom.db` themselves, as `fly.toml` does, and
-their assertions are the same. Wave `m` also gained every refused configuration, the proof
+containers of waves `m` and `t` pass `LOOM_DB=/data/loom.db` themselves, as `fly.toml` does, and
+their assertions are the same. In wave `r` one container runs without Compose, in
+`test_an_unknown_client_ip_source_refuses_to_start`. It passes `LOOM_DB` too, because with no
+database it exits 78 before the server reads the source, and its assertions are the same. The
+rest of wave `r` gets `LOOM_DB` from `docker-compose.yml`. Wave `m` also gained every refused configuration, the proof
 that PostgreSQL leaves `/data` alone, and `m/test_goal_postgresql_compose.py`, whose stack
 lets Docker pick its network and so takes no part in the lock below. Wave `n` needs only `git` and `jq`, and it is the
 executable form of `contract/ATTRIBUTION.md` — that document is the specification its

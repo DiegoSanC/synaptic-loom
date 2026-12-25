@@ -10,7 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 import pytest
 from fastapi.testclient import TestClient
 
-from server import admin, app, db, extracts, search, storage
+from server import admin, app, db, extracts, feedback, search, storage
 
 REMOTE = "github.com/acme/alpha"
 AUTH = {"Authorization": "Bearer t1"}
@@ -57,8 +57,9 @@ def _post(client, route: str, **body):
 
 
 def _entry(client, number: int, text: str = "text", **fields):
-    return _post(client, "entries", project_remote=REMOTE, session_id=f"s{number}",
-                 content_hash=f"h{number}", content_md=text, **fields)
+    return _post(client, "entries", **{
+        "project_remote": REMOTE, "session_id": f"s{number}", "content_hash": f"h{number}",
+        "content_md": text, **fields})
 
 
 def _run(function, *args) -> tuple[threading.Thread, list]:
@@ -290,3 +291,395 @@ def test_a_unique_key_of_another_table_is_a_fault_and_never_a_duplicate(client):
     assert (refused.status_code, refused.json()["error"]) == (500, "internal_error")
     with closing(db.connect()) as conn:
         assert conn.execute("SELECT count(*) FROM entries").fetchone()[0] == 0
+
+
+# --------------------------------------------------------------------------- #
+# Any text, of any length, in any field                                        #
+# --------------------------------------------------------------------------- #
+LONG = "".join(db.hash_token(str(n)) for n in range(4_000))      # 256,000 bytes, no pattern
+ODD = ["\x00", "\x01", "\x01\x01", "\x01\x02", "\x00\x01 é\x02", LONG, LONG[:-1] + "g", LONG + "\x00"]
+
+
+def test_every_field_gives_back_the_text_it_was_sent(client):
+    for number, odd in enumerate(ODD, 1):
+        decision = f"- decision: {odd[:300]}x"
+        sent = {"session_id": odd, "covered_from": odd, "covered_to": odd, "model": odd,
+                "prompt_version": odd, "content_hash": odd, "extract": odd}
+        made = _entry(client, 0, f"{odd}\n{decision}", **sent, items=[
+            {"item_type": "decision", "labelled": True, "text_md": decision}])
+        assert (made.status_code, made.json()) == (201, {"id": number, "extract_stored": True})
+        listed = client.get("/api/projects/1/entries", headers=AUTH,
+                            params={"limit": 1}).json()["entries"][0]
+        assert {key: listed[key] for key in ("id", "content_md", "session_id", "covered_from",
+                                             "covered_to")} == {
+            "id": number, "content_md": f"{odd}\n{decision}", "session_id": odd,
+            "covered_from": odd, "covered_to": odd}
+        assert client.get("/api/projects/1/items", headers=AUTH, params={
+            "entry_ids": number}).json()["items"][0]["text_md"] == decision
+        assert client.get(f"/api/entries/{number}/extract",
+                          headers=AUTH).json()["extract"] == odd
+    with closing(db.connect()) as conn:
+        assert [tuple(row) for row in conn.execute(
+            "SELECT content_hash, model, prompt_version FROM entries ORDER BY id")] == [
+            (odd, odd, odd) for odd in ODD]
+
+
+def test_each_key_tells_every_text_apart_and_knows_a_repeat(client, capsys):
+    """Every text is new once and a repeat after that, and a repeat stores nothing."""
+    def entry(odd):
+        return _entry(client, 1, content_hash=odd)
+
+    def remote(odd):
+        return _post(client, "projects", remote_url=f"https://h.test/a/{odd}/b", name="n")
+
+    def path(odd):
+        return _post(client, "projects", path=f"/w/{odd}", hostname="h", name="n")
+
+    def hostname(odd):
+        return _post(client, "projects", path="/w", hostname=f"{odd}.", name="n")
+
+    for send, error in ((entry, "duplicate_entry"), (remote, "already_registered"),
+                        (path, "already_registered"), (hostname, "already_registered")):
+        # A remote is compared in lower case, and these differ in more than that.
+        assert [send(odd).status_code for odd in ODD] == [201] * len(ODD), send.__name__
+        for odd in ODD:
+            again = send(odd)
+            assert (again.status_code, again.json()["error"]) == (409, error)
+    for expected, said in ((0, "User created"), (1, "already exists")):
+        for odd in ODD:
+            assert admin.main(["adduser", "--name", odd, "--email", f"{odd}@h.test"]) == expected
+            printed = capsys.readouterr()
+            assert said in printed.out + printed.err
+    with closing(db.connect()) as conn:
+        assert [conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in
+                ("entries", "projects", "project_paths", "users")] == [8, 1 + 3 * 8, 2 * 8, 1 + 8]
+
+
+def test_a_project_is_looked_up_by_its_exact_remote(client):
+    long = LONG[:20_000]                             # what the test's client takes in a URL
+    for odd in ("a\x00", "a\x01", long):
+        made = _post(client, "projects", remote_url=f"https://h.test/{odd}/r").json()["id"]
+        found = client.get("/api/projects", headers=AUTH,
+                           params={"remote": f"https://h.test/{odd}/r"})
+        assert (found.status_code, found.json()["project"]["id"]) == (200, made)
+    for absent in ("a\x00\x00", "a\x01\x01", "a\x01\x02", long[:-1] + "g"):
+        assert client.get("/api/projects", headers=AUTH, params={
+            "remote": f"https://h.test/{absent}/r"}).status_code == 404
+
+
+def test_a_text_that_was_not_committed_is_no_duplicate(client):
+    key = LONG + "\x00\x01"
+    with closing(db.connect()) as conn:
+        storage.begin_write(conn)
+        conn.execute("INSERT INTO entries (project_id, user_id, session_id, content_md, "
+                     "content_hash, created_at) VALUES (1, 1, 's', 'c', ?, 't')", (key,))
+        conn.rollback()
+    assert [_entry(client, 1, content_hash=key).status_code for _ in range(3)] == [201, 409, 409]
+
+
+@pytest.mark.parametrize("other_key", ["model", "session_id"])
+def test_a_repeat_of_another_long_key_is_a_fault_whatever_the_text(client, other_key):
+    """A key this version does not know, on a text of any kind: the entry is not stored, so
+    the answer cannot be that it already was."""
+    with closing(db.connect()) as conn:
+        storage.begin_write(conn)
+        on = storage.digest(other_key) if storage.is_postgres(conn) else other_key
+        conn.execute(f"CREATE UNIQUE INDEX entries_content_hash_{other_key} ON entries ({on})")
+        conn.commit()
+    for number, odd in enumerate(ODD):
+        first, second = (_entry(client, 0, **{"session_id": f"{number}.{n}", other_key: odd,
+                                              "content_hash": f"{number}.{n}"}) for n in (0, 1))
+        assert (first.status_code, second.status_code) == (201, 500)
+        assert LONG[:64] not in second.text
+    with closing(db.connect()) as conn:
+        assert conn.execute("SELECT count(*) FROM entries").fetchone()[0] == len(ODD)
+
+
+@pytest.mark.parametrize("q, found", [
+    # Text: a NUL or a U+0001 separates words, as any control character does.
+    ("alpha", [1, 2, 4]), ("beta", [1, 2]), ('"alpha beta"', [1, 2]), ("alphabeta", [3]),
+    ("omega", [1]), ("retry", [1]),
+    # Query: FTS5 reads a C string, so an expression ends at a NUL ...
+    ("alph*\x00 zzz", [1, 2, 3, 4]), ("(alpha)\x00\"", [1, 2, 4]), ('"beta"\x00', [1, 2]),
+    # ... and a bare word is quoted, so a NUL in it leaves the quote open.
+    ("alpha\x00beta", 422), ("alpha\x00", 422), ("\x00", 422), ('"alpha\x00beta"', 422),
+    ("\x00alph*", 422),
+    # U+0001 is a character of a word that has no letter, alone or inside quotes.
+    ("alpha\x01beta", [1, 2]), ('"alpha\x01beta"', [1, 2]), ("\x01", []), ("alpha \x01", [1, 2, 4]),
+])
+def test_a_search_finds_the_same_entries_around_control_characters(client, q, found):
+    decision = "- decision: Retry\x00now"
+    for number, text in enumerate((f"alpha\x00beta \x01\x01 omega\n{decision}", "alpha\x01beta",
+                                   "alphabeta", "alpha"), 1):
+        _entry(client, number, text, items=[{"item_type": "decision", "labelled": True,
+                                             "text_md": decision}] if number == 1 else None)
+    answer = client.get("/api/projects/1/entries", headers=AUTH, params={"q": q})
+    items = client.get("/api/projects/1/items", headers=AUTH, params={"q": q, "entry_ids": 1})
+    if found == 422:
+        assert [(a.status_code, a.json()["error"]) for a in (answer, items)] == [
+            (422, "invalid_query")] * 2
+        return
+    assert (answer.status_code, items.status_code) == (200, 200)
+    assert sorted(entry["id"] for entry in answer.json()["entries"]) == found
+    assert [item["match"] for item in items.json()["items"]] == [q == "retry"]
+
+
+# --------------------------------------------------------------------------- #
+# "Already stored" is said only of what is stored                              #
+# --------------------------------------------------------------------------- #
+# The columns of each table that a copy of its first row needs.
+COPIED = {
+    "entries": "project_id, user_id, session_id, content_md, content_hash, created_at",
+    "projects": "canonical_remote, name, created_at",
+    "project_paths": "project_id, user_id, path, hostname, created_at",
+    "entry_links": "from_entry, to_entry, kind, created_at",
+    "item_links": "from_item, to_item, kind, created_by, created_at",
+    "recall_feedback": "user_id, project_id, item_id, verdict, note, feedback_hash, created_at",
+    "users": "name, email, token_hash, created_at",
+}
+
+
+def _on_insert(when: str, table: str, statement: str) -> None:
+    """``statement`` runs before or after each insert of a request into ``table``."""
+    with closing(db.connect()) as conn:
+        storage.begin_write(conn)
+        if storage.is_postgres(conn):
+            conn.execute("CREATE FUNCTION synced() RETURNS trigger LANGUAGE plpgsql AS "
+                         f"$$ BEGIN {statement}; RETURN NEW; END $$")
+            conn.execute(f"CREATE TRIGGER synced {when} INSERT ON {table} FOR EACH ROW "
+                         "WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION synced()")
+        else:
+            conn.execute(f"CREATE TRIGGER synced {when} INSERT ON {table} "
+                         f"BEGIN {statement}; END")
+        conn.commit()
+
+
+def _without_trigger(table: str) -> None:
+    with closing(db.connect()) as conn:
+        storage.begin_write(conn)
+        conn.execute("DROP TRIGGER synced" + (f" ON {table}" if storage.is_postgres(conn) else ""))
+        conn.commit()
+
+
+def _rows(table: str) -> int:
+    with closing(db.connect()) as conn:
+        return conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+
+@pytest.fixture
+def sender(client, capsys):
+    """``send(table, n)``: the request that stores text number ``n`` in ``table``, and what
+    it answers: ``stored``, ``duplicate`` or ``fault``."""
+    for number in range(1, 5):
+        _entry(client, number, f"- fact: {number}", items=[
+            {"item_type": "fact", "labelled": True, "text_md": f"- fact: {number}"}])
+
+    def adduser(n: int) -> str:
+        try:
+            code = admin.main(["adduser", "--name", "n", "--email", f"{n}@example.test"])
+        except storage.INTEGRITY_ERRORS:
+            code = 500
+        said = capsys.readouterr()
+        assert ("already exists" in said.err) == (code == 1)
+        assert ("TOKEN" in said.out) == (code == 0)
+        return {0: "stored", 1: "duplicate", 500: "fault"}[code]
+
+    def send(table: str, n: int) -> str:
+        if table == "users":
+            return adduser(n)
+        pair = {1: (2, 1), 2: (4, 3), 3: (3, 1)}[n]
+        route, body, duplicate = {
+            "entries": ("entries", {"project_remote": REMOTE, "session_id": "s",
+                                    "content_md": "c", "content_hash": f"key {n}"},
+                        "duplicate_entry"),
+            "projects": ("projects", {"remote_url": f"github.com/acme/p{n}"},
+                         "already_registered"),
+            "project_paths": ("projects", {"path": f"/w/{n}", "hostname": "h"},
+                              "already_registered"),
+            "entry_links": ("links", {"from_entry": pair[0], "to_entry": pair[1],
+                                      "kind": "supersedes"}, "duplicate_link"),
+            "item_links": ("item-links", {"from": f"{pair[0]}.1", "to": f"{pair[1]}.1",
+                                          "kind": "supersedes"}, "duplicate_link"),
+            "recall_feedback": ("feedback", {"project_id": 1, "item": f"{n}.1",
+                                             "verdict": "useful", "note": "n"},
+                                "duplicate_feedback"),
+        }[table]
+        answer = _post(client, route, **body)
+        if answer.status_code == 201:
+            return "stored"
+        assert (answer.status_code, answer.json()["error"]) in (
+            (409, duplicate), (500, "internal_error"))
+        return "duplicate" if answer.status_code == 409 else "fault"
+
+    return send
+
+
+@pytest.mark.parametrize("table", COPIED)
+def test_a_repeat_that_a_trigger_writes_is_not_a_repeat_of_the_request(sender, table):
+    """The trigger inserts a copy of a stored row, so the key that is violated is the very
+    one the request may repeat, and the text of the request is stored nowhere."""
+    assert [sender(table, 1), sender(table, 1)] == ["stored", "duplicate"]
+    with closing(db.connect()) as conn:
+        stored = conn.execute(f"SELECT max(id) FROM {table}").fetchone()[0]
+    before = _rows(table), _rows("projects")
+    _on_insert("BEFORE", table, f"INSERT INTO {table} ({COPIED[table]}) "
+                                f"SELECT {COPIED[table]} FROM {table} WHERE id = {stored}")
+    assert [sender(table, 2), sender(table, 2)] == ["fault", "fault"]
+    assert sender(table, 1) == "duplicate"           # this one is stored, trigger or not
+    assert (_rows(table), _rows("projects")) == before
+    _without_trigger(table)
+    assert [sender(table, 2), sender(table, 2)] == ["stored", "duplicate"]
+    assert _rows(table) == before[0] + 1
+
+
+@pytest.mark.parametrize("table, then", [("entries", "entry_items"),
+                                         ("project_paths", "project_paths")])
+def test_a_row_that_was_only_in_the_failed_transaction_is_not_stored(client, table, then):
+    """The row of the request is inserted, and the statement after it repeats that very row.
+    Its key is there until the rollback, and nowhere after it."""
+    def send():
+        if table == "project_paths":
+            return _post(client, "projects", path="/w", hostname="h").status_code
+        return _entry(client, 1, "- fact: x", items=[
+            {"item_type": "fact", "labelled": True, "text_md": "- fact: x"}]).status_code
+
+    projects = _rows("projects")
+    row = "id = NEW.entry_id" if then == "entry_items" else "id = NEW.id"
+    _on_insert("AFTER", then, f"INSERT INTO {table} ({COPIED[table]}) "
+                              f"SELECT {COPIED[table]} FROM {table} WHERE {row}")
+    assert [send(), send()] == [500, 500]
+    assert (_rows(table), _rows("projects")) == (0, projects)
+    _without_trigger(then)
+    assert [send(), send()] == [201, 409]
+
+
+def test_a_revoked_link_is_not_the_active_one(client, sender):
+    """The pair was linked and taken back. A trigger repeats another active link."""
+    assert [sender("item_links", 2), sender("item_links", 1)] == ["stored", "stored"]
+    assert _post(client, "item-links/2/revoke", reason="wrong").status_code == 200
+    _on_insert("BEFORE", "item_links", f"INSERT INTO item_links ({COPIED['item_links']}) "
+               f"SELECT {COPIED['item_links']} FROM item_links WHERE id = 1")
+    assert sender("item_links", 1) == "fault"
+    _without_trigger("item_links")
+    assert [sender("item_links", 1), sender("item_links", 1)] == ["stored", "duplicate"]
+
+
+@pytest.mark.parametrize("odd", ["a\x00", "a\x01", "back\\slash \\x41", LONG + "\x00"],
+                         ids=["nul", "u+0001", "backslash", "long"])
+def test_the_exact_text_decides_whatever_it_holds(client, odd):
+    _entry(client, 1, content_hash="stored")
+    assert [_entry(client, 1, content_hash=odd).status_code for _ in range(2)] == [201, 409]
+    _on_insert("BEFORE", "entries", f"INSERT INTO entries ({COPIED['entries']}) "
+               f"SELECT {COPIED['entries']} FROM entries WHERE id = 1")
+    assert [_entry(client, 1, content_hash=text).status_code
+            for text in (odd, odd + "\x01", "stored")] == [409, 500, 409]
+
+
+def test_what_is_stored_is_looked_up_outside_any_transaction(client):
+    """Inside one, the row that is about to be rolled back would be found. The caller's
+    work is not touched by the refusal."""
+    _entry(client, 1, content_hash="stored")
+    sql = ("INSERT INTO entries (project_id, user_id, session_id, content_md, content_hash, "
+           "created_at) VALUES (1, 1, 's', 'c', ?, 't')")
+    with closing(db.connect()) as conn:
+        storage.begin_write(conn)
+        conn.execute(sql, ("mine",))
+        with pytest.raises(storage.INTEGRITY_ERRORS) as refused:
+            conn.execute(sql, ("stored",))
+        with pytest.raises(storage.Error, match="transaction"):
+            storage.already_stored(conn, refused.value, "entries", "stored")
+        assert conn.in_transaction
+        conn.commit()
+        assert storage.already_stored(conn, refused.value, "entries", "stored") is True
+        assert storage.already_stored(conn, refused.value, "entries", "absent") is False
+        assert storage.already_stored(conn, refused.value, "users", "dev1@example.test") is False
+    assert _rows("entries") == 2
+
+
+@pytest.mark.parametrize("begin", [True, False], ids=["begun", "begun-by-its-write"])
+@pytest.mark.parametrize("note", ["said", "new"], ids=["duplicate", "new"])
+def test_feedback_does_not_end_the_transaction_of_its_caller(client, sender, note, begin):
+    """It commits and rolls back what it writes, so it takes no part in a transaction that
+    is already open: the caller's writes are neither kept nor lost by it."""
+    def say(conn, note):
+        return feedback.insert(conn, user_id=1, project_id=1, item_id=1, verdict="useful",
+                               note=note, created_at="2026-01-01T00:00:00Z")
+
+    def name(conn):
+        return conn.execute("SELECT name FROM users WHERE id = 1").fetchone()[0]
+
+    with closing(db.connect()) as conn, closing(db.connect()) as other:
+        say(conn, "said")
+        for ends, kept in ((conn.rollback, "dev1"), (conn.commit, "renamed")):
+            if begin:
+                storage.begin_write(conn)
+            conn.execute("UPDATE users SET name = 'renamed' WHERE id = 1")
+            with pytest.raises(storage.ERRORS) as refused:
+                say(conn, note)
+            assert not isinstance(refused.value, storage.INTEGRITY_ERRORS)
+            assert conn.in_transaction
+            assert (name(conn), name(other)) == ("renamed", "dev1")
+            assert conn.execute("SELECT count(*) FROM recall_feedback").fetchone()[0] == 1
+            ends()
+            assert name(other) == kept
+        # Outside a transaction it works as ever, on this connection and on a new one.
+        with pytest.raises(feedback.Duplicate):
+            say(conn, "said")
+        assert not conn.in_transaction
+        assert say(conn, "new") > 0 and not conn.in_transaction
+    with closing(db.connect()) as conn:
+        with pytest.raises(feedback.Duplicate):
+            say(conn, "new")
+        assert say(conn, "newer") > 0
+    assert _rows("recall_feedback") == 3
+    assert [sender("recall_feedback", 2), sender("recall_feedback", 2)] == ["stored", "duplicate"]
+
+
+@pytest.mark.parametrize("cause, created_at, sqlite_says, postgresql_says", [
+    ("no table", "2026-01-01T00:00:00Z", "no such table: recall_feedback", "SQLSTATE 42P01"),
+    ("a value of no type", object(), "type 'object' is not supported", "ProgrammingError"),
+    ("a text that is not Unicode", "\ud800", "surrogates not allowed", "surrogates not allowed"),
+], ids=["no-table", "no-type", "not-unicode"])
+def test_feedback_that_fails_gives_the_write_lock_back(
+        client, sender, cause, created_at, sqlite_says, postgresql_says):
+    """Whatever the failure, and while the connection that failed stays open."""
+    def say(conn, note, created_at="2026-01-01T00:00:00Z"):
+        return feedback.insert(conn, user_id=1, project_id=1, item_id=1, verdict="useful",
+                               note=note, created_at=created_at)
+
+    def rename(conn, old, new):
+        """A write of another connection, which does not wait for the lock."""
+        if storage.is_postgres(conn):
+            conn.begin(wait_ms=200)
+        else:
+            conn.execute("PRAGMA busy_timeout = 200")
+            storage.begin_write(conn)
+        conn.execute(f"ALTER TABLE {old} RENAME TO {new}")
+        conn.execute("UPDATE users SET name = ? WHERE id = 1", (new,))
+        conn.commit()
+
+    with closing(db.connect()) as conn, closing(db.connect()) as other:
+        if cause == "no table":
+            rename(other, "recall_feedback", "held")
+        for _ in range(2):
+            with pytest.raises((*storage.ERRORS, UnicodeEncodeError)) as failed:
+                say(conn, "n", created_at)
+            assert (postgresql_says if storage.is_postgres(conn) else sqlite_says) in str(
+                failed.value)
+            assert not isinstance(failed.value, storage.INTEGRITY_ERRORS)
+            assert not conn.in_transaction
+        if cause == "no table":
+            assert sender("recall_feedback", 2) == "fault"
+            rename(other, "held", "recall_feedback")
+        else:
+            rename(other, "recall_feedback", "held")
+            rename(other, "held", "recall_feedback")
+        assert conn.execute("SELECT name FROM users WHERE id = 1").fetchone()[0] == (
+            "recall_feedback")
+        assert conn.execute("SELECT count(*) FROM recall_feedback").fetchone()[0] == 0
+        # The connection that failed works again, and knows a repeat.
+        assert say(conn, "n") > 0
+        with pytest.raises(feedback.Duplicate):
+            say(conn, "n")
+        assert not conn.in_transaction
+    assert [sender("recall_feedback", 2), sender("recall_feedback", 2)] == ["stored", "duplicate"]

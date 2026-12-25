@@ -1007,12 +1007,14 @@ def create_entry(payload: EntryCreate, request: Request):
             conn.commit()
         except storage.INTEGRITY_ERRORS as exc:
             conn.rollback()
-            if not storage.is_duplicate(exc, "entries"):
+            if not storage.already_stored(conn, exc, "entries", payload.content_hash):
                 # Follow-up F5: a CHECK, FK or any other UNIQUE violation arrives as the
                 # SAME exception class, and answering it `409 duplicate_entry` is read
                 # by the processor as "already stored" — it advances its pointer and
                 # drops the marker, so the entry is lost for good. Only the entry's own
-                # content_hash is a duplicate; anything else is a fault (→ 500).
+                # content_hash, found in the database after the rollback, is a duplicate;
+                # anything else is a fault (→ 500). The hash is unique across projects, and
+                # the answer does not say in which one it was found (D25).
                 raise
             return _err(409, "duplicate_entry", "An entry with this content_hash already exists")
         return JSONResponse(status_code=201,
@@ -1109,7 +1111,8 @@ def create_link(payload: LinkCreate, request: Request):
             conn.commit()
         except storage.INTEGRITY_ERRORS as exc:
             conn.rollback()
-            if not storage.is_duplicate(exc, "entry_links"):
+            if not storage.already_stored(conn, exc, "entry_links", payload.from_entry,
+                                          payload.to_entry, payload.kind):
                 # A CHECK or FK violation arrives as the SAME exception class, and
                 # answering 409 for it would be read as "already linked" by every
                 # 409-tolerant caller: `loom curate` would count the link as posted and

@@ -1044,7 +1044,8 @@ not released. It claims no build, no passing test and no deployment, and **Open 
 below must be resolved before a release.
 
 It states behaviour. How the server lays out its search data, computes `rank` or wraps the
-driver is the implementation's choice. Everything §6.2–§6.4 says holds on both backends,
+driver is the implementation's choice. The form of the stored text is not, because the data
+outlives the code (**Text format on PostgreSQL**). Everything §6.2–§6.4 says holds on both backends,
 except where this section names a difference. It adds no status code and no error to the API.
 On SQLite nothing changes: the same file, schema, SQL, search and backups.
 
@@ -1103,16 +1104,17 @@ is enough: Loom needs no superuser.
 - **Schema.** The tables, columns, checks, foreign keys and unique keys of §6.1 and §6.4.
   Timestamps stay text in `iso_now`'s form, and text compares and sorts by code point, as in
   SQLite, whatever the locale of the database. Creating the schema can be repeated, and two
-  processes that start together create it once.
+  processes that start together create it once. **Text format** (below) says how text is stored
+  and how a unique key of any length is kept.
 - **Serialized writes.** One write transaction runs at a time. Every check that §6.2 and §6.4
   make "under the write lock" or "inside `BEGIN IMMEDIATE`" reads after the lock is held, and
   sees every earlier commit. A lock that does not come in a bounded time is a `500`.
 - **Ids** come from the database, are 64-bit and become visible in increasing order, so "newer
   means a higher id" stays true for links and for the curation watermark. A refused insert can
   leave a gap. Nothing may read a gap as a deleted row.
-- **Duplicates.** A route answers `409` only for the unique key it expects. Every other
-  integrity error stays a `500`. After an expected duplicate the caller's transaction goes on,
-  and what it wrote before is kept.
+- **Duplicates.** A route answers `409` only for the unique key it expects, and only when the
+  stored key equals the new one. Every other integrity error stays a `500`. After an
+  expected duplicate the caller's transaction goes on, and what it wrote before is kept.
 - **Snapshots.** One search that takes several statements reads them all from one snapshot, so
   its answer is one committed state. This is a rule for a search, not for every request.
 - **Scope (D25)** applies in the SQL before counting, ordering or limiting, unchanged.
@@ -1124,12 +1126,74 @@ is enough: Loom needs no superuser.
 2. It rewrites the table's storage. It exits 0 only when the live table's files, the out-of-line
    storage of long values included, no longer hold the purged bytes.
 
-When another connection holds the rewrite back, the command stops after a bounded wait, exits 1
-and says to run it again. Step 1 stays committed: the project is still off and the extracts are
-still gone. A second run finishes the rewrite. Other projects' extracts are not lost in any case.
+Another connection holds the rewrite back in two cases: it has a lock on the table, or its
+snapshot is old enough to still see the deleted rows. A dump that began before the purge is an
+example. PostgreSQL must keep those rows for it, other projects' extracts included. A
+transaction with neither need not hold the rewrite back, however long it stays open.
+
+When the rewrite is held back, the command stops after a bounded wait, exits 1 and says to run
+it again. Step 1 stays committed: the project is still off and the extracts are still gone. A
+second run finishes the rewrite. Other projects' extracts are not lost in any case.
 
 The PostgreSQL WAL, its archives, replicas and earlier backups keep the bytes until their own
 retention removes them. The command says so and never claims the SQLite guarantee.
+
+#### Text format on PostgreSQL
+
+SQLite stores U+0000 in a text, and PostgreSQL's text types cannot. So on PostgreSQL the server
+stores text in an escaped form (owner decision of 2026-12-25, taken before the first
+deployment). SQLite does not change.
+
+| Character | Stored as |
+|---|---|
+| U+0000 | U+0001 U+0001 |
+| U+0001 | U+0001 U+0002 |
+| any other | itself |
+
+- **Reversible, in the same order.** Stored forms are equal, sort and are prefixes of each other
+  exactly as the original texts are. Equality, `ORDER BY` and ranges therefore need no change.
+- **One place.** The driver's own adapters convert, once in each direction. The routes, the SQL
+  and the API do not know the format: a client reads back the exact text it sent.
+- **What passes through the adapters:** a text bound as a parameter, alone or in an array; a row
+  written to a `COPY`; and a text in a result, alone or in an array, in the driver's text and
+  binary formats. Bytes, such as a compressed extract, are not text and are not converted.
+- **What does not:** a raw block of `COPY` data, and a row read from a **binary** `COPY` whose types
+  were not declared, which gives the stored bytes. The server uses neither for a caller's text. A
+  row read from a text `COPY` is converted with or without declared types.
+- **SQL sees the stored form.** So do `psql`, every other client of the database, and a dump.
+  `length`, `LIKE`, `substr` and the JSON functions work on it. The server compares a caller's
+  text in SQL by equality, order and prefix range only, and no answer of the API depends on one
+  of those functions.
+- **Only the server writes.** A text that another client writes is not supported: with a U+0001
+  in it, it can fail to be read or read back as another text.
+
+**The marker.** `loom_schema.text_format` records the text format of the database. The one above is
+format 1. A new database gets it in the transaction that creates the tables. When they start, the
+server and `server.admin` check it before they use any other data of Loom. They refuse a Loom
+schema that has no marker, and one whose marker they do not know: the process exits non-zero and
+the database is not changed.
+
+**No schema is converted,** by a start or by a command. Without the marker, a stored U+0001 can be
+the character itself or the start of a pair, and nothing in the database says which. Only a build
+from before this decision made such a schema, and none was released.
+
+**The marker stops only a server that reads it.** An unreleased build from before the marker does
+not: it starts on a database in format 1, shows the stored form as if it were the text, and can
+write text that is not in the format. It must never run on such a database, nor on a copy
+restored from it.
+
+**Unique keys of any length.** PostgreSQL refuses an index entry larger than about a third of a
+page (some 2,700 bytes). Four unique keys take a caller's text: a user's e-mail, a project's
+remote, a registered path with its user and host name, and `content_hash`. Each one is enforced by
+a unique index over SHA-256 digests, which have a fixed size, with PostgreSQL's built-in function
+and no extension.
+
+- The length of a key is never the reason of a refusal.
+- A digest finds the candidate, and the stored value decides (**Duplicates**, above). A distinct
+  entry is never acknowledged as a duplicate, because its client would then drop it (§4.2).
+- A `NULL` in a key never makes a duplicate, as in SQLite.
+- A lookup by e-mail or by remote compares the value itself. Each has an index for that, with no
+  limit on the length.
 
 #### Search on PostgreSQL
 
@@ -1158,14 +1222,15 @@ page holds only eligible entries, best first, `limit` of them when there are tha
   on what the caller wrote: the expression built from it may be longer, because each bare word is
   quoted. That expression has FTS5's grammar and meaning (sqlite.org/fts5, section 3): phrases,
   prefixes, `+`, `^`, `NEAR`, `AND`, `OR`, `NOT`, parentheses and column filters. A malformed one
-  is a `422`. A database fault never is.
+  is a `422`. A database fault never is. A `q=` with U+0000 gets the same status and the same
+  eligible entries as on SQLite.
 - **Filters come first.** Project, scope, `type`, `since` and the item ids decide who is
   eligible, before the order and the page. The any-term fallback is the same second query (RT.1.4).
 - **Order.** `rank` is negative and ascending, best first, and useful: an entry about the terms
   comes before one that only mentions them. Ties break by `created_at` and then `id`, newest
   first.
 - **Snippets** are original text of at most 12 words, with `**` around the matches and `…` at a
-  cut end.
+  cut end. Near a U+0000 they differ: FTS5 leaves out text around it, and PostgreSQL shows it.
 
 Cases of that grammar that are easy to miss, each one a test:
 
@@ -1229,6 +1294,8 @@ fine when they meet them.
 - **Restore** with `pg_restore`, stopping at the first error, always into a **new, empty
   database**. The live one is never the target and is not changed. The server moves to the
   restored database when `LOOM_DATABASE_URL` names it, and moves back the same way.
+- **A dump holds the stored form of the text, and the marker.** It is restored whole, and read
+  by a server that knows its text format. Neither the dump nor the restore converts a text.
 - **The D8 drill is the same on both backends:** health, an authenticated read and a `?q=`
   search against the restored server.
 
@@ -1238,7 +1305,8 @@ fine when they meet them.
 |---|---|---|
 | States `LOOM_DB` (Fly, Compose, the loopback host) | nothing changes | the previous checkout and image run on the same file: the SQLite schema has not changed |
 | Relied on the image's `LOOM_DB`, or on `./loom.db` | refuses to start and names the variables. Set `LOOM_DB` to the path it used | as above |
-| New, on PostgreSQL | starts on an empty database | an image from before D28 cannot read it. Go back to an image that has D28, or restore a backup |
+| New, on PostgreSQL | starts on an empty database | an image from before D28 cannot read it. Go back only to an image that checks the marker and knows the text format of the database, or restore a backup and run an image that does so for the backup's. Never to an unreleased build from before the marker, which starts without a check |
+| On PostgreSQL, made by an unreleased build, with no format marker | refuses to start and changes nothing. Give the server an empty database: nothing converts the old one | the build that made it, on that old database only |
 
 Changing the backend selects another store and copies nothing. The server shows what that store
 holds: an empty one is a logbook with no users, and one that was used before comes back as it was
@@ -1247,25 +1315,20 @@ backends.
 
 #### Open limitations
 
-In these cases PostgreSQL does not do what SQLite does. **They are defects of this design against
-its own rule, not accepted differences.** No behaviour is specified for them here: no status
-code, no new limit and no stored encoding.
+**Search on unusual characters and very deep nesting.** The eligible entries or the `422` can
+differ from SQLite's for characters that Unicode added or reclassified after version 6.1, the
+version of FTS5's tables, and for expressions nested deeper than 32 levels, where FTS5's own parser
+starts to give up. **This is a defect of this design against its own rule, not an accepted
+difference,** and no behaviour is specified for it here: no status code and no new limit.
 
-1. **Text with U+0000.** SQLite stores it and gives it back. PostgreSQL's text types cannot hold
-   it, in a value that is stored or in one that is looked up.
-2. **Long text in a unique key.** SQLite accepts it. PostgreSQL refuses an index entry larger
-   than about a third of a page (some 2,700 bytes). The keys that take a caller's text are a
-   user's e-mail, a project's remote, a registered path with its host name, and `content_hash`.
-3. **Search on unusual characters and very deep nesting.** The eligible entries or the `422` can
-   differ for characters that Unicode added or reclassified after version 6.1, the version of
-   FTS5's tables, and for expressions nested deeper than 32 levels, where FTS5's own parser starts
-   to give up.
+The owner resolves it before a release: by a proof of equivalent behaviour on PostgreSQL, or by an
+express decision to accept the difference or to change the API. Until then no document presents
+the two backends as equivalent.
 
-An entry the server cannot store (1 and 2) stays on the developer's machine, and the client posts
-it again on every pass (§4.2), so that session never reaches the logbook. The owner resolves each
-limitation before a release: by a proof of equivalent behaviour on PostgreSQL, or by an express
-decision to accept the difference or to change the API. Until then no document presents the two
-backends as equivalent.
+Two earlier limitations, text with U+0000 and long text in a unique key, have a decided design
+(**Text format on PostgreSQL**). They are closed when ST15 and ST16 pass, not before. Until then an
+entry the server cannot store stays on the developer's machine, and the client posts it again on
+every pass (§4.2).
 
 #### Acceptance
 
@@ -1287,15 +1350,31 @@ required and Docker is missing, they fail. The command is
 | ST8 | `server/tests/test_postgres_backup.py` | The commands of `docs/POSTGRES-BACKUP.md`, run as written: a backup restores into a new database and the original is unchanged. Under a permissive umask, the temporary and the final files have mode 0600. A dump that fails exits non-zero, publishes nothing, not even in part, and removes its temporary files. A truncated file and a target that is not empty each give a non-zero exit, leave the live database unchanged and leave nothing that stops a second try. No credential is in an argument or in the output |
 | ST9 | wave `m` | The image has no `LOOM_DB` and no `LOOM_DB_BACKEND`. With no configuration it exits non-zero and there is no `loom.db` anywhere. `LOOM_DB_BACKEND=sqlite` alone exits 78 and leaves an empty mount untouched. So does a URL in `LOOM_DB`, alone or behind an absolute path: the output names the variable and holds no part of the value. With only `LOOM_DATABASE_URL` it starts as `app`, answers an authenticated write and read, and leaves `/data` untouched. Health alone does not count: it does not read the database. With `LOOM_DB=/data/loom.db` every persistence assertion passes as before |
 | ST10 | wave `t`, with `LOOM_DB=/data/loom.db` | Unchanged assertions pass |
-| ST11 | waves `r`, `s`, unchanged | The existing Compose stack, its backups and its restore still work on SQLite |
+| ST11 | waves `r`, `s`, with the fixture adjustments listed below | The existing Compose stack, its backups and its restore still work on SQLite. An unknown `LOOM_CLIENT_IP_SOURCE` still stops a container that has a database, and the output names the variable and the value |
 | ST12 | `server/tests/test_sqlite_helpers.py` | Every refusal of `start.sh` and `backup.sh`, in every mode, as real processes: non-zero, no marker of the value in the output, and no file, directory, PID file or process left. With PostgreSQL settings and an old `loom.db`, nothing is copied. Explicit SQLite paths and the defaults work as before |
 | ST13 | wave `m`, `deploy/compose/compose.postgresql.yml` | Without the URL Compose refuses and names the variable. The only service is the server, and it is published on loopback. Against a disposable database it takes an authenticated write and finds it by search, also after the container is replaced |
 | ST14 | the combined build | **The D8 drill on PostgreSQL:** the server stores an entry, the guide's commands back up and restore, and the server starts on the restored database. It answers health, an authenticated read of that entry and a `?q=` search that finds it, with an ordinary role as the owner of the database |
+| ST15 | `server/tests`, on PostgreSQL 17 | **The text format**, against literals: the stored form of U+0000, U+0001 and mixed texts, and the exact text back through every path that **Text format** names. Bytes are not changed. A new database has the marker and a repeated start changes nothing. A Loom schema with no marker, and one with an unknown marker, are refused before use and stay as they were. For each of the four long keys: a duplicate, a value that differs in its last character, a `NULL` where the column takes one, and a duplicate after a rollback. A fault of another constraint stays a `500`, stores nothing, shows no value, and the same request succeeds when the fault is gone |
+| ST16 | `server/tests/test_storage_text_parity.py` | **The same requests to the API on both backends**, against literal expected results: texts with U+0000 and U+0001, and keys of up to 1 MB. A new one is `201`, its repeat `409`, one that differs in the last character `201`, and each reads back exactly. Of simultaneous posts of one long key, one is stored. A `q=` with U+0000 gives the same status and the same eligible entries; `rank`, order and snippets are not compared. After a dump and a restore into a new database, the same reads and the same `409`s |
 
 ST9 replaces one assertion of wave `m`: that the image's own `LOOM_DB` equals `fly.toml`'s. Its
 purpose was that no container writes in silence to its own disk. The new assertions prove that
-directly. No other frozen assertion changes: waves `m` and `t` only add `LOOM_DB=/data/loom.db`
-to the containers they run.
+directly. No other frozen assertion is weakened or removed. The fixtures of these waves change,
+because the image names no database any more and because a test host can route `10.0.0.0/8` to a
+VPN:
+
+- **`m`:** its SQLite containers get `LOOM_DB=/data/loom.db`. The case of the stale lockfile edits
+  the `server` extra in another way, because that extra gained the PostgreSQL driver. The case
+  that reads the build history also looks for a database URL.
+- **`r`:** `test_an_unknown_client_ip_source_refuses_to_start` runs the image directly, not through
+  Compose, so it gets `LOOM_DB=/data/loom.db` too. Without it the container exits 78 before the
+  server reads `LOOM_CLIENT_IP_SOURCE`. Its three assertions do not change, and wave `m` keeps the
+  case of the missing database.
+- **`t`:** its server containers and the one that seeds the old schema get
+  `LOOM_DB=/data/loom.db`.
+- **`r` and `s`:** the test networks move into `172.16.0.0/12`, and the addresses that the live
+  cases of `r` expect move with them. The production addresses are still asserted on the
+  production file.
 
 These rows are what to prove, not results. The change is done when they pass, `make test` passes,
 `LOOM_SKIP_LIVE=1 make contract` passes, and every one of the **Open limitations** is resolved. A

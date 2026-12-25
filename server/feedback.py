@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import suppress
 from datetime import datetime, timezone
 
 from server import access, recall, storage
@@ -81,22 +82,32 @@ def insert(conn: storage.Connection, *, user_id: int, project_id: int, item_id: 
            verdict: str, note: str, created_at: str) -> int:
     """The new row's id; :class:`Duplicate` when the same feedback exists.
 
-    Only the UNIQUE ``feedback_hash`` is a duplicate. Any other integrity error (a CHECK,
+    Only a ``feedback_hash`` that is stored is a duplicate. Any other integrity error (a CHECK,
     a foreign key) is re-raised: answering 409 for it would tell the client "already
     recorded" about a row that does not exist (the F5 rule of ``POST /api/entries``).
+
+    The transaction is this function's own: it commits it, or rolls it back whatever the
+    failure, so a connection that stays open does not keep the write lock. With one already
+    open on ``conn`` it raises the database's error before it writes, and leaves it as it is.
     """
+    said = feedback_hash(user_id, item_id, verdict, note)
+    # Outside the `try`: a transaction that this did not open is not this one's to end.
+    storage.begin_write(conn)
     try:
         feedback_id = storage.insert(
             conn,
             "INSERT INTO recall_feedback (user_id, project_id, item_id, verdict, note, "
             "feedback_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (user_id, project_id, item_id, verdict, note,
-             feedback_hash(user_id, item_id, verdict, note), created_at))
+            (user_id, project_id, item_id, verdict, note, said, created_at))
         conn.commit()
     except storage.INTEGRITY_ERRORS as exc:
         conn.rollback()
-        if storage.is_duplicate(exc, "recall_feedback"):
+        if storage.already_stored(conn, exc, "recall_feedback", said):
             raise Duplicate() from exc
+        raise
+    except BaseException:
+        with suppress(*storage.ERRORS):      # the first error is the one to report
+            conn.rollback()
         raise
     return feedback_id
 

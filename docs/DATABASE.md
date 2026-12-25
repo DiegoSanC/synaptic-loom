@@ -231,12 +231,17 @@ only adds to them.
 |---|---|---|
 | Sets `LOOM_DB` (`fly.toml`, `docker-compose.yml`) | Nothing changes. | Run the previous checkout or image on the same volume. |
 | `docker run` that relied on the image's own `LOOM_DB` | Exits 78. Add `-e LOOM_DB=/data/loom.db`, the path the image used to set. | As above. |
-| New, on PostgreSQL | Starts on an empty database. | Only to an image that supports PostgreSQL, or restore a backup. |
+| New, on PostgreSQL | Starts on an empty database. | Only to an image that knows the [text format](#text-on-postgresql) of your database. Or restore a backup, and run an image that knows the backup's. |
 
 > **Never run an image from before PostgreSQL support in a PostgreSQL deployment.** That image
 > does not know `LOOM_DATABASE_URL`. It sets `LOOM_DB` itself, starts on a new, empty SQLite
 > file inside the container and answers health with `ok`. What people write there is lost
 > with the container.
+
+> **Never run an unreleased PostgreSQL build from before the text format on this database**, or on
+> a copy restored from it. That build does not read `loom_schema.text_format`, so it does not stop:
+> it starts, shows some texts wrong and can write texts that later images cannot read correctly.
+> Nothing repairs them. If it ran, stop it and restore a backup from before that.
 
 If you moved a team from SQLite to PostgreSQL and want to go back, start the previous
 checkout with its own `.env` and volume. Entries written to PostgreSQL in the meantime stay
@@ -257,15 +262,48 @@ Run on 2026-12-25 on one Docker host, with synthetic data and PostgreSQL 17:
 
 Not run: a PostgreSQL on another host or from a provider, with its own CA, a connection
 pooler, another PostgreSQL version, and PostgreSQL on Fly.io, for which there is no example.
+These runs are from before the text format of §7, so they say nothing about it.
 
-**Open limits of PostgreSQL.** It cannot store two texts that SQLite accepts: one with a NUL
-character (U+0000), and one of more than about 2,700 bytes in a unique key, such as an e-mail or
-a git remote. These limits are not accepted as final. For now the server answers with its general
-error, `500 internal_error`, and stores nothing of that request. That answer is provisional, not a
-status to rely on. A client takes it for a server that is down: it keeps the session and sends it
-again on each pass, and it gets the same error each time.
+## 7. What is different on PostgreSQL
 
-**Deleting stored extracts on PostgreSQL** has two steps, and one command does both:
+### Text on PostgreSQL
+
+The API takes and returns the same text on both databases, and PostgreSQL adds no limit to the
+length of a unique key, such as an e-mail or a git remote. PostgreSQL cannot hold the character
+U+0000, so Loom stores two control characters in another form:
+
+| Character | In the database |
+|---|---|
+| U+0000 | U+0001 U+0001 |
+| U+0001 | U+0001 U+0002 |
+
+Every other character is stored as it is, so most texts look the same.
+
+- **Who sees the stored form:** everybody who reads the database without Loom, with `psql`, a
+  reporting tool or a dump. SQL functions such as `length` and `LIKE` work on that form too. To
+  read the original text, use the API.
+- **Do not write to Loom's tables yourself.** Loom does not support it. A text with U+0001 that
+  Loom did not write can fail to be read, or read back as another text.
+- **The database records its text format**, in `loom_schema.text_format`. The format above is `1`.
+  Do not edit it. Loom stops at the start, and changes nothing, in two cases:
+
+| `loom_schema` has | Do this |
+|---|---|
+| a format that this image does not know | Run an image that knows it, such as the one that created this database. |
+| no format | An unreleased build made this database. Give Loom an empty one. No command converts the old one, and Loom does not change or delete it. |
+
+### Search on PostgreSQL
+
+The order of the results, their `rank` and their snippets can differ from SQLite's. A snippet near
+a U+0000 is an example.
+
+**Open limit:** for characters that Unicode added or changed after version 6.1, and for a query
+nested deeper than 32 levels, PostgreSQL can also find other entries than SQLite, or
+answer `422` where SQLite does not, or the reverse. This limit is not accepted as final.
+
+### Deleting stored extracts
+
+This has two steps, and one command does both:
 
 ```bash
 docker compose exec -u app loom python -m server.admin extracts --remote <repo> off --purge
@@ -273,9 +311,12 @@ docker compose exec -u app loom python -m server.admin extracts --remote <repo> 
 
 1. It turns extracts off for the project and deletes the stored ones. This holds even if
    step 2 fails: the server no longer returns them and keeps no new ones.
-2. It rewrites their table, so that its files no longer hold the deleted bytes. A backup or
-   another long transaction that is open blocks this step. The command then says so and exits 1.
-   When that transaction has ended, run the same command again. Only exit 0 confirms the rewrite.
+2. It rewrites their table, so that its files no longer hold the deleted bytes. Another
+   transaction holds this step back if it has a lock on that table, or if it began before step 1 and
+   can still see the deleted extracts. A running `pg_dump` is an example. A transaction with
+   neither need not hold it back, however long it is open. When the step is held back, the command
+   says so and exits 1. When that transaction has ended, run the same command again. Only exit 0
+   confirms the rewrite.
 
 Exit 0 is about the files of that table only. The write-ahead log, its archive, replicas and
 earlier backups keep the extracts until their own retention removes them. The dumps of

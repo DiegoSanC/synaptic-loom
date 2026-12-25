@@ -21,6 +21,12 @@ in a directory with mode 700, under an account that nobody else uses.
 Loom keeps its tables in the schema `public`. That is the supported layout, and the scripts
 require it: a backup without `public.entries` is refused.
 
+A dump holds text as Loom stores it, with the characters U+0000 and U+0001 in another form
+([DATABASE.md](DATABASE.md#text-on-postgresql)). Whoever reads the dump, or a restored database
+with `psql`, sees that form. Do not convert it: the server does, when it reads. The table
+`loom_schema` says which form it is, so back up and restore the whole database, never some of its
+tables.
+
 ## 1. Set up the backup machine, once
 
 Use a Linux machine that shares neither the disk nor the provider account of the database.
@@ -236,6 +242,10 @@ loom-pg-restore: restored 3 users, 2 projects, 41 entries into loom_restored_202
   names it. Correct the cause and run the script again: it creates another database.
 - The dump has no roles, grants or database settings (`ALTER DATABASE … SET`). If the live
   database has any that you added, apply them to the new one.
+- The dump keeps its text format, and a restore does not change it. Run a Loom version that knows
+  that format: the server refuses a database whose format it does not know, or that records none.
+  An unreleased build from before the text format does not refuse. Never run one on a restored
+  database ([DATABASE.md](DATABASE.md#5-upgrading-and-going-back)).
 
 ## 5. The drill
 
@@ -347,6 +357,7 @@ compare the `host` in `loom_live` with the one in `LOOM_DATABASE_URL`.
 `server/tests/test_postgres_backup.py` takes the scripts, the roles and the service file out
 of this guide and runs them between two disposable PostgreSQL 17 servers with synthetic
 data. It covers the restore on the second server, the failures described above, that the
-original does not change, and the backups of §6 in both directions. It does not cover TLS,
+original does not change, and the backups of §6 in both directions. Its databases have small
+tables of the test, not Loom's own, so it does not cover the text format. It does not cover TLS,
 your scheduler and off-host copy, §5 and §6 with a running Loom server, or any managed
 provider.

@@ -205,6 +205,126 @@ def test_a_newer_step_is_applied_once_to_an_existing_database(url, monkeypatch):
         conn.close()
 
 
+def _owner(url):
+    """The plain driver: what an operator, or a server from before the format, writes with."""
+    import psycopg
+
+    return psycopg.connect(url, autocommit=True)
+
+
+def _everything(url) -> list:
+    """The relations of the database and what the ones a test fills hold."""
+    with _owner(url) as owner:
+        names = [name for name, in owner.execute(
+            "SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace "
+            "ORDER BY 1")]
+        return [names, *(owner.execute(f"SELECT t::text FROM {table} t ORDER BY 1").fetchall()
+                         for table in ("loom_schema", "users") if table in names)]
+
+
+def test_a_new_database_states_its_version_and_its_text_format(url):
+    db.init_db().close()
+    with _owner(url) as owner:
+        found = owner.execute("SELECT * FROM loom_schema")
+        assert [column.name for column in found.description] == ["version", "text_format"]
+        assert found.fetchall() == [(1, 1)]
+
+
+# What each change leaves is not a database this server wrote, or it cannot tell.
+NOT_THIS_FORMAT = {
+    "from before the format": "ALTER TABLE loom_schema DROP COLUMN text_format",
+    "older": "UPDATE loom_schema SET text_format = 0",
+    "newer": "UPDATE loom_schema SET text_format = 2",
+    "newer in a newer schema": "UPDATE loom_schema SET text_format = 2, version = 9",
+    "null": "ALTER TABLE loom_schema ALTER text_format DROP NOT NULL; "
+            "UPDATE loom_schema SET text_format = NULL",
+    "a text": "ALTER TABLE loom_schema ALTER text_format TYPE text USING 'private'",
+    "a boolean": "ALTER TABLE loom_schema ALTER text_format TYPE boolean USING true",
+    "no row": "DELETE FROM loom_schema",
+    "two rows": "INSERT INTO loom_schema SELECT * FROM loom_schema",
+    "two rows that differ": "INSERT INTO loom_schema VALUES (1, 2)",
+    "a version nobody writes": "UPDATE loom_schema SET version = 0",
+    "no version": "ALTER TABLE loom_schema DROP COLUMN version",
+    "another table": "DROP TABLE loom_schema; CREATE TABLE loom_schema (theirs text)",
+    # Values that the server cannot even read: a text in no format, a date Python has not.
+    "another table with a control character":
+        "DROP TABLE loom_schema; CREATE TABLE loom_schema (theirs text); "
+        "INSERT INTO loom_schema VALUES (E'private\\x01')",
+    "a column more with a control character":
+        "ALTER TABLE loom_schema ADD theirs text DEFAULT E'private\\x01', DROP text_format",
+    "another table with an endless date":
+        "DROP TABLE loom_schema; CREATE TABLE loom_schema (version date, text_format date); "
+        "INSERT INTO loom_schema VALUES ('infinity', 'infinity')",
+    "a table without columns": "DROP TABLE loom_schema; CREATE TABLE loom_schema ()",
+}
+
+
+@pytest.mark.parametrize("filled", [True, False], ids=["with-rows", "without-rows"])
+@pytest.mark.parametrize("change", NOT_THIS_FORMAT.values(), ids=NOT_THIS_FORMAT)
+def test_a_database_that_is_not_in_the_text_format_is_refused_and_left_alone(
+        url, change, filled, capsys):
+    from server.app import app
+
+    db.init_db().close()
+    with _owner(url) as owner:
+        if filled:
+            owner.execute("INSERT INTO users (name, email, token_hash, created_at) "
+                          "VALUES (%s, 'a@example.test', 'h', 't')", ("private\x01",))
+        owner.execute(change)
+        owner.execute("DROP TABLE entry_search_docs")      # a start would build it again
+    before = _everything(url)
+    with pytest.raises(storage.ConfigError, match="text format") as refused:
+        db.init_db()
+    assert "private" not in str(refused.value)
+    with pytest.raises(storage.ConfigError, match="text format"):
+        with TestClient(app):
+            pytest.fail("the server started")
+    capsys.readouterr()
+    assert admin.main(["adduser", "--name", "n", "--email", "n@example.test"]) == 1
+    said = capsys.readouterr()
+    assert "text format" in said.err and "private" not in said.out + said.err
+    assert _everything(url) == before
+
+
+def test_the_tables_of_loom_without_their_marker_are_refused(url):
+    db.init_db().close()
+    with _owner(url) as owner:
+        owner.execute("DROP TABLE loom_schema")
+    before = _everything(url)
+    with pytest.raises(storage.ConfigError, match="users"):
+        db.init_db()
+    assert _everything(url) == before
+
+
+def test_a_start_that_waited_reads_the_format_again_under_the_lock(url, monkeypatch):
+    """The database is empty when this start first looks, and in another format when it
+    gets the lock."""
+    from server import pg_schema
+
+    holder = db.connect()
+    holder.begin()
+    holder.execute("CREATE TABLE loom_schema (version BIGINT NOT NULL)")
+    holder.execute("INSERT INTO loom_schema VALUES (1)")
+    begin, waiting = storage.PostgresConnection.begin, threading.Event()
+
+    def begin_and_say(conn, *args, **kwargs):
+        waiting.set()
+        return begin(conn, *args, **kwargs)
+
+    monkeypatch.setattr(storage.PostgresConnection, "begin", begin_and_say)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            start = pool.submit(db.init_db)
+            assert waiting.wait(10)
+            holder.commit()
+            with pytest.raises(storage.ConfigError, match="text format"):
+                start.result(30)
+    finally:
+        holder.close()
+    assert _everything(url)[0] == ["loom_schema"]
+    assert len(pg_schema.MIGRATIONS) == 1
+
+
 @pytest.mark.parametrize("sql", [
     "INSERT INTO entry_items (entry_id, ordinal, item_type, labelled, text_md) "
     "VALUES (1, 0, 'fact', 1, 'x')",
@@ -542,20 +662,33 @@ def test_the_pages_of_a_project(client, token, project):
     assert client.get(f"/ui/projects/{2**63 - 1}").status_code == 404
 
 
-def test_text_postgresql_cannot_store_is_a_fault_like_any_other(token, project):
-    """An open limitation of D28 (SQLite stores both), so this fixes no behaviour of its own:
-    the API gets no new answer, the text is not shown, and nothing is stored."""
-    from server.app import app
+LONG = "".join(db.hash_token(str(n)) for n in range(100))       # 6,400 bytes, no pattern
 
-    unique = "".join(db.hash_token(str(n)) for n in range(100))     # 6,400 bytes, no pattern
-    with TestClient(app, raise_server_exceptions=False) as client:
-        for wrong in ({"content_md": "marker\x00"}, {"content_hash": unique}):
-            refused = _entry(client, token, 1, **wrong)
-            assert (refused.status_code, refused.json()["error"]) == (500, "internal_error")
-            assert "marker" not in refused.text and unique[:64] not in refused.text
-        listed = client.get(f"/api/projects/{project}/entries", headers=token)
-        assert listed.json()["entries"] == []
-        assert _entry(client, token, 1).status_code == 201
+
+def test_text_that_postgresql_does_not_hold_as_it_is_is_stored_and_given_back(
+        client, token, project):
+    """A NUL, and a key longer than an entry of an index can be: stored once, exactly."""
+    odd = "marker\x00 and \x01, \x01\x02 and \x00\x00"
+    for number, special in enumerate(({"content_md": odd}, {"content_hash": LONG},
+                                      {"content_hash": "h\x00", "content_md": "\x00"},
+                                      {"content_hash": "h\x01", "session_id": odd}), 1):
+        assert _entry(client, token, number, **special).status_code == 201
+        again = _entry(client, token, number, **special)
+        assert (again.status_code, again.json()["error"]) == (409, "duplicate_entry")
+    # One character apart, at the end, is another entry.
+    for other in (LONG[:-1] + "g", LONG + "0", "h\x00\x00", "h\x01\x01", "h\x01\x02", "h"):
+        assert _entry(client, token, 9, content_hash=other, content_md="x").status_code == 201
+    listed = client.get(f"/api/projects/{project}/entries", headers=token).json()["entries"]
+    assert len(listed) == 10
+    listed.reverse()
+    assert (listed[0]["content_md"], listed[2]["content_md"], listed[3]["session_id"]) == (
+        odd, "\x00", odd)
+    conn = db.connect()
+    try:
+        assert [row[0] for row in conn.execute(
+            "SELECT content_hash FROM entries ORDER BY id LIMIT 4")] == ["h1", LONG, "h\x00", "h\x01"]
+    finally:
+        conn.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -581,6 +714,39 @@ def test_an_entry_whose_parts_cannot_be_stored_is_not_stored(url, client, token,
         _alter(conn, f"{broken} DROP CONSTRAINT broken_content_hash")
         assert _entry(c, token, 1, extract="x", **_with_items(1)).status_code == 201
     conn.close()
+
+
+# The trigger's error quotes the text; the index is one that the text does not fit in.
+FAULTS = {
+    "raised by a trigger": (
+        "CREATE FUNCTION fault() RETURNS trigger LANGUAGE plpgsql AS "
+        "$$ BEGIN RAISE EXCEPTION 'refused %', NEW.content_md; END $$; "
+        "CREATE TRIGGER fault AFTER INSERT ON entries FOR EACH ROW EXECUTE FUNCTION fault()",
+        "DROP FUNCTION fault CASCADE"),
+    "too long for an index": ("CREATE INDEX fault ON entries (content_md)", "DROP INDEX fault"),
+}
+
+
+@pytest.mark.parametrize("cause, remedy", FAULTS.values(), ids=FAULTS)
+def test_a_fault_from_the_text_itself_shows_and_stores_nothing_and_can_be_sent_again(
+        url, client, token, project, caplog, capsys, cause, remedy):
+    from server.app import app
+
+    body = {"content_md": f"marker\x00\x01 {LONG}\n{DECISION} 1\n{FACT} 1", "extract": "x",
+            **_with_items(1)}
+    with _owner(url) as owner, TestClient(app, raise_server_exceptions=False) as faulty:
+        owner.execute(cause)
+        for _ in range(2):
+            refused = _entry(faulty, token, 1, **body)
+            assert (refused.status_code, refused.json()["error"]) == (500, "internal_error")
+            assert "marker" not in refused.text and LONG[:64] not in refused.text
+        for table in ("entries", "entry_items", "entry_item_types", "entry_extracts",
+                      "entry_search_docs", "item_search_docs"):
+            assert owner.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+        owner.execute(remedy)
+        assert [_entry(faulty, token, 1, **body).status_code for _ in range(2)] == [201, 409]
+    said = capsys.readouterr()
+    assert "marker" not in caplog.text + said.out + said.err
 
 
 def test_a_failed_transaction_is_not_reported_as_committed(conn):
@@ -674,12 +840,21 @@ def test_the_same_write_sent_at_once_is_stored_once(client, token, project):
     assert race(lambda _: _entry(client, token, 9)) == [201] + [409] * 7
     assert race(lambda _: client.post("/api/projects", headers=token, json={
         "remote_url": "git@github.com:acme/raced.git"})) == [201] + [409] * 7
+    # Long keys: the same one is stored once, and those that differ at the end all are.
+    long = LONG * 20 + "\x00"
+    assert race(lambda _: _entry(client, token, 9, content_hash=long)) == [201] + [409] * 7
+    assert race(lambda n: _entry(client, token, 9, content_hash=f"{long}{n}")) == [201] * 8
+    assert race(lambda _: client.post("/api/projects", headers=token, json={
+        "path": long, "hostname": long, "name": "p"})) == [201] + [409] * 7
     # The two opposite kinds: exactly one relation is stored, whichever came first.
     kinds = ("supersedes", "duplicates")
     assert race(lambda n: client.post("/api/links", headers=token, json={
         "from_entry": source, "to_entry": target, "kind": kinds[n % 2]})) == [201] + [409] * 7
     assert race(lambda n: client.post("/api/item-links", headers=token, json={
         "from": f"{source}.1", "to": f"{target}.1", "kind": kinds[n % 2]})) == [201] + [409] * 7
+    assert race(lambda _: client.post("/api/feedback", headers=token, json={
+        "project_id": project, "item": f"{target}.1", "verdict": "useful",
+        "note": "n"})) == [201] + [409] * 7
 
 
 # Each expected unique key: its table, its name and its columns.
@@ -753,12 +928,188 @@ def test_a_key_of_the_same_name_on_other_columns_is_a_fault(client, token, proje
     from server.app import app
 
     conn.begin()
-    conn.execute("ALTER TABLE entries DROP CONSTRAINT entries_content_hash_key")
+    conn.execute("DROP INDEX entries_content_hash_key")
     conn.execute("CREATE UNIQUE INDEX entries_content_hash_key ON entries (model)")
     conn.commit()
     faulty = TestClient(app, raise_server_exceptions=False)
     assert [_entry(faulty, token, n, model="same").status_code for n in (1, 2)] == [201, 500]
     assert _count(conn, "entries") == 1
+
+
+@pytest.mark.parametrize("definition", [
+    "content_hash", "sha256(first_byte(content_hash))", "left(content_hash, 1)",
+    "sha256(decode(content_hash, 'escape'))", f"{storage.digest('content_hash')}, (1)",
+    storage.digest("model"),
+])
+def test_an_index_of_the_same_name_that_is_not_the_key_is_a_fault(
+        client, token, project, conn, definition):
+    """Only the key as this server defines it says that an entry is already stored."""
+    from server.app import app
+
+    conn.begin()
+    conn.execute("CREATE FUNCTION first_byte(text) RETURNS bytea LANGUAGE sql IMMUTABLE "
+                 "RETURN convert_to(left($1, 1), 'UTF8')")
+    conn.execute("DROP INDEX entries_content_hash_key")
+    conn.execute(f"CREATE UNIQUE INDEX entries_content_hash_key ON entries ({definition})")
+    conn.commit()
+    faulty = TestClient(app, raise_server_exceptions=False)
+    assert [_entry(faulty, token, 1, model="m").status_code for _ in range(2)] == [201, 500]
+    assert _count(conn, "entries") == 1
+
+
+# The digests of an index entry have one size, so any text fits: SHA-256 is 32 bytes.
+def test_the_long_keys_are_kept_as_digests_of_the_stored_text(conn, url):
+    import hashlib
+
+    texts = ["", "plain", "back\\slash \\x41 \\101 \\\\", "é\U0010ffff", LONG]
+    _user(conn)
+    for text in texts:
+        conn.execute("INSERT INTO projects (canonical_remote, name, created_at) "
+                     "VALUES (?, 'p', 't')", (text,))
+    conn.commit()
+    with _owner(url) as owner:
+        found = owner.execute(f"SELECT {storage.digest('canonical_remote')} FROM projects "
+                              "ORDER BY id").fetchall()
+        assert [bytes(value) for value, in found] == [
+            hashlib.sha256(text.encode()).digest() for text in texts]
+        kept = {name: definition for name, definition in owner.execute(
+            "SELECT indexname::text, indexdef FROM pg_indexes WHERE tablename IN "
+            "('users', 'projects', 'project_paths', 'entries')")}
+    for name, columns in (("users_email_key", ["email"]),
+                          ("projects_canonical_remote_key", ["canonical_remote"]),
+                          ("project_paths_user_id_hostname_path_key", ["hostname", "path"]),
+                          ("entries_content_hash_key", ["content_hash"])):
+        assert kept[name].startswith("CREATE UNIQUE INDEX")
+        assert kept[name].count("sha256(") == len(columns)
+
+
+def test_a_missing_host_or_remote_repeats_as_on_sqlite(conn, tmp_path):
+    """NULL is not equal to NULL in a unique key, on both."""
+    lite = db.init_db(str(tmp_path / "lite.db"))
+    try:
+        for each in (conn, lite):
+            _user(each)
+            for _ in range(2):
+                each.execute("INSERT INTO projects (name, created_at) VALUES ('p', 't')")
+                each.execute("INSERT INTO project_paths (project_id, user_id, path, created_at) "
+                             "VALUES (1, 1, '/w', 't')")
+            for hostname, status in (("", "new"), ("", "duplicate"), ("\x00", "new"),
+                                     ("\x01", "new"), ("\x00", "duplicate")):
+                try:
+                    each.execute("INSERT INTO project_paths (project_id, user_id, path, hostname, "
+                                 "created_at) VALUES (1, 1, '/w', ?, 't')", (hostname,))
+                    said = "new"
+                except storage.INTEGRITY_ERRORS as refused:
+                    assert storage.is_duplicate(refused, "project_paths")
+                    said = "duplicate"
+                assert said == status, ascii(hostname)
+            assert _count(each, "projects") == 2 and _count(each, "project_paths") == 5
+            each.rollback()
+    finally:
+        lite.close()
+
+
+def test_the_part_of_a_key_is_not_told_apart_by_where_it_is_cut(conn):
+    _user(conn)
+    conn.execute("INSERT INTO projects (name, created_at) VALUES ('p', 't')")
+    for hostname, path in (("ab", "c"), ("a", "bc"), ("", "abc"), ("abc", "")):
+        conn.execute("INSERT INTO project_paths (project_id, user_id, path, hostname, created_at) "
+                     "VALUES (1, 1, ?, ?, 't')", (path, hostname))
+    assert _count(conn, "project_paths") == 4
+
+
+def test_a_key_that_was_rolled_back_is_free_again(conn):
+    for key in (LONG, "a\x00@example.test", LONG + "\x01"):
+        def add():
+            return storage.insert(conn, "INSERT INTO users (name, email, token_hash, created_at) "
+                                  "VALUES ('n', ?, 'h', 't')", (key,))
+
+        add()
+        with pytest.raises(storage.IntegrityError) as refused:
+            add()
+        assert storage.is_duplicate(refused.value, "users")
+        conn.rollback()
+        add()                                   # nothing of it was left, so it is not a repeat
+        conn.commit()
+        with pytest.raises(storage.IntegrityError) as refused:
+            add()
+        assert storage.is_duplicate(refused.value, "users")
+        conn.rollback()
+    assert _count(conn, "users") == 3
+
+
+@pytest.mark.parametrize("sql, index", [
+    ("SELECT id FROM projects WHERE canonical_remote = ?", "idx_projects_remote"),
+    ("SELECT id FROM users WHERE email = ?", "idx_users_email"),
+    ("SELECT id FROM project_paths WHERE user_id = 1 AND hostname = 'h' AND path = ?",
+     "project_paths_user_id_hostname_path_key"),
+])
+def test_a_lookup_by_a_long_key_has_an_index(conn, sql, index):
+    conn.execute("SET enable_seqscan = off")        # a small table is read whole otherwise
+    plan = "\n".join(row[0] for row in conn.execute("EXPLAIN " + sql, (LONG + "\x00",)))
+    assert index in plan
+
+
+def test_a_key_that_a_trigger_changes_into_a_stored_one_is_a_fault(
+        url, client, token, project, capsys):
+    """Only PostgreSQL lets a trigger change the row. What was sent is stored nowhere."""
+    from server.app import app
+
+    def adduser(email):
+        return admin.main(["adduser", "--name", "n", "--email", email])
+
+    faulty = TestClient(app, raise_server_exceptions=False)
+    assert _entry(client, token, 1, content_hash="stored-key").status_code == 201
+    assert adduser("existing@example.test") == 0
+    with _owner(url) as owner:
+        for table, column, sent, stored in (
+                ("entries", "content_hash", "new-key", "stored-key"),
+                ("users", "email", "new@example.test", "existing@example.test")):
+            owner.execute(f"CREATE FUNCTION change_{table}() RETURNS trigger LANGUAGE plpgsql AS "
+                          f"$$ BEGIN IF NEW.{column} = '{sent}' THEN NEW.{column} := '{stored}'; "
+                          "END IF; RETURN NEW; END $$")
+            owner.execute(f"CREATE TRIGGER changed BEFORE INSERT ON {table} FOR EACH ROW "
+                          f"EXECUTE FUNCTION change_{table}()")
+        refused = _entry(faulty, token, 2, content_hash="new-key")
+        assert (refused.status_code, refused.json()["error"]) == (500, "internal_error")
+        assert _entry(faulty, token, 2, content_hash="stored-key").status_code == 409
+        capsys.readouterr()
+        with pytest.raises(storage.IntegrityError):
+            adduser("new@example.test")
+        assert "already exists" not in capsys.readouterr().err
+        assert adduser("existing@example.test") == 1
+        assert "already exists" in capsys.readouterr().err
+        for table in ("entries", "users"):
+            owner.execute(f"DROP TRIGGER changed ON {table}")
+    assert [_entry(faulty, token, 2, content_hash="new-key").status_code
+            for _ in range(2)] == [201, 409]
+    assert [adduser("new@example.test") for _ in range(2)] == [0, 1]
+
+
+def test_the_look_for_a_stored_key_reads_an_index(client, token, project, monkeypatch):
+    """Not the whole table, which can hold every entry of a team."""
+    run, lookups = storage.PostgresConnection.execute, []
+
+    def execute(conn, sql, params=()):
+        if sql.startswith("SELECT 1 FROM"):
+            lookups.append((sql, params))
+        return run(conn, sql, params)
+
+    _entry(client, token, 1, content_hash=LONG)
+    with monkeypatch.context() as patched:
+        patched.setattr(storage.PostgresConnection, "execute", execute)
+        assert _entry(client, token, 1, content_hash=LONG).status_code == 409
+        assert admin.main(["adduser", "--name", "n", "--email", "dev1@example.test"]) == 1
+    conn = db.connect()
+    try:
+        conn.execute("SET enable_seqscan = off")    # a small table is read whole otherwise
+        plans = ["\n".join(row[0] for row in run(conn, "EXPLAIN " + sql, params))
+                 for sql, params in lookups if " entries " in sql or " users " in sql]
+    finally:
+        conn.close()
+    assert len(plans) == 2
+    assert "entries_content_hash_key" in plans[0]
+    assert "users_email" in plans[1]
 
 
 def test_duplicates_are_known_in_a_schema_that_is_not_public(url, monkeypatch):

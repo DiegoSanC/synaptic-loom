@@ -6,17 +6,24 @@ The same tables, columns and constraints as in SQLite, with these choices:
   grow and are never reused; a rolled-back insert leaves a gap;
 - every text column compares as bytes (``COLLATE "C"``), as SQLite's do, so times and
   ``since`` order the same whatever the locale of the database;
-- the closed vocabularies come from the modules that own them, as SQLite's CHECKs do.
+- the closed vocabularies come from the modules that own them, as SQLite's CHECKs do;
+- text is stored in the form of ``pg_text``, and ``loom_schema.text_format`` says which one;
+- a unique key that takes a caller's text is an index on its digest, which has room for any
+  length and keeps SQLite's rule for NULL. The two that are also looked up alone, the remote
+  and the e-mail, have a hash index for it: it has no limit of length either.
 
 :data:`MIGRATIONS` is append-only: step *n* takes a database from version *n* - 1 to *n*,
 and ``loom_schema`` holds the version. A step is additive (DESIGN §6.4), so an older server
-runs on a newer database and :func:`ensure` leaves a higher version as it finds it.
+runs on a newer database and :func:`ensure` leaves a higher version as it finds it. The text
+format is not a step: a database in another one, or that does not say, is refused, and nothing
+converts it.
 """
 from __future__ import annotations
 
 import re
 
 from server import extracts, feedback, links, recall, search, storage
+from server.storage import digest
 
 # A start waits for another start that is building the schema, longer than a write does.
 _START_WAIT_MS = 60_000
@@ -31,26 +38,32 @@ _TEXT = 'TEXT COLLATE "C"'
 
 _VERSION_1 = (
     f"""CREATE TABLE users ({_ID},
-        name {_TEXT} NOT NULL, email {_TEXT} UNIQUE NOT NULL, token_hash {_TEXT} NOT NULL,
+        name {_TEXT} NOT NULL, email {_TEXT} NOT NULL, token_hash {_TEXT} NOT NULL,
         active BIGINT DEFAULT 1, created_at {_TEXT} NOT NULL,
         role {_TEXT} NOT NULL DEFAULT 'member')""",
+    f"CREATE UNIQUE INDEX users_email_key ON users ({digest('email')})",
+    "CREATE INDEX idx_users_email ON users USING hash (email)",
     f"""CREATE TABLE projects ({_ID},
-        canonical_remote {_TEXT} UNIQUE, name {_TEXT} NOT NULL,
+        canonical_remote {_TEXT}, name {_TEXT} NOT NULL,
         created_by BIGINT REFERENCES users(id), created_at {_TEXT} NOT NULL,
         store_extracts {extracts.PROJECTS_COLUMN_DDL.replace("INTEGER", "BIGINT")})""",
+    f"""CREATE UNIQUE INDEX projects_canonical_remote_key
+        ON projects ({digest('canonical_remote')})""",
+    "CREATE INDEX idx_projects_remote ON projects USING hash (canonical_remote)",
     f"""CREATE TABLE project_paths ({_ID},
         project_id BIGINT NOT NULL REFERENCES projects(id),
         user_id BIGINT NOT NULL REFERENCES users(id),
-        path {_TEXT} NOT NULL, hostname {_TEXT}, created_at {_TEXT} NOT NULL,
-        UNIQUE (user_id, hostname, path))""",
+        path {_TEXT} NOT NULL, hostname {_TEXT}, created_at {_TEXT} NOT NULL)""",
+    f"""CREATE UNIQUE INDEX project_paths_user_id_hostname_path_key
+        ON project_paths (user_id, {digest('hostname')}, {digest('path')})""",
     f"""CREATE TABLE entries ({_ID},
         project_id BIGINT NOT NULL REFERENCES projects(id),
         user_id BIGINT NOT NULL REFERENCES users(id),
         session_id {_TEXT} NOT NULL, covered_from {_TEXT}, covered_to {_TEXT},
         content_md {_TEXT} NOT NULL, content_hash {_TEXT} NOT NULL,
         model {_TEXT}, prompt_version {_TEXT}, created_at {_TEXT} NOT NULL,
-        occurred_at {_TEXT},
-        CONSTRAINT entries_content_hash_key UNIQUE (content_hash))""",
+        occurred_at {_TEXT})""",
+    f"CREATE UNIQUE INDEX entries_content_hash_key ON entries ({digest('content_hash')})",
     "CREATE INDEX idx_entries_project_date ON entries (project_id, created_at DESC)",
     f"""CREATE TABLE entry_item_types (
         entry_id BIGINT NOT NULL REFERENCES entries(id),
@@ -141,7 +154,7 @@ def ensure(conn: storage.PostgresConnection) -> None:
     so the server and an ``admin.py`` run that start together apply each step once. A
     complete database costs reads and no lock.
     """
-    from server import pg_search  # it imports the driver, which a SQLite server has not
+    from server import pg_search, pg_text  # they import the driver, which SQLite does not need
 
     if conn.raw.info.server_version < storage.MIN_POSTGRES * 10_000:
         raise storage.ConfigError(f"PostgreSQL {storage.MIN_POSTGRES} or later is needed")
@@ -154,8 +167,10 @@ def ensure(conn: storage.PostgresConnection) -> None:
         version = _version(conn)
         if version == 0:
             _refuse_foreign_tables(conn)
-            conn.execute("CREATE TABLE loom_schema (version BIGINT NOT NULL)")
-            conn.execute("INSERT INTO loom_schema (version) VALUES (0)")
+            conn.execute("CREATE TABLE loom_schema "
+                         "(version BIGINT NOT NULL, text_format BIGINT NOT NULL)")
+            conn.execute("INSERT INTO loom_schema (version, text_format) VALUES (0, ?)",
+                         (pg_text.FORMAT,))
         for step in MIGRATIONS[version:]:
             for statement in step:
                 conn.execute(statement)
@@ -178,16 +193,33 @@ def _search_is_complete(conn: storage.PostgresConnection, ensure_search) -> bool
 
 
 def _version(conn: storage.PostgresConnection) -> int:
-    """The version of the schema in this database, 0 when Loom never built one.
+    """The version of the schema in this database, 0 when Loom never built one. Raises
+    :class:`storage.ConfigError` unless its text is in the format this server reads: in
+    another one a text would read back wrong, and a stored entry would be stored again.
 
     Not ``to_regclass``: it answers from the session's catalog cache, so a start that
     waited for another one would still read "no such table" under the lock. A statement
     that names a table brings the cache up to date first.
     """
-    if conn.execute("SELECT 1 FROM pg_class WHERE relname = 'loom_schema' "
-                    "AND pg_table_is_visible(oid)").fetchone() is None:
+    from server import pg_text
+
+    # The columns first: another program's table is refused before any value of it is read.
+    ours = conn.execute(
+        "SELECT count(a.attnum) FROM pg_class c LEFT JOIN pg_attribute a ON a.attrelid = c.oid "
+        "AND a.attname IN ('version', 'text_format') AND a.atttypid = 'bigint'::regtype "
+        "WHERE c.relname = 'loom_schema' AND pg_table_is_visible(c.oid) "
+        "GROUP BY c.oid").fetchone()
+    if ours is None:
         return 0
-    return conn.execute("SELECT version FROM loom_schema").fetchone()[0]
+    rows = [] if ours[0] != 2 else conn.execute(
+        "SELECT version, text_format FROM loom_schema LIMIT 2").fetchall()
+    version, text_format = rows[0] if len(rows) == 1 else (None, None)
+    if version is None or version < 1 or text_format != pg_text.FORMAT:
+        raise storage.ConfigError(
+            f"the PostgreSQL database does not say that its text is in text format "
+            f"{pg_text.FORMAT}, the one this server reads. Nothing was changed and nothing "
+            "converts it: use the server that wrote it, or give Loom an empty database")
+    return version
 
 
 def _refuse_foreign_tables(conn: storage.PostgresConnection) -> None:

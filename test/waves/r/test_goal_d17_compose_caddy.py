@@ -78,7 +78,7 @@ SERVER = "loom"                      # docker-compose.yml service names
 PROXY = "caddy"
 BACKUP = "backup"                    # D18 (wave s grades it)
 INTERNAL_PORT = 8080                 # Dockerfile CMD --port / EXPOSE
-DB_PATH = "/data/loom.db"            # Dockerfile ENV LOOM_DB, fly.toml [env]
+DB_PATH = "/data/loom.db"            # docker-compose.yml services.loom.environment.LOOM_DB
 BACKEND_SUBNET = "10.217.17.0/24"    # docker-compose.yml networks.backend
 CADDY_BACKEND_IP = "10.217.17.2"     # caddy's ipv4_address == FORWARDED_ALLOW_IPS
 # What the live stack uses: compose.goal.yml (test/waves/README.md says why these).
@@ -441,8 +441,8 @@ def test_a_valid_token_from_a_blocked_address_still_works(stack):
 def test_an_unknown_client_ip_source_refuses_to_start(stack):
     name = f"loom-goal-r-bogus-{uuid.uuid4().hex[:8]}"
     try:
-        done = _docker("run", "--rm", "--name", name, "-e", "LOOM_CLIENT_IP_SOURCE=bogus",
-                       stack.image, timeout=120)
+        done = _docker("run", "--rm", "--name", name, "-e", f"LOOM_DB={DB_PATH}",
+                       "-e", "LOOM_CLIENT_IP_SOURCE=bogus", stack.image, timeout=120)
     finally:
         _docker("rm", "-f", name, timeout=120)
     assert done.returncode != 0, "the server must not start on an unknown source"

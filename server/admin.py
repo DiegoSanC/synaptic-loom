@@ -54,7 +54,8 @@ def _adduser(args: argparse.Namespace) -> int:
             )
             conn.commit()
         except storage.INTEGRITY_ERRORS as exc:
-            if not storage.is_duplicate(exc, "users"):
+            conn.rollback()
+            if not storage.already_stored(conn, exc, "users", args.email):
                 raise
             print(f"error: a user with email {args.email!r} already exists", file=sys.stderr)
             return 1

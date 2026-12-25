@@ -275,7 +275,7 @@ def create_link(conn: storage.Connection, scope: access.Scope, *, from_id: str, 
         conn.commit()
     except storage.INTEGRITY_ERRORS as exc:
         conn.rollback()
-        if not storage.is_duplicate(exc, "item_links"):
+        if not storage.already_stored(conn, exc, "item_links", found_from[0], found_to[0], kind):
             # A CHECK, FK or trigger failure is a fault, never "already linked": the
             # curator counts a 409 as posted and moves its watermark on (rule F5).
             raise
