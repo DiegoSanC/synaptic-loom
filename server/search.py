@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from server import access
+from server import access, storage
 
 # Closed label vocabulary (t-entry-item-types). Duplicated client-side in the
 # processor by design: server and client are separate packages and the vocabulary
@@ -367,11 +367,11 @@ def any_term_expression(q: str) -> str | None:
     return " OR ".join(words) if len(words) > 1 else None
 
 
-def _narrow(sql: str, params: list, scope: access.Scope, item_type: str | None,
-            since: str | None) -> str:
+def _narrow(conn: storage.Connection, sql: str, params: list, scope: access.Scope,
+            item_type: str | None, since: str | None) -> str:
     """``sql`` (entries aliased ``e``) with the scope and the optional filters added to
     its WHERE; ``params`` gains what they bind."""
-    in_scope, scope_params = scope.where("e.project_id")
+    in_scope, scope_params = scope.where("e.project_id").on(conn)
     sql += f" AND {in_scope}"
     params.extend(scope_params)
     if item_type is not None:
@@ -386,33 +386,44 @@ def _narrow(sql: str, params: list, scope: access.Scope, item_type: str | None,
 
 
 def list_entries(
-    conn: sqlite3.Connection,
+    conn: storage.Connection,
     scope: access.Scope,
     project_id: int,
     *,
     item_type: str | None = None,
     since: str | None = None,
     limit: int = DEFAULT_LIMIT,
-) -> tuple[list[sqlite3.Row], bool]:
+) -> tuple[list[storage.Row], bool]:
     """The unranked listing: ``(rows, has_more)``, newest first; no row when the project
     is outside ``scope``. The filters and the limit are those of :func:`search_entries`."""
     if item_type is not None and item_type not in ITEM_TYPES:
         raise ValueError("item_type must be one of ITEM_TYPES")
     limit = max(1, min(int(limit), MAX_LIMIT))
     params: list = [project_id]
-    sql = _narrow(_LIST_SELECT, params, scope, item_type, since) + _LIST_ORDER
+    sql = _narrow(conn, _LIST_SELECT, params, scope, item_type, since) + _LIST_ORDER
     params.append(limit + 1)
-    cur = conn.cursor()
-    cur.row_factory = sqlite3.Row
-    try:
-        rows = cur.execute(sql, params).fetchall()
-    finally:
-        cur.close()
+    rows = storage.query(conn, sql, params)
     return rows[:limit], len(rows) > limit
 
 
+def index_entry(conn: storage.Connection, entry_id: int, content_md: str) -> None:
+    """Index a just-inserted entry, in the caller's transaction (a trigger on SQLite)."""
+    if storage.is_postgres(conn):
+        from server import pg_search  # function-level: it imports the driver and this module
+
+        conn.call(pg_search.index_entry, entry_id, content_md)
+
+
+def on_postgres(conn: storage.PostgresConnection, operation: str, among, expression: str,
+                **filters):
+    """``pg_search.entries`` or ``pg_search.items``, all of it reading one committed state."""
+    from server import pg_search
+
+    return conn.snapshot(getattr(pg_search, operation), among, expression, **filters)
+
+
 def search_entries(
-    conn: sqlite3.Connection,
+    conn: storage.Connection,
     scope: access.Scope,
     project_id: int,
     q: str,
@@ -421,7 +432,7 @@ def search_entries(
     since: str | None = None,
     limit: int = DEFAULT_LIMIT,
     any_term: bool = False,
-) -> tuple[list[sqlite3.Row], bool]:
+) -> tuple[list[storage.Row], bool]:
     """BM25-ranked hits with snippet/rank, none when the project is outside ``scope``.
     Raises InvalidQuery on FTS5 syntax errors.
 
@@ -439,13 +450,22 @@ def search_entries(
     limit = max(1, min(int(limit), MAX_LIMIT))
     # Before any return: a value that is not a Scope is an error whatever `q` is (D25).
     narrowed: list = []
-    sql = _narrow(_SELECT, narrowed, scope, item_type, since) + _ORDER
+    sql = _narrow(conn, _SELECT, narrowed, scope, item_type, since) + _ORDER
     match_expression = _fts_expression(q)  # raises InvalidQuery before any DB work
     if any_term:
         loose = any_term_expression(q)
         if loose is None:
             return [], False
         match_expression = loose
+    if storage.is_postgres(conn):
+        if project_id not in scope:
+            from server import pg_search_query
+
+            # No statement runs, and a malformed expression is refused as inside the scope.
+            pg_search_query.parse(match_expression, "content_md")
+            return [], False
+        return on_postgres(conn, "entries", project_id, match_expression,
+                           item_type=item_type, since=since, limit=limit)
 
     # One row over the limit: the cheapest honest `has_more` (same trick as the
     # unranked listing).

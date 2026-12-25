@@ -1,4 +1,4 @@
-"""Synaptic Loom central HTTP API (FastAPI + SQLite stdlib).
+"""Synaptic Loom central HTTP API (FastAPI; PostgreSQL or SQLite, `server/storage.py`).
 
 Implements the normative contracts of DESIGN.md §6.2. Cross-cutting rules:
 - Bearer auth on every route except `/api/health` (middleware) — an allow-list,
@@ -9,7 +9,6 @@ Implements the normative contracts of DESIGN.md §6.2. Cross-cutting rules:
 """
 import logging
 import os
-import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -21,7 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from server import (access, auth, auth_events, client_ip, db, extracts, feedback, items, links,
-                    plugins, public_url, recall, search, ui_auth, ui_pages, ui_render)
+                    plugins, public_url, recall, search, storage, ui_auth, ui_pages, ui_render)
 # Imported for their side effect: both register their routes on `ui_pages.router` (and
 # their writes in `ui_pages.WRITE_ROUTES`), so they must be imported before
 # `app.include_router(ui_pages.router)` below.
@@ -44,6 +43,9 @@ PUBLIC_URL_LOG = logging.getLogger("uvicorn.error.loom.public_url")
 # And for the same reason (D21).
 PLUGINS_LOG = logging.getLogger("uvicorn.error.loom.plugins")
 PLUGINS_LOG.setLevel(logging.INFO)
+# And for the same reason (D28).
+STORAGE_LOG = logging.getLogger("uvicorn.error.loom.storage")
+STORAGE_LOG.setLevel(logging.INFO)
 AUTH_FAILURE_LIMIT = 10
 HEALTH_REQUEST_LIMIT = 120
 RATE_LIMIT_WINDOW_SECONDS = 60
@@ -89,6 +91,7 @@ async def lifespan(app: FastAPI):
     # Ensure the schema on the configured DB at startup (idempotent).
     conn = db.init_db()
     try:
+        STORAGE_LOG.info("storage %s", storage.describe(conn))
         _log_orphan_count(conn)
         auth_events.prune(conn)  # client_ip is personal data (D20, DESIGN §6.4)
     finally:
@@ -125,7 +128,7 @@ def _err(
     return JSONResponse(status_code=status, content=body, headers=response_headers)
 
 
-def _project_dict(row: sqlite3.Row) -> dict:
+def _project_dict(row: storage.Row) -> dict:
     return {
         "id": row["id"],
         "canonical_remote": row["canonical_remote"],
@@ -145,38 +148,38 @@ _PROJECT_SELECT = (
 )
 
 
-def _list_projects(conn: sqlite3.Connection, scope: access.Scope) -> list[sqlite3.Row]:
-    in_scope, params = scope.where("p.id")
+def _list_projects(conn: storage.Connection, scope: access.Scope) -> list[storage.Row]:
+    in_scope, params = scope.where("p.id").on(conn)
     return conn.execute(f"{_PROJECT_SELECT} WHERE {in_scope} ORDER BY p.id", params).fetchall()
 
 
-def _project_by_remote(conn: sqlite3.Connection, scope: access.Scope,
-                       canonical: str) -> sqlite3.Row | None:
-    in_scope, params = scope.where("p.id")
+def _project_by_remote(conn: storage.Connection, scope: access.Scope,
+                       canonical: str) -> storage.Row | None:
+    in_scope, params = scope.where("p.id").on(conn)
     return conn.execute(f"{_PROJECT_SELECT} WHERE p.canonical_remote = ? AND {in_scope}",
                         (canonical, *params)).fetchone()
 
 
-def _project_by_path(conn: sqlite3.Connection, scope: access.Scope, user_id: int,
-                     hostname: str, path: str) -> sqlite3.Row | None:
+def _project_by_path(conn: storage.Connection, scope: access.Scope, user_id: int,
+                     hostname: str, path: str) -> storage.Row | None:
     """The project this user registered from that path of that machine."""
-    in_scope, params = scope.where("p.id")
+    in_scope, params = scope.where("p.id").on(conn)
     return conn.execute(
         f"{_PROJECT_SELECT} JOIN project_paths pp ON pp.project_id = p.id "
         f"WHERE pp.user_id = ? AND pp.hostname = ? AND pp.path = ? AND {in_scope}",
         (user_id, hostname, path, *params)).fetchone()
 
 
-def _project_exists(conn: sqlite3.Connection, scope: access.Scope, project_id: int) -> bool:
-    in_scope, params = scope.where("id")
+def _project_exists(conn: storage.Connection, scope: access.Scope, project_id: int) -> bool:
+    in_scope, params = scope.where("id").on(conn)
     return conn.execute(f"SELECT 1 FROM projects WHERE id = ? AND {in_scope}",
                         (project_id, *params)).fetchone() is not None
 
 
-def _projects_of_entries(conn: sqlite3.Connection, scope: access.Scope,
+def _projects_of_entries(conn: storage.Connection, scope: access.Scope,
                          *entry_ids: int) -> dict[int, int]:
     """{entry id: its project id}, without the entries that do not exist in ``scope``."""
-    in_scope, params = scope.where("project_id")
+    in_scope, params = scope.where("project_id").on(conn)
     marks = ", ".join("?" for _ in entry_ids)
     return {row["id"]: row["project_id"] for row in conn.execute(
         f"SELECT id, project_id FROM entries WHERE id IN ({marks}) AND {in_scope}",
@@ -189,7 +192,7 @@ def _entry_action(content_md: str) -> str:
     return access.CURATE if ui_render.is_digest(content_md) else access.WRITE
 
 
-def _conflict(row: sqlite3.Row) -> JSONResponse:
+def _conflict(row: storage.Row) -> JSONResponse:
     """409 `already_registered` body with the project and who registered it, and when."""
     return _err(
         409,
@@ -871,15 +874,18 @@ def create_project(payload: ProjectCreate, request: Request):
                 return _conflict(existing)
             name = payload.name or canonical.rsplit("/", 1)[-1]
             try:
-                cur = conn.execute(
+                pid = storage.insert(
+                    conn,
                     "INSERT INTO projects (canonical_remote, name, created_by, created_at) "
                     "VALUES (?, ?, ?, ?)",
                     (canonical, name, uid, db.iso_now()),
                 )
                 conn.commit()
-            except sqlite3.IntegrityError:
+            except storage.INTEGRITY_ERRORS as exc:
                 # Race: another registration created the same remote between check and insert.
                 conn.rollback()
+                if not storage.is_duplicate(exc, "projects"):
+                    raise
                 existing = _project_by_remote(conn, scope, canonical)
                 if existing is None:
                     raise  # a conflict is told only about a project in scope (D25)
@@ -887,7 +893,7 @@ def create_project(payload: ProjectCreate, request: Request):
             return JSONResponse(
                 status_code=201,
                 # D22: a new project keeps extracts (the column's default).
-                content={"id": cur.lastrowid, "canonical_remote": canonical, "name": name,
+                content={"id": pid, "canonical_remote": canonical, "name": name,
                          "store_extracts": True},
             )
 
@@ -897,21 +903,23 @@ def create_project(payload: ProjectCreate, request: Request):
                 return _conflict(existing)
             name = payload.name or os.path.basename(payload.path.rstrip("/")) or payload.path
             try:
-                cur = conn.execute(
+                pid = storage.insert(
+                    conn,
                     "INSERT INTO projects (canonical_remote, name, created_by, created_at) "
                     "VALUES (NULL, ?, ?, ?)",
                     (name, uid, db.iso_now()),
                 )
-                pid = cur.lastrowid
                 conn.execute(
                     "INSERT INTO project_paths (project_id, user_id, path, hostname, created_at) "
                     "VALUES (?, ?, ?, ?, ?)",
                     (pid, uid, payload.path, payload.hostname, db.iso_now()),
                 )
                 conn.commit()
-            except sqlite3.IntegrityError:
+            except storage.INTEGRITY_ERRORS as exc:
                 # UNIQUE(user_id, hostname, path): the path was already registered (race).
                 conn.rollback()
+                if not storage.is_duplicate(exc, "project_paths"):
+                    raise
                 existing = _project_by_path(conn, scope, uid, payload.hostname, payload.path)
                 if existing is None:
                     raise  # as for a remote
@@ -961,14 +969,19 @@ def create_entry(payload: EntryCreate, request: Request):
         proj = _project_by_remote(conn, scope, canonical)
         if proj is None:
             return _err(404, "project_not_found", f"No project registered for remote '{canonical}'")
-        # D22: a project switched off keeps the entry and drops the extract.
-        store_extract = payload.extract is not None and bool(proj["store_extracts"])
+        storage.begin_write(conn)
         try:
+            # D22: a project switched off keeps the entry and drops the extract. Read under
+            # the write lock: a purge has either committed, or will find this extract.
+            store_extract = payload.extract is not None and bool(conn.execute(
+                "SELECT store_extracts FROM projects WHERE id = ?",
+                (proj["id"],)).fetchone()[0])
             created_at = db.iso_now()
             # A session cannot end after its entry arrives: a client clock that runs
             # ahead is bounded by this one. Both are `iso_now`'s form, so text compares.
             occurred_at = payload.occurred_at and min(payload.occurred_at, created_at)
-            cur = conn.execute(
+            entry_id = storage.insert(
+                conn,
                 "INSERT INTO entries (project_id, user_id, session_id, covered_from, covered_to, "
                 "content_md, content_hash, model, prompt_version, created_at, occurred_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -978,23 +991,23 @@ def create_entry(payload: EntryCreate, request: Request):
                     created_at, occurred_at,
                 ),
             )
+            search.index_entry(conn, entry_id, payload.content_md)
             # Same transaction as the entry: a stored entry always carries exactly the
             # labels it was posted with, or none. The vocabulary was already validated
             # by the model; duplicates in the payload collapse into one row.
             for item_type in sorted(set(item_types or ())):
                 conn.execute(
                     "INSERT INTO entry_item_types (entry_id, item_type) VALUES (?, ?)",
-                    (cur.lastrowid, item_type),
+                    (entry_id, item_type),
                 )
             if entry_items:
-                items.insert(conn, cur.lastrowid, entry_items)
+                items.insert(conn, entry_id, entry_items)
             if store_extract:
-                extracts.insert(conn, cur.lastrowid, payload.extract, created_at)
+                extracts.insert(conn, entry_id, payload.extract, created_at)
             conn.commit()
-        except sqlite3.IntegrityError as exc:
+        except storage.INTEGRITY_ERRORS as exc:
             conn.rollback()
-            if (getattr(exc, "sqlite_errorname", "") != "SQLITE_CONSTRAINT_UNIQUE"
-                    or "content_hash" not in str(exc)):
+            if not storage.is_duplicate(exc, "entries"):
                 # Follow-up F5: a CHECK, FK or any other UNIQUE violation arrives as the
                 # SAME exception class, and answering it `409 duplicate_entry` is read
                 # by the processor as "already stored" — it advances its pointer and
@@ -1003,7 +1016,7 @@ def create_entry(payload: EntryCreate, request: Request):
                 raise
             return _err(409, "duplicate_entry", "An entry with this content_hash already exists")
         return JSONResponse(status_code=201,
-                            content={"id": cur.lastrowid, "extract_stored": store_extract})
+                            content={"id": entry_id, "extract_stored": store_extract})
     finally:
         conn.close()
 
@@ -1074,7 +1087,7 @@ def create_link(payload: LinkCreate, request: Request):
         # IMMEDIATE, so the contradiction check and the insert are ONE atomic step: two
         # machines posting the two opposite kinds concurrently would otherwise both read
         # "no row yet" and both insert.
-        conn.execute("BEGIN IMMEDIATE")
+        storage.begin_write(conn)
         try:
             clash = conn.execute(
                 "SELECT kind FROM entry_links WHERE from_entry = ? AND to_entry = ? "
@@ -1086,16 +1099,17 @@ def create_link(payload: LinkCreate, request: Request):
                 return _err(409, "contradictory_link",
                             "These two entries are already linked with a different "
                             "kind; one pair of entries states one relation")
-            cur = conn.execute(
+            link_id = storage.insert(
+                conn,
                 "INSERT INTO entry_links (from_entry, to_entry, kind, rationale, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (payload.from_entry, payload.to_entry, payload.kind, payload.rationale,
                  db.iso_now()),
             )
             conn.commit()
-        except sqlite3.IntegrityError as exc:
+        except storage.INTEGRITY_ERRORS as exc:
             conn.rollback()
-            if getattr(exc, "sqlite_errorname", "") != "SQLITE_CONSTRAINT_UNIQUE":
+            if not storage.is_duplicate(exc, "entry_links"):
                 # A CHECK or FK violation arrives as the SAME exception class, and
                 # answering 409 for it would be read as "already linked" by every
                 # 409-tolerant caller: `loom curate` would count the link as posted and
@@ -1107,7 +1121,7 @@ def create_link(payload: LinkCreate, request: Request):
             # makes the curator's 409-tolerant posting (and therefore its reruns)
             # idempotent, so it is a normal outcome, not a fault.
             return _err(409, "duplicate_link", "This link already exists")
-        return JSONResponse(status_code=201, content={"id": cur.lastrowid})
+        return JSONResponse(status_code=201, content={"id": link_id})
     finally:
         conn.close()
 
@@ -1202,7 +1216,7 @@ def get_stats(request: Request, since: str | None = None):
         conn.close()
 
 
-def _entry_dict(row: sqlite3.Row, *, ranked: bool = False) -> dict:
+def _entry_dict(row: storage.Row, *, ranked: bool = False) -> dict:
     """The seven frozen entry fields, plus the two ranking fields on a `q=` hit.
 
     `snippet`/`rank` are ADDITIVE and only ever appear on a search response: a client
@@ -1225,7 +1239,7 @@ def _entry_dict(row: sqlite3.Row, *, ranked: bool = False) -> dict:
     return entry
 
 
-def _with_links(conn: sqlite3.Connection, entries: list[dict]) -> list[dict]:
+def _with_links(conn: storage.Connection, entries: list[dict]) -> list[dict]:
     """Adds `links_in`/`links_out`/`status` (t-entry-links) to EVERY entry.
 
     ONE query for the whole page, never one per entry. All three keys are present on
@@ -1253,13 +1267,15 @@ def _with_links(conn: sqlite3.Connection, entries: list[dict]) -> list[dict]:
     return entries
 
 
-def _with_occurred_at(conn: sqlite3.Connection, entries: list[dict]) -> list[dict]:
+def _with_occurred_at(conn: storage.Connection, entries: list[dict]) -> list[dict]:
     """Adds `occurred_at` to the entries whose session time is known, and to no other.
 
     An entry without it (posted before the field, or by a client whose transcript gave no
     time) keeps exactly the keys it always had; `entry.get("occurred_at")` reads both the
     same. One query for the page, for the ranked and the unranked branch alike.
     """
+    if not entries:
+        return entries                  # `IN ()` is an error in PostgreSQL
     marks = ", ".join("?" for _ in entries)
     known = dict(tuple(row) for row in conn.execute(
         f"SELECT id, occurred_at FROM entries WHERE id IN ({marks}) "
@@ -1321,15 +1337,16 @@ def list_items(
     conn = db.connect()
     try:
         scope = access.scope(conn, request, access.READ)
-        if not _project_exists(conn, scope, project_id):
-            return _err(404, "project_not_found", f"No project with id {project_id}")
-        try:
-            found = items.items_for_entries(
-                conn, scope, project_id, ids, item_type=item_type, q=q,
-                any_term=fallback == search.MATCH_ANY_TERM)
-        except search.InvalidQuery:
-            return _err(422, "invalid_query",
-                        "The 'q' parameter is not a valid search expression.")
+        with storage.read_view(conn):
+            if not _project_exists(conn, scope, project_id):
+                return _err(404, "project_not_found", f"No project with id {project_id}")
+            try:
+                found = items.items_for_entries(
+                    conn, scope, project_id, ids, item_type=item_type, q=q,
+                    any_term=fallback == search.MATCH_ANY_TERM)
+            except search.InvalidQuery:
+                return _err(422, "invalid_query",
+                            "The 'q' parameter is not a valid search expression.")
         return {"items": found}
     finally:
         conn.close()
@@ -1360,48 +1377,51 @@ def list_entries(
     conn = db.connect()
     try:
         scope = access.scope(conn, request, access.READ)
-        if not _project_exists(conn, scope, project_id):
-            return _err(404, "project_not_found", f"No project with id {project_id}")
+        # The strict search, its fallback, the links and the times of one answer are of one
+        # committed state. The view ends before the recall event, which is a write.
+        with storage.read_view(conn):
+            if not _project_exists(conn, scope, project_id):
+                return _err(404, "project_not_found", f"No project with id {project_id}")
 
-        if q is not None:
-            # Ranked branch (t-entries-fts). The terms never touch the SQL text: they
-            # are bound to MATCH inside `search_entries`, and a malformed expression is
-            # a 422 — the client's mistake, not a server fault. The body names the code
-            # only: FTS5's own message quotes the query back and would turn this into a
-            # reflection channel.
-            any_term = False
-            try:
-                rows, has_more = search.search_entries(
-                    conn, scope, project_id, q, item_type=item_type, since=since, limit=limit
-                )
-                if (fallback == search.MATCH_ANY_TERM and not has_more
-                        and all(ui_render.is_digest(row["content_md"]) for row in rows)
-                        and search.any_term_expression(q) is not None):
-                    # RT.1.4, asked for: no entry holds every word — a digest that does is
-                    # no answer, since `loom log` only ever shows the latest one — so ask
-                    # for any of them. When that finds nothing, the answer is the query's
-                    # own. `has_more` means more strict hits beyond this page; a client
-                    # topping up its page reaches them, or the end, with a larger limit.
-                    # A digest is what the web UI calls one (`ui_render.is_digest`); the
-                    # client's own test (`curate.is_digest`) agrees on the frontmatter
-                    # okf writes, `type: digest` unquoted.
-                    loose, loose_more = search.search_entries(
-                        conn, scope, project_id, q, item_type=item_type, since=since,
-                        limit=limit, any_term=True)
-                    if loose:
-                        rows, has_more, any_term = loose, loose_more, True
-            except search.InvalidQuery:
-                return _err(422, "invalid_query",
-                            "The 'q' parameter is not a valid search expression.")
-            entries = _with_links(conn, [_entry_dict(r, ranked=True) for r in rows])
-            if any_term:
-                for entry in entries:
-                    entry["match_mode"] = search.MATCH_ANY_TERM
-        else:
-            rows, has_more = search.list_entries(
-                conn, scope, project_id, item_type=item_type, since=since, limit=limit)
-            entries = _with_links(conn, [_entry_dict(r) for r in rows])
-        entries = _with_occurred_at(conn, entries)
+            if q is not None:
+                # Ranked branch (t-entries-fts). The terms never touch the SQL text: they
+                # are bound to MATCH inside `search_entries`, and a malformed expression is
+                # a 422 — the client's mistake, not a server fault. The body names the code
+                # only: FTS5's own message quotes the query back and would turn this into a
+                # reflection channel.
+                any_term = False
+                try:
+                    rows, has_more = search.search_entries(
+                        conn, scope, project_id, q, item_type=item_type, since=since, limit=limit
+                    )
+                    if (fallback == search.MATCH_ANY_TERM and not has_more
+                            and all(ui_render.is_digest(row["content_md"]) for row in rows)
+                            and search.any_term_expression(q) is not None):
+                        # RT.1.4, asked for: no entry holds every word — a digest that does is
+                        # no answer, since `loom log` only ever shows the latest one — so ask
+                        # for any of them. When that finds nothing, the answer is the query's
+                        # own. `has_more` means more strict hits beyond this page; a client
+                        # topping up its page reaches them, or the end, with a larger limit.
+                        # A digest is what the web UI calls one (`ui_render.is_digest`); the
+                        # client's own test (`curate.is_digest`) agrees on the frontmatter
+                        # okf writes, `type: digest` unquoted.
+                        loose, loose_more = search.search_entries(
+                            conn, scope, project_id, q, item_type=item_type, since=since,
+                            limit=limit, any_term=True)
+                        if loose:
+                            rows, has_more, any_term = loose, loose_more, True
+                except search.InvalidQuery:
+                    return _err(422, "invalid_query",
+                                "The 'q' parameter is not a valid search expression.")
+                entries = _with_links(conn, [_entry_dict(r, ranked=True) for r in rows])
+                if any_term:
+                    for entry in entries:
+                        entry["match_mode"] = search.MATCH_ANY_TERM
+            else:
+                rows, has_more = search.list_entries(
+                    conn, scope, project_id, item_type=item_type, since=since, limit=limit)
+                entries = _with_links(conn, [_entry_dict(r) for r in rows])
+            entries = _with_occurred_at(conn, entries)
 
         # Recall telemetry (owner decision of 2026-09-22, issues #14/#15): one row per
         # ANSWERED read that declared its source. Only reached after the 404/422 exits

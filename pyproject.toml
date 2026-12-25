@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 dependencies = []
 
 [project.optional-dependencies]
-server = ["fastapi", "uvicorn", "jinja2", "markdown-it-py"]
+server = ["fastapi", "uvicorn", "jinja2", "markdown-it-py", "psycopg[binary]>=3.2,<4"]
 client = ["requests"]
 dev = ["pytest", "pytest-httpserver", "httpx"]
 

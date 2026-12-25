@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+
+from server import storage
 
 RETENTION_ENV = "LOOM_AUTH_EVENTS_RETENTION_DAYS"
 DEFAULT_RETENTION_DAYS = 180
@@ -53,20 +56,20 @@ def _iso(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _write(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+def _write(conn: storage.Connection, write: Callable[[], int]) -> int:
     """Run one write in the caller's transaction, or in one of its own that it commits."""
     outermost = not conn.in_transaction
     if outermost:
-        conn.execute("BEGIN IMMEDIATE")
+        storage.begin_write(conn)
     try:
-        cur = conn.execute(sql, params)
+        result = write()
     except BaseException:
         if outermost:
             conn.rollback()
         raise
     if outermost:
         conn.commit()
-    return cur
+    return result
 
 
 def ensure_auth_events_schema(conn: sqlite3.Connection) -> None:
@@ -92,7 +95,7 @@ def ensure_auth_events_schema(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
-def record(conn: sqlite3.Connection, *, actor_user_id: int | None, event: str,
+def record(conn: storage.Connection, *, actor_user_id: int | None, event: str,
            target_type: str, target_id: int, client_ip: str | None = None) -> int:
     """Insert one event row; returns its id.
 
@@ -103,13 +106,13 @@ def record(conn: sqlite3.Connection, *, actor_user_id: int | None, event: str,
     """
     if EVENTS.get(event) != target_type:
         raise ValueError(f"not an auth event: {event!r} on {target_type!r}")
-    return _write(
+    return _write(conn, lambda: storage.insert(
         conn,
         "INSERT INTO auth_events (ts, actor_user_id, event, target_type, target_id, client_ip) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         (_iso(datetime.now(timezone.utc)), actor_user_id, event, target_type, target_id,
          client_ip),
-    ).lastrowid
+    ))
 
 
 def retention_days() -> int:
@@ -124,7 +127,7 @@ def retention_days() -> int:
     return value if value > 0 else DEFAULT_RETENTION_DAYS
 
 
-def prune(conn: sqlite3.Connection, now: datetime | None = None) -> int:
+def prune(conn: storage.Connection, now: datetime | None = None) -> int:
     """Delete the rows older than the retention; returns how many.
 
     A retention too large to be a date is read as the default (§6.4). The cutoff's year
@@ -137,10 +140,11 @@ def prune(conn: sqlite3.Connection, now: datetime | None = None) -> int:
     except OverflowError:
         cutoff = now - timedelta(days=DEFAULT_RETENTION_DAYS)
     cutoff = f"{cutoff.year:04d}{cutoff.strftime('-%m-%dT%H:%M:%SZ')}"
-    return _write(conn, "DELETE FROM auth_events WHERE ts < ?", (cutoff,)).rowcount
+    return _write(conn, lambda: conn.execute(
+        "DELETE FROM auth_events WHERE ts < ?", (cutoff,)).rowcount)
 
 
-def about_user(conn: sqlite3.Connection, user_id: int, limit: int = 20) -> list[dict]:
+def about_user(conn: storage.Connection, user_id: int, limit: int = 20) -> list[dict]:
     """The ``limit`` newest events about ``user_id`` (``GET /api/me``, DESIGN §6.4).
 
     "About" means aimed at the user, or at any of their device tokens (every chain,

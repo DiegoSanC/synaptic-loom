@@ -21,9 +21,9 @@ kill_timeout = "30s"
 [build]
 
 [env]
-  # Must match [mounts].destination below and the image's own ENV default — one decision
-  # written in three files, and `server/db.py` silently falls back to ./loom.db on the
-  # ephemeral disk if they ever disagree.
+  # This is what makes the app use SQLite: the image has no default, and without this line
+  # the entrypoint refuses to start (docs/DATABASE.md). It must be a file inside
+  # [mounts].destination below; anywhere else is the Machine's ephemeral disk.
   LOOM_DB = "/data/loom.db"
   # The client address that keys the rate limits and the audit line (D17). Behind the Fly
   # proxy the TCP peer is the proxy, so the image's `peer` default would put every client

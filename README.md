@@ -47,7 +47,7 @@ it on the web.
 | **Onboarding without shared secrets** | Single-use invitation links; each machine mints its own device token, which renews itself. Add another machine of yours with a setup code from the web. |
 | **Revocation that holds** | *Retire* a replaced machine, or *Revoke* a lost one together with every machine added from it. |
 | **Feedback and curation** | Mark entries as useful, not applicable or stale (`/loom-feedback`); `loom curate` links superseded decisions. |
-| **One small server** | FastAPI + SQLite, one process, one volume. Deploy guides for Fly.io and for any Linux host with Docker Compose + Caddy, including backups pulled off the host and a restore drill. |
+| **One small server** | FastAPI, one process, on the PostgreSQL you already run (the default) or on SQLite in one file. A Compose example for PostgreSQL; on SQLite, deploy guides for Fly.io and for any Linux host with Docker Compose + Caddy. Backup and restore procedures for both. |
 
 ## Status
 
@@ -74,8 +74,10 @@ The server, its API, the web UI and the logbook format are agent-agnostic.
 - **Use it on your machine:** [User guide](docs/USER-GUIDE.md). You need an invitation
   link from whoever runs your team's server, `git`, `jq`, Python 3.12+ and the Claude Code
   CLI; the installer fetches a pinned gitleaks for you.
-- **Run the server for your team:** [Server guide](docs/SERVER-GUIDE.md): Fly.io (Part 1)
-  or one Linux host with Docker Compose + Caddy (Part 2). Then
+- **Run the server for your team:** on PostgreSQL, the default: the
+  [database guide](docs/DATABASE.md) takes you from your database's URL to a running
+  server. On SQLite: the [server guide](docs/SERVER-GUIDE.md), on Fly.io (Part 1) or one
+  Linux host with Docker Compose + Caddy (Part 2). Then
   `python -m server.admin invite --email you@example.com --name you` and
   `python -m server.admin promote --email you@example.com` make you the first admin.
 - **Operate it:** [Runbook](docs/RUNBOOK.md): upgrades, backups, revocation, diagnostics.
@@ -83,7 +85,7 @@ The server, its API, the web UI and the logbook format are agent-agnostic.
 ## Repository layout
 
 ```
-server/            # FastAPI API, web UI (/ui), SQLite schema and migrations, admin CLI
+server/            # FastAPI API, web UI (/ui), database schema and migrations, admin CLI
   admin.py         # adduser, invite, promote, demote, deactivate, listusers,
                    # listdevices, revokedevice, revoke-orphans
 client/
@@ -95,8 +97,9 @@ client/
 prompts/           # versioned summarizer prompts
 contract/          # verified facts about the Claude Code CLI and transcript format,
                    # and the project-attribution rule (ATTRIBUTION.md)
-deploy/compose/    # Docker Compose + Caddy deployment, backups and restore.sh
-fly.toml           # Fly.io deployment
+deploy/compose/    # Docker Compose: compose.postgresql.yml (your PostgreSQL), and
+                   # docker-compose.yml (SQLite, with Caddy, backups and restore.sh)
+fly.toml           # Fly.io deployment (SQLite)
 test/waves/        # frozen goal tests that drive the real boundary (Docker, real image)
 docs/              # user, server and operations guides; the README diagram
 ```

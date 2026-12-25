@@ -1,4 +1,5 @@
-# Synaptic Loom pilot API — the image Fly.io runs (issue #2).
+# Synaptic Loom server — the one image every deployment runs: PostgreSQL or SQLite, on
+# Fly.io (issue #2), Docker Compose or any other container host.
 #
 # Both stages pin the SAME digest, deliberately. A floating `:3.12-slim` tag would make
 # AC1's "builds reproducibly" untrue on the day Debian rebuilds the image, and a
@@ -6,7 +7,7 @@
 # libpython than the one that ends up importing it.
 #
 # python:3.12-slim is Debian bookworm, whose libsqlite3 ships ENABLE_FTS5. That is not a
-# nicety: `server/search.py:_require_fts5` ABORTS startup when the module is missing, so a
+# nicety: on SQLite `server/search.py:_require_fts5` ABORTS startup without the module, so a
 # base image without FTS5 is a crash-loop rather than a degraded search — and under
 # `auto_start_machines` a crash-loop burns compute against a small fixed budget while serving
 # nothing. Alpine/musl is rejected for wheel and runtime friction, distroless for having no
@@ -64,13 +65,12 @@ COPY --from=builder --chown=app:app /app/.venv /app/.venv
 COPY --chown=app:app server/ /app/server/
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-# LOOM_DB must agree with fly.toml's [env] and [mounts].destination. `server/db.py` falls
-# back to a CWD-relative ./loom.db when it is unset, and that fallback is the most
-# convincing failure in this whole change: the app boots, answers health, and an entry even
-# "survives" a restart — on the container's ephemeral disk, having never touched the
-# volume. Setting it in the image means a plain `docker run` cannot reach that state either.
+# No database setting here, deliberately. The operator names one at run time:
+# LOOM_DATABASE_URL (PostgreSQL, a secret: never an ENV, ARG or file of this image) or
+# LOOM_DB (a SQLite file on a volume, as fly.toml and deploy/compose/docker-compose.yml set
+# it). With neither, the entrypoint exits 78 instead of letting the server open a file on
+# the container's own disk, which would boot, answer health and lose every entry.
 ENV PATH="/app/.venv/bin:$PATH" \
-    LOOM_DB=/data/loom.db \
     PYTHONUNBUFFERED=1
 
 EXPOSE 8080
@@ -88,8 +88,8 @@ ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 # exit and return — and 25s is already generous for a JSON API with no long-lived
 # connections. Wave m asserts the headroom, not just the ordering.
 #
-# One worker: SQLite with WAL allows concurrent readers and a single writer, and three
-# engineers on one 256MB Machine have no use for more.
+# One worker, on either database: the rate limits live in the process (DESIGN.md §6.2), and
+# a small team on one 256MB Machine has no use for more.
 CMD ["python", "-m", "uvicorn", "server.app:app", \
      "--host", "0.0.0.0", "--port", "8080", \
      "--workers", "1", "--timeout-graceful-shutdown", "25"]

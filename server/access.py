@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 from starlette.requests import Request
+
+from server import storage
 
 SEE = "see"                    # the project exists: listing, lookup, a registration conflict
 READ = "read"                  # entries, items, links, feedback, totals
@@ -29,6 +30,17 @@ ACTIONS = frozenset({SEE, READ, READ_EXTRACT, WRITE, CURATE})
 
 # `where` puts its column in the SQL text, so it takes a column name and nothing else.
 _COLUMN_RE = re.compile(r"[a-z_]+(\.[a-z_]+)?")
+
+
+class Where(tuple):
+    """An SQL condition and its parameters, in SQLite's text; :meth:`on` gives the text of
+    a connection's database. PostgreSQL refuses SQLite's as a type error, so a query that
+    forgets ``on`` fails there and cannot widen a scope."""
+
+    postgresql: tuple[str, tuple]
+
+    def on(self, conn: storage.Connection) -> tuple[str, tuple]:
+        return self.postgresql if storage.is_postgres(conn) else self
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +63,7 @@ class Scope:
         """Is the project in scope? It says nothing about whether the project exists."""
         return self.everything or project_id in self.project_ids
 
-    def where(self, column: str) -> tuple[str, tuple]:
+    def where(self, column: str) -> Where:
         """An SQL condition that ``column``, a project id, is in scope; its parameters.
 
         ``column`` is a literal of the calling module, never input. One parameter carries
@@ -59,10 +71,15 @@ class Scope:
         """
         if not _COLUMN_RE.fullmatch(column):
             raise ValueError(f"not a column name: {column!r}")
+        ids = sorted(self.project_ids)
         if self.everything:
-            return "1", ()
-        return (f"{column} IN (SELECT value FROM json_each(?))",
-                (json.dumps(sorted(self.project_ids)),))
+            condition = Where(("1", ()))
+            condition.postgresql = ("TRUE", ())
+        else:
+            condition = Where((f"{column} IN (SELECT value FROM json_each(?))",
+                               (json.dumps(ids),)))
+            condition.postgresql = (f"{column} = ANY(CAST(? AS BIGINT[]))", (ids,))
+        return condition
 
 
 EVERYTHING = Scope(True, frozenset())
@@ -73,7 +90,7 @@ def only(project_ids: Iterable[int]) -> Scope:
     return Scope(False, frozenset(project_ids))
 
 
-def scope(conn: sqlite3.Connection, request: Request, action: str) -> Scope:
+def scope(conn: storage.Connection, request: Request, action: str) -> Scope:
     """The projects the signed-in user of ``request`` may do ``action`` on: all of them.
 
     A request that passed no authentication gate has no user and gets no scope.

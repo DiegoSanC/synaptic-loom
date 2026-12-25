@@ -20,6 +20,7 @@ import logging
 import sqlite3
 
 from server import db as _db
+from server import storage
 
 log = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ def ensure_recall_schema(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
-def record(conn: sqlite3.Connection, source: str | None, *, user_id: int,
+def record(conn: storage.Connection, source: str | None, *, user_id: int,
            project_id: int, query: str | None, result_count: int) -> bool:
     """One row for an ANSWERED read, when the request declared a known source.
 
@@ -87,7 +88,7 @@ def record(conn: sqlite3.Connection, source: str | None, *, user_id: int,
             (user_id, project_id, source, query, result_count, _db.iso_now()),
         )
         conn.commit()
-    except sqlite3.Error as exc:
+    except storage.ERRORS as exc:
         conn.rollback()
         log.warning("recall_events write failed (read still served): %s", exc)
         return False

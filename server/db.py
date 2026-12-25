@@ -1,7 +1,8 @@
-"""sqlite3 connection (stdlib, no ORM) and idempotent application of schema.sql.
+"""Connections (stdlib sqlite3 or psycopg, no ORM) and the idempotent schema of each.
 
-- DB path from the `LOOM_DB` environment variable (default `./loom.db`) — the same
-  variable app.py and admin.py use.
+- Which database: `storage.settings`, the same for app.py and admin.py. An explicit path is
+  always that SQLite file.
+- PostgreSQL: `pg_schema.ensure`. Everything below is about SQLite.
 - WAL + foreign_keys ON + busy_timeout on every connection (safe concurrent writes).
 - The schema is applied only if it does not exist yet (schema.sql uses CREATE TABLE
   without IF NOT EXISTS; we honour that and do not rewrite it — DESIGN.md §6.1).
@@ -24,24 +25,26 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from server import auth, auth_events, extracts, feedback, items, links, recall, search, ui_auth
+from server import (auth, auth_events, extracts, feedback, items, links, pg_schema, recall,
+                    search, storage, ui_auth)
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-_BUSY_TIMEOUT_MS = 5000
+_BUSY_TIMEOUT_MS = storage.WRITE_WAIT_MS
 
 
-def db_path() -> str:
-    """Path of the SQLite file (env `LOOM_DB`, default `./loom.db`)."""
-    return os.environ.get("LOOM_DB", "./loom.db")
+def connect(path: str | os.PathLike | None = None) -> storage.Connection:
+    """Open a connection to the SQLite file ``path``, else to the configured database.
 
-
-def connect(path: str | None = None) -> sqlite3.Connection:
-    """Open a connection with WAL, foreign_keys ON and busy_timeout.
-
-    One connection per operation/request: WAL allows concurrent readers + a single
-    writer, and busy_timeout absorbs write contention without corrupting or raising.
+    One connection per operation/request. SQLite gets WAL, foreign_keys ON and
+    busy_timeout: WAL allows concurrent readers + a single writer, and busy_timeout absorbs
+    write contention without corrupting or raising.
     """
-    conn = sqlite3.connect(path or db_path(), timeout=_BUSY_TIMEOUT_MS / 1000)
+    if path and storage.holds_url(os.fsdecode(path)):
+        raise ValueError("a path names a SQLite file, and this one is a URL")
+    chosen = storage.SQLite(os.fsdecode(path)) if path else storage.settings(os.environ)
+    if isinstance(chosen, storage.PostgreSQL):
+        return storage.open_postgres(chosen)
+    conn = sqlite3.connect(chosen.path, timeout=_BUSY_TIMEOUT_MS / 1000)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -103,7 +106,7 @@ def ensure_entry_columns(conn: sqlite3.Connection) -> None:
     ensure_column(conn, "entries", "occurred_at", "TEXT")
 
 
-def init_db(path: str | None = None) -> sqlite3.Connection:
+def init_db(path: str | os.PathLike | None = None) -> storage.Connection:
     """Connect and ensure the schema. Returns the connection (the caller closes it).
 
     The additive Block-T DDL runs on every call (it is idempotent): a database created
@@ -111,6 +114,13 @@ def init_db(path: str | None = None) -> sqlite3.Connection:
     `entry_links` here, which is why `schema.sql` never had to change.
     """
     conn = connect(path)
+    if storage.is_postgres(conn):
+        try:
+            pg_schema.ensure(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
     apply_schema(conn)
     ensure_entry_columns(conn)
     search.ensure_search_schema(conn)
@@ -125,7 +135,7 @@ def init_db(path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
-# SQLite's INTEGER is a signed 64-bit value, so no row id is larger.
+# SQLite's INTEGER and PostgreSQL's BIGINT are signed 64-bit values: no row id is larger.
 MAX_ROW_ID = 2**63 - 1
 
 

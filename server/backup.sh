@@ -27,13 +27,39 @@
 # - Retention keeps the newest $LOOM_BACKUP_KEEP files with the name this script gives;
 #   nothing else in the directory is ever deleted.
 #
+# It backs up SQLite only (DESIGN.md §6.5, D28). With LOOM_DATABASE_URL, or any
+# LOOM_DB_BACKEND but `sqlite`, every mode refuses before it does anything, so an old SQLite
+# file is never copied as if it were the live data: docs/POSTGRES-BACKUP.md.
+#
 # Environment (the defaults are the retired loopback host's, RUNBOOK §3b; the Compose
 # service sets all four):
-#   LOOM_DB           source database        (default ~/.loom-server/loom.db)
+#   LOOM_DB           source database file   (default ~/.loom-server/loom.db)
 #   LOOM_BACKUP_DIR   destination directory  (default ~/.loom-server/backups)
 #   LOOM_BACKUP_KEEP  backups to keep        (default 56)
 #   LOOM_SERVER_PY    a Python 3 interpreter (default <repo>/.venv/bin/python)
 set -euo pipefail
+
+# First of all, and without ever printing a value: a URL can hold a password. A setting that
+# is set but blank is refused too, not taken as unset.
+# Compare a value with `case` only: under `set -x`, `[` and `[[` write it to the trace.
+# `case` obeys an inherited `nocasematch`, and the backend name is exact, so turn that off.
+shopt -u nocasematch
+refuse() {
+  echo "backup.sh: $1" >&2
+  exit 1
+}
+[ -z "${LOOM_DATABASE_URL+set}" ] ||
+  refuse "LOOM_DATABASE_URL is set, and this script backs up SQLite only; see docs/POSTGRES-BACKUP.md"
+case "${LOOM_DB_BACKEND-sqlite}" in
+  sqlite) ;;
+  *) refuse "LOOM_DB_BACKEND is not exactly 'sqlite', and this script backs up SQLite only; see docs/POSTGRES-BACKUP.md" ;;
+esac
+case "${LOOM_DB-unset}" in
+  *://*) refuse "LOOM_DB is a URL, and it must be the path of a SQLite file; see docs/DATABASE.md" ;;
+  *[![:space:]]*) ;;
+  *) refuse "LOOM_DB is set but blank, and it must be the path of a SQLite file; see docs/DATABASE.md" ;;
+esac
+
 umask 077
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

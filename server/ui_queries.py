@@ -16,11 +16,10 @@ Nothing here writes, and nothing here calls ``recall.record``: browsing is not a
 from __future__ import annotations
 
 import re
-import sqlite3
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from server import access, feedback, items, links, ui_render
+from server import access, feedback, items, links, storage, ui_render
 
 TYPE_ORDER = ("decision", "task", "method", "fact")   # the `current` tab's groups
 TYPE_HEADINGS = {"decision": "Decisions", "task": "Tasks", "method": "Methods",
@@ -41,8 +40,8 @@ def _day(stamp: str | None) -> str:
 # --------------------------------------------------------------------------- #
 # Loading one project                                                          #
 # --------------------------------------------------------------------------- #
-def project(conn: sqlite3.Connection, scope: access.Scope, project_id: int) -> dict | None:
-    in_scope, params = scope.where("p.id")
+def project(conn: storage.Connection, scope: access.Scope, project_id: int) -> dict | None:
+    in_scope, params = scope.where("p.id").on(conn)
     row = conn.execute(
         "SELECT p.id, p.name, p.canonical_remote, p.created_at, u.name AS created_by "
         "FROM projects p LEFT JOIN users u ON u.id = p.created_by "
@@ -50,9 +49,9 @@ def project(conn: sqlite3.Connection, scope: access.Scope, project_id: int) -> d
     return dict(row) if row is not None else None
 
 
-def _entries(conn: sqlite3.Connection, scope: access.Scope, project_id: int) -> list[dict]:
+def _entries(conn: storage.Connection, scope: access.Scope, project_id: int) -> list[dict]:
     """Every entry of the project, newest first, with its served status and title."""
-    in_scope, params = scope.where("e.project_id")
+    in_scope, params = scope.where("e.project_id").on(conn)
     rows = conn.execute(
         "SELECT e.id, e.session_id, e.created_at, e.covered_from, e.covered_to, "
         "e.content_md, e.model, e.prompt_version, u.name AS author "
@@ -72,7 +71,7 @@ def _entries(conn: sqlite3.Connection, scope: access.Scope, project_id: int) -> 
     return entries
 
 
-def _items(conn: sqlite3.Connection, scope: access.Scope, project_id: int,
+def _items(conn: storage.Connection, scope: access.Scope, project_id: int,
            entry_ids: list[int], *, item_type: str | None = None,
            q: str | None = None) -> list[dict]:
     """``items.items_for_entries`` in chunks of the ids it accepts; adds ``id``."""
@@ -86,10 +85,10 @@ def _items(conn: sqlite3.Connection, scope: access.Scope, project_id: int,
     return found
 
 
-def _feedback(conn: sqlite3.Connection, scope: access.Scope,
+def _feedback(conn: storage.Connection, scope: access.Scope,
               project_id: int) -> dict[str, list[dict]]:
     """``{item public id: [feedback rows, oldest first]}``, each row NAMED (decision 4)."""
-    in_scope, params = scope.where("f.project_id")
+    in_scope, params = scope.where("f.project_id").on(conn)
     rows = conn.execute(
         "SELECT i.entry_id, i.ordinal, f.verdict, f.note, f.created_at, u.name AS who "
         "FROM recall_feedback f JOIN entry_items i ON i.id = f.item_id "
@@ -124,7 +123,7 @@ def _feedback_counts(rows: list[dict]) -> list[tuple[str, int]]:
 # --------------------------------------------------------------------------- #
 # A — the projects overview                                                    #
 # --------------------------------------------------------------------------- #
-def _summary(conn: sqlite3.Connection, scope: access.Scope, proj: dict,
+def _summary(conn: storage.Connection, scope: access.Scope, proj: dict,
              month_ago: str) -> dict:
     entries = [entry for entry in _entries(conn, scope, proj["id"]) if not entry["digest"]]
     found = _items(conn, scope, proj["id"], [entry["id"] for entry in entries])
@@ -145,10 +144,10 @@ def _summary(conn: sqlite3.Connection, scope: access.Scope, proj: dict,
     }
 
 
-def overview(conn: sqlite3.Connection, scope: access.Scope) -> list[dict]:
+def overview(conn: storage.Connection, scope: access.Scope) -> list[dict]:
     """One summary per project, the most recently captured first."""
     month_ago = _iso(datetime.now(timezone.utc) - timedelta(days=30))
-    in_scope, params = scope.where("id")
+    in_scope, params = scope.where("id").on(conn)
     rows = conn.execute(f"SELECT id FROM projects WHERE {in_scope} ORDER BY id",
                         params).fetchall()
     summaries = [_summary(conn, scope, project(conn, scope, row["id"]), month_ago)
@@ -158,7 +157,7 @@ def overview(conn: sqlite3.Connection, scope: access.Scope) -> list[dict]:
         s["last_capture"]["id"] if s["last_capture"] else 0), reverse=True)
 
 
-def pulse(conn: sqlite3.Connection, scope: access.Scope) -> dict:
+def pulse(conn: storage.Connection, scope: access.Scope) -> dict:
     """The team totals of the last seven days (``feedback.stats``: names nobody)."""
     return feedback.stats(conn, scope,
                           _iso(datetime.now(timezone.utc) - timedelta(days=7)))
@@ -182,7 +181,7 @@ def _digest_panel(entries: list[dict]) -> dict | None:
     }
 
 
-def current_view(conn: sqlite3.Connection, scope: access.Scope, project_id: int, *,
+def current_view(conn: storage.Connection, scope: access.Scope, project_id: int, *,
                  item_type: str | None, author: str | None, q: str | None,
                  show_replaced: bool) -> dict:
     """The logbook as of now: current items by type; replaced ones only on request.
@@ -221,7 +220,7 @@ def current_view(conn: sqlite3.Connection, scope: access.Scope, project_id: int,
     }
 
 
-def timeline(conn: sqlite3.Connection, scope: access.Scope, project_id: int, *,
+def timeline(conn: storage.Connection, scope: access.Scope, project_id: int, *,
              author: str | None, since: str | None, before: int | None) -> dict:
     """Every entry, digests included, newest first, ``TIMELINE_PAGE`` at a time."""
     entries = _entries(conn, scope, project_id)
@@ -245,7 +244,7 @@ def timeline(conn: sqlite3.Connection, scope: access.Scope, project_id: int, *,
             "authors": sorted({entry["author"] for entry in entries if entry["author"]})}
 
 
-def curation(conn: sqlite3.Connection, scope: access.Scope, project_id: int) -> dict:
+def curation(conn: storage.Connection, scope: access.Scope, project_id: int) -> dict:
     """The curator's inbox: signals (named), uncurated whole entries, link history."""
     entries = _entries(conn, scope, project_id)
     sessions = [entry for entry in entries if not entry["digest"]]
@@ -280,8 +279,8 @@ LINEAGE_MAX_LINKS = 50
 USAGE_WINDOWS = {"7d": 7, "30d": 30, "all": None}
 
 
-def _project_of(conn: sqlite3.Connection, scope: access.Scope, entry_id: int) -> int | None:
-    in_scope, params = scope.where("project_id")
+def _project_of(conn: storage.Connection, scope: access.Scope, entry_id: int) -> int | None:
+    in_scope, params = scope.where("project_id").on(conn)
     row = conn.execute(f"SELECT project_id FROM entries WHERE id = ? AND {in_scope}",
                        (entry_id, *params)).fetchone()
     return row[0] if row is not None else None
@@ -330,7 +329,7 @@ def _all_links(item: dict) -> list[dict]:
     return sorted(rows, key=lambda row: row["id"], reverse=True)
 
 
-def item_detail(conn: sqlite3.Connection, scope: access.Scope, entry_id: int,
+def item_detail(conn: storage.Connection, scope: access.Scope, entry_id: int,
                 ordinal: int) -> dict | None:
     project_id = _project_of(conn, scope, entry_id)
     if project_id is None:
@@ -346,7 +345,7 @@ def item_detail(conn: sqlite3.Connection, scope: access.Scope, entry_id: int,
             "feedback": _feedback(conn, scope, project_id).get(item["id"], [])}
 
 
-def entry_detail(conn: sqlite3.Connection, scope: access.Scope, entry_id: int) -> dict | None:
+def entry_detail(conn: storage.Connection, scope: access.Scope, entry_id: int) -> dict | None:
     project_id = _project_of(conn, scope, entry_id)
     if project_id is None:
         return None
@@ -368,7 +367,7 @@ def entry_detail(conn: sqlite3.Connection, scope: access.Scope, entry_id: int) -
                                for link in entry["links_out"]])}
 
 
-def usage(conn: sqlite3.Connection, scope: access.Scope, window: str) -> dict:
+def usage(conn: storage.Connection, scope: access.Scope, window: str) -> dict:
     """``feedback.stats`` over one of ``USAGE_WINDOWS`` — team totals, names nobody."""
     days = USAGE_WINDOWS[window]
     floor = None if days is None else _iso(datetime.now(timezone.utc) - timedelta(days=days))

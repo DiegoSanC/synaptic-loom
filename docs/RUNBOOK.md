@@ -126,7 +126,7 @@ separate database.
 ```bash
 docker build -t loom-server .
 mkdir -p /tmp/loom-vol                     # stands in for the Fly volume
-docker run --rm -p 127.0.0.1:8080:8080 -v /tmp/loom-vol:/data loom-server
+docker run --rm -p 127.0.0.1:8080:8080 -e LOOM_DB=/data/loom.db -v /tmp/loom-vol:/data loom-server
 curl -sf http://127.0.0.1:8080/api/health  # -> {"status":"ok","version":"0.1.0"}
 ```
 
@@ -142,8 +142,8 @@ Things worth knowing before changing any of it:
 
 | Thing | Why it is the way it is |
 |---|---|
-| `LOOM_DB=/data/loom.db` | Set in the image AND in `fly.toml`. Unset, `server/db.py` falls back to `./loom.db` — which boots, answers health and even survives a restart, on a disk that dies with the container. |
-| The entrypoint runs as root, briefly | Fly attaches the volume at runtime as `root:root`, so `COPY --chown` cannot help. It `chown -R`s `/data` and then `exec`s as `app`. |
+| `LOOM_DB=/data/loom.db` | Set in `fly.toml`, and on the command line above. The image names no database: with neither `LOOM_DB` (SQLite) nor `LOOM_DATABASE_URL` (PostgreSQL) the entrypoint exits 78, because a server on a file nobody chose boots, answers health and loses every entry with the container. `docs/DATABASE.md` §1 has every case. |
+| The entrypoint runs as root, briefly | Fly attaches the volume at runtime as `root:root`, so `COPY --chown` cannot help. It `chown -R`s `/data` and then `exec`s as `app`. With PostgreSQL it does not touch `/data`. |
 | The `CMD` is in exec form | So uvicorn is PID 1 and gets SIGTERM directly. In shell form `/bin/sh -c` swallows it and the process is hard-killed on every idle stop. |
 | `fly.toml`'s `kill_timeout` | Must stay `>=` uvicorn's `--timeout-graceful-shutdown`, or Fly kills it mid-shutdown. |
 | The image has no client | `server/` imports nothing from `loom`, so the image carries the dependencies and `server/` and nothing else — not `client/`, not the test suites. |
@@ -166,7 +166,7 @@ be served again. See "Migration from the phase-1 server" below.
 | Machine | `shared-cpu-1x` · 256MB · `cdg` — exactly one (AC4) |
 | Volume | `loom_data` · 1GB · `cdg` · encrypted · daily snapshots, **retention 14 days** (§3 — the backup) |
 | IPs | v4 **shared** (a dedicated v4 is $2/mo) · one v6 |
-| DB path | `/data/loom.db` (`LOOM_DB`, image ENV + `fly.toml [env]`) |
+| DB path | `/data/loom.db` (`LOOM_DB`, `fly.toml [env]` alone: the image has no default) |
 | Image | whatever the last `fly deploy` built. History: `fly releases --image -a <app>` |
 
 Commands below write `<machine-id>` and `<volume-id>`; read the current ones with
@@ -779,7 +779,12 @@ grep -P '\tplugin_(done|failed)\t' ~/.loom/log/processor.log | tail
 
 Two topologies, two mechanisms. **3a** is the hosted deployment on Fly.io and becomes the
 only one that matters once the migration in §2 is done. **3b** is the phase-1 localhost
-server and is retired with it (#17).
+server and is retired with it (#17). Both are for SQLite; on PostgreSQL the procedure is
+`docs/POSTGRES-BACKUP.md`.
+
+**If you move off SQLite, retire its backup schedule too.** A schedule that stays keeps
+copying the old database and keeps reporting success, while nothing backs up the new one. The
+steps are in `docs/DATABASE.md` §4.
 
 ### 3a. Fly.io — volume snapshots (DESIGN.md D8)
 

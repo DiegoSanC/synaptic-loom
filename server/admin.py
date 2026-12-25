@@ -1,7 +1,8 @@
 """Server administration CLI: users, invitations and device tokens.
 
-Runs as `python -m server.admin <subcommand>`. The DB path comes from the `LOOM_DB`
-environment variable (default `./loom.db`) — the same one app.py uses.
+Runs as `python -m server.admin <subcommand>`, on the database the environment selects
+(`LOOM_DATABASE_URL`, or `LOOM_DB` for a SQLite file; `server/storage.py`) — the same one
+app.py uses.
 
     python -m server.admin invite --email dev2@example.test --name dev2 [--ttl 24h] [--public-url URL]
     python -m server.admin listdevices [--email dev2@example.test]
@@ -30,14 +31,14 @@ server without an active admin once it has one.
 entries are stored without their redacted extract; ``--purge`` also deletes the extracts
 already stored for it and rewrites the database file (``extracts.rewrite_database``), so
 that neither the file nor its WAL keeps their bytes. It exits 1 when the rewrite could not
-finish; running it again completes it.
+finish; running it again completes it. On PostgreSQL it rewrites the table of the extracts
+(``extracts.rewrite_table``), with the same exit codes.
 """
 import argparse
 import secrets
-import sqlite3
 import sys
 
-from server import auth, db, extracts, public_url
+from server import auth, db, extracts, public_url, storage
 from server.normalize import normalize
 
 
@@ -46,15 +47,18 @@ def _adduser(args: argparse.Namespace) -> int:
     try:
         token = secrets.token_urlsafe(32)  # 32 bytes of entropy, url-safe
         try:
-            cur = conn.execute(
+            user_id = storage.insert(
+                conn,
                 "INSERT INTO users (name, email, token_hash, active, created_at) VALUES (?, ?, ?, 1, ?)",
                 (args.name, args.email, db.hash_token(token), db.iso_now()),
             )
             conn.commit()
-        except sqlite3.IntegrityError:
+        except storage.INTEGRITY_ERRORS as exc:
+            if not storage.is_duplicate(exc, "users"):
+                raise
             print(f"error: a user with email {args.email!r} already exists", file=sys.stderr)
             return 1
-        print(f"User created: id={cur.lastrowid} name={args.name} email={args.email}")
+        print(f"User created: id={user_id} name={args.name} email={args.email}")
         print()
         print("  TOKEN (shown ONLY ONCE — save it now, it cannot be recovered):")
         print(f"    {token}")
@@ -245,6 +249,18 @@ def _extracts(args: argparse.Namespace) -> int:
         if purged is None:
             return 0
         print(f"Deleted {purged} stored extract(s).")
+        if storage.is_postgres(conn):
+            unfinished = extracts.rewrite_table(conn)
+            if unfinished:
+                print(f"error: the table of the extracts was not rewritten: {unfinished}. Its "
+                      "files may still hold the deleted extracts' bytes. When no backup or "
+                      "other long transaction is open, run the same command again.",
+                      file=sys.stderr)
+                return 1
+            print("Rewrote their table: its files no longer hold their bytes. PostgreSQL's "
+                  "write-ahead log, its archive, replicas and earlier backups keep them until "
+                  "their own retention removes them.")
+            return 0
         if not extracts.rewrite_database(conn):
             print("error: the database file could not be rewritten while another connection "
                   "was reading it, so it may still hold the deleted extracts' bytes. "
@@ -259,7 +275,8 @@ def _extracts(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m server.admin",
-        description="Synaptic Loom user administration (DB at $LOOM_DB, default ./loom.db).",
+        description="Synaptic Loom user administration (database: $LOOM_DATABASE_URL, "
+                    "or the SQLite file $LOOM_DB).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -331,7 +348,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (storage.ConfigError, storage.ConnectionFailed) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

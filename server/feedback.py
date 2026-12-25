@@ -22,7 +22,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 
-from server import access, recall
+from server import access, recall, storage
 
 # The closed vocabulary. The CHECK below is GENERATED from it, so the wire's vocabulary
 # and the table's cannot drift; the values are this literal tuple, never input.
@@ -77,7 +77,7 @@ def feedback_hash(user_id: int, item_id: int, verdict: str, note: str) -> str:
     ).hexdigest()
 
 
-def insert(conn: sqlite3.Connection, *, user_id: int, project_id: int, item_id: int,
+def insert(conn: storage.Connection, *, user_id: int, project_id: int, item_id: int,
            verdict: str, note: str, created_at: str) -> int:
     """The new row's id; :class:`Duplicate` when the same feedback exists.
 
@@ -86,19 +86,19 @@ def insert(conn: sqlite3.Connection, *, user_id: int, project_id: int, item_id: 
     recorded" about a row that does not exist (the F5 rule of ``POST /api/entries``).
     """
     try:
-        cur = conn.execute(
+        feedback_id = storage.insert(
+            conn,
             "INSERT INTO recall_feedback (user_id, project_id, item_id, verdict, note, "
             "feedback_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (user_id, project_id, item_id, verdict, note,
              feedback_hash(user_id, item_id, verdict, note), created_at))
         conn.commit()
-    except sqlite3.IntegrityError as exc:
+    except storage.INTEGRITY_ERRORS as exc:
         conn.rollback()
-        if (getattr(exc, "sqlite_errorname", "") == "SQLITE_CONSTRAINT_UNIQUE"
-                and "feedback_hash" in str(exc)):
+        if storage.is_duplicate(exc, "recall_feedback"):
             raise Duplicate() from exc
         raise
-    return cur.lastrowid
+    return feedback_id
 
 
 def parse_since(raw: str) -> str | None:
@@ -118,7 +118,7 @@ def parse_since(raw: str) -> str | None:
         return None
 
 
-def stats(conn: sqlite3.Connection, scope: access.Scope, since: str | None) -> dict:
+def stats(conn: storage.Connection, scope: access.Scope, since: str | None) -> dict:
     """Team totals since ``since`` (normalized by :func:`parse_since`), or ever, over the
     projects in ``scope``: each query filters before it groups and limits.
 
@@ -128,7 +128,7 @@ def stats(conn: sqlite3.Connection, scope: access.Scope, since: str | None) -> d
     and one person filing the same item five times is still one person.
     """
     floor = since or ""
-    in_scope, params = scope.where("project_id")
+    in_scope, params = scope.where("project_id").on(conn)
     recalls = dict.fromkeys(recall.SOURCES, 0)
     recalls.update(conn.execute(
         f"SELECT source, count(*) FROM recall_events WHERE created_at >= ? AND {in_scope} "
@@ -143,7 +143,7 @@ def stats(conn: sqlite3.Connection, scope: access.Scope, since: str | None) -> d
         "JOIN entry_items i ON i.id = f.item_id "
         "JOIN projects p ON p.id = f.project_id "
         f"WHERE f.verdict = 'useful' AND f.created_at >= ? AND {in_scope} "
-        "GROUP BY f.item_id ORDER BY useful DESC, i.entry_id, i.ordinal LIMIT ?",
+        "GROUP BY i.id, p.id ORDER BY useful DESC, i.entry_id, i.ordinal LIMIT ?",
         (floor, *params, TOP_USEFUL)).fetchall()
     return {
         "since": since,

@@ -4,6 +4,10 @@ For whoever deploys a **new** instance: a second team, a fresh pilot, or whoever
 this project. Operating the instance that already exists is `docs/RUNBOOK.md`; installing
 a client is `docs/USER-GUIDE.md`; local development quickstart is `server/README.md`.
 
+**Start with the database.** A new deployment uses PostgreSQL unless you choose SQLite, and
+`docs/DATABASE.md` is the whole procedure for PostgreSQL. **Parts 1 and 2 of this guide deploy
+on SQLite**, each with its own backups.
+
 This guide is not the RUNBOOK. The RUNBOOK is a record of one deployment, with its app name
 and region interleaved with the steps that produced them. Nothing here is an id from that
 deployment.
@@ -30,8 +34,13 @@ pull, nor the drill on a second machine (listed at the end).
 
 ## What you are building
 
-Two supported topologies (`DESIGN.md` §6.2, D17): **Part 1, Fly.io**, below, and
-**Part 2, one host with Docker Compose + Caddy**. Part 1:
+| Topology | Database | Where |
+|---|---|---|
+| One host with Docker Compose, behind your TLS proxy | your PostgreSQL | `docs/DATABASE.md` §2 |
+| Fly.io | SQLite on a volume | Part 1, below |
+| One host with Docker Compose + Caddy | SQLite on a volume | Part 2 |
+
+The two SQLite topologies are `DESIGN.md` §6.2's and D17's. Part 1:
 
 One Fly app · one Machine · one volume · one region. SQLite on the volume, no ORM, no
 second process. The single-Machine shape is not a simplification for the guide: a Fly
@@ -50,7 +59,9 @@ normative contract.
 
 No secrets are needed. **Verified:** `fly secrets list` against the existing production app
 returns an empty set — `LOOM_DB` travels in `[env]` inside `fly.toml`, so there is no
-secret-setting step in this guide and you should be suspicious of any version that adds one.
+secret-setting step in Parts 1 and 2 and you should be suspicious of any version that adds
+one. (PostgreSQL does have a secret, its URL: `docs/DATABASE.md`.) Keep that `[env]` line: the
+image has no default database, and without it the server refuses to start.
 
 ---
 
@@ -67,7 +78,7 @@ git clone <repo-url> loom-deploy && cd loom-deploy
 This is the single most dangerous moment in the whole procedure.
 
 ```toml
-# fly.toml, line 9
+# fly.toml, near the top
 app = "your-loom-app"
 ```
 
@@ -635,7 +646,8 @@ docker exec -u app loom-local python -m server.admin listusers
 ```
 
 The build produced a 216 MB image; the container created `loom.db` on the mounted host
-directory and the admin CLI ran inside it.
+directory and the admin CLI ran inside it. `LOOM_DB` is required here: with no database
+setting the container exits 78 (`docs/DATABASE.md` §1).
 
 **Or straight from the source tree**, when you are changing server code:
 
@@ -655,6 +667,8 @@ answer `403 public_url_unset` (`docs/RUNBOOK.md` §4 → "Settings for the web's
 
 Stated so nobody mistakes the rest for equally solid:
 
+- **PostgreSQL.** This guide covers SQLite; `docs/DATABASE.md` §6 lists what was run on
+  PostgreSQL and what was not.
 - **Restoring from a snapshot.** Snapshots were verified to exist and to carry the right
   retention; the restore path (`docs/RUNBOOK.md §3a`) was not exercised here.
 - **Whether the Machine actually stops when idle.** `fly.toml` flags this as an open

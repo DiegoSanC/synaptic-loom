@@ -23,8 +23,8 @@ from markupsafe import Markup, escape
 from starlette.responses import HTMLResponse, Response
 from starlette.routing import compile_path
 
-from server import (access, auth_events, db, feedback, public_url, search, ui_auth, ui_queries,
-                    ui_render)
+from server import (access, auth_events, db, feedback, public_url, search, storage, ui_auth,
+                    ui_queries, ui_render)
 
 UI_DIR = Path(__file__).with_name("ui")
 
@@ -221,7 +221,7 @@ def write_transaction(request: Request, conn):
     ``forbidden``); nothing has changed. ``request.state.user_role`` is updated to the
     role read here, so the block decides with it.
     """
-    conn.execute("BEGIN IMMEDIATE")
+    storage.begin_write(conn)
     try:
         session = ui_auth.reread_session(conn, request.state.ui_session_id)
         outcome = ui_auth.session_refusal(session, db.iso_now())
@@ -332,9 +332,10 @@ def project_page(
             return not_found(request)
         if tab == "current":
             try:
-                view = ui_queries.current_view(conn, scope, project_id,
-                                               item_type=item_type, author=author, q=q,
-                                               show_replaced=bool(show_replaced))
+                with storage.read_view(conn):
+                    view = ui_queries.current_view(conn, scope, project_id,
+                                                   item_type=item_type, author=author, q=q,
+                                                   show_replaced=bool(show_replaced))
             except search.InvalidQuery:
                 error, view = "The search is not a valid search expression.", _EMPTY_CURRENT
         elif tab == "timeline":

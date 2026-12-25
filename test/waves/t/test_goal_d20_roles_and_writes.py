@@ -68,7 +68,7 @@ LOOM_GATE = os.environ.get("LOOM_GATE") == "1"
 # Contract literals (duplicated, never imported)                               #
 # --------------------------------------------------------------------------- #
 INTERNAL_PORT = 8080                  # the Dockerfile CMD's --port
-DB_PATH = "/data/loom.db"             # the image's ENV LOOM_DB
+DB_PATH = "/data/loom.db"             # LOOM_DB of every container here: the image names none
 CLIENT_IP_HEADER = "x-goal-client-ip"
 SESSION_COOKIE = "loom_ui"            # §6.3
 CSRF_MESSAGE = b"csrf"                # §6.4: HMAC-SHA256(key = the cookie value, msg = "csrf")
@@ -187,7 +187,7 @@ class Server:
             seed(self)
         args = ["run", "-d", "--name", self.name,
                 "-p", f"127.0.0.1:{self.port}:{INTERNAL_PORT}",
-                "-v", f"{self.volume}:/data",
+                "-v", f"{self.volume}:/data", "-e", f"LOOM_DB={DB_PATH}",
                 "-e", f"LOOM_CLIENT_IP_SOURCE=header:{CLIENT_IP_HEADER}"]
         if public_url:
             args += ["-e", f"LOOM_PUBLIC_URL={self.url}"]
@@ -643,7 +643,8 @@ def _seed_pre_d20(secrets_: dict[str, str]):
     )
 
     def seed(server: Server) -> None:
-        done = _docker("run", "--rm", "-v", f"{server.volume}:/data", server.image,
+        done = _docker("run", "--rm", "-v", f"{server.volume}:/data",
+                       "-e", f"LOOM_DB={DB_PATH}", server.image,
                        "python", "-c", script, PRE_D20_SCHEMA.read_text(encoding="utf-8"),
                        secrets_["legacy"], secrets_["device"], secrets_["code"],
                        secrets_["cookie"], _iso(now), _iso(now + timedelta(days=30)))
