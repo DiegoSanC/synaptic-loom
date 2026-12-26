@@ -1762,9 +1762,15 @@ backends (§6.5).
   widened, and no sensitive term is sent. A failure, an invalid configuration, any hit
   (partial ones included), an output with a digest and a note about hidden, collapsed or
   unfetched entries are not retried. The CLI never searches twice by itself, and ranking,
-  matching and the API do not change. Accepted: a project that has a digest answers
+  matching and the API do not change. Its limits: a project that has a digest answers
   `(no entries beyond the digest above)` instead, so its empty searches are not retried;
   and a retry is a second consultation in `recall_events`.
+  `test/retrieval_eval/retry_eval.py` (opt-in; report in `RETRY_RESULTS.md`) replays the
+  rule with one alternative per synonym and no-answer query, committed before the first
+  run: of the 9 synonym queries that found nothing, 7 are recovered and 2 are shown only
+  wrong items; synonym recall@5 goes 0.00 → 0.44 and the controls do not move. Only 1 of
+  the 8 no-answer queries was empty (it stays empty), so the benchmark says little about
+  what a retry costs there. It models a possible reformulation, not what an agent does.
 - **AC:** on a seeded corpus the on-topic entry ranks above off-topic ones and an empty
   result is a clean 200; FTS5-reserved characters (`"`, `*`, `NEAR`) cannot crash the
   endpoint; the backfill migration is idempotent; the WAL concurrency test
