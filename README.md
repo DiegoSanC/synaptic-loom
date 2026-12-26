@@ -47,7 +47,7 @@ it on the web.
 | **Onboarding without shared secrets** | Single-use invitation links; each machine mints its own device token, which renews itself. Add another machine of yours with a setup code from the web. |
 | **Revocation that holds** | *Retire* a replaced machine, or *Revoke* a lost one together with every machine added from it. |
 | **Feedback and curation** | Mark entries as useful, not applicable or stale (`/loom-feedback`); `loom curate` links superseded decisions. |
-| **One small server** | FastAPI, one process, on the PostgreSQL you already run (the default) or on SQLite in one file. A Compose example for PostgreSQL; on SQLite, deploy guides for Fly.io and for any Linux host with Docker Compose + Caddy. Backup and restore procedures for both. |
+| **One small server** | FastAPI, one process, on the PostgreSQL you already run (the default) or on SQLite in one file. A Compose example for PostgreSQL; on SQLite, deploy guides for Fly.io, for any Linux host with Docker Compose + Caddy and for Kubernetes, including backups pulled off the host and a restore drill. Backup and restore procedures for both. |
 
 ## Status
 
@@ -76,8 +76,8 @@ The server, its API, the web UI and the logbook format are agent-agnostic.
   CLI; the installer fetches a pinned gitleaks for you.
 - **Run the server for your team:** on PostgreSQL, the default: the
   [database guide](docs/DATABASE.md) takes you from your database's URL to a running
-  server. On SQLite: the [server guide](docs/SERVER-GUIDE.md), on Fly.io (Part 1) or one
-  Linux host with Docker Compose + Caddy (Part 2). Then
+  server. On SQLite: the [server guide](docs/SERVER-GUIDE.md), on Fly.io (Part 1), one
+  Linux host with Docker Compose + Caddy (Part 2) or Kubernetes (Part 3). Then
   `python -m server.admin invite --email you@example.com --name you` and
   `python -m server.admin promote --email you@example.com` make you the first admin.
 - **Operate it:** [Runbook](docs/RUNBOOK.md): upgrades, backups, revocation, diagnostics.
@@ -99,6 +99,7 @@ contract/          # verified facts about the Claude Code CLI and transcript for
                    # and the project-attribution rule (ATTRIBUTION.md)
 deploy/compose/    # Docker Compose: compose.postgresql.yml (your PostgreSQL), and
                    # docker-compose.yml (SQLite, with Caddy, backups and restore.sh)
+deploy/kubernetes/ # Kubernetes deployment (SQLite), backups and restore.sh
 fly.toml           # Fly.io deployment (SQLite)
 test/waves/        # frozen goal tests that drive the real boundary (Docker, real image)
 docs/              # user, server and operations guides; the README diagram

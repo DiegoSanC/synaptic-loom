@@ -1,0 +1,34 @@
+# Two claims: the database, and the backups of it. Both use the cluster's default storage
+# class; set storageClassName in your overlay for another one. It must be a block or a local
+# disk. Never a network file system (NFS, SMB and the like): SQLite's WAL mode needs shared
+# memory and file locks that those do not provide, and the database can be corrupted.
+#
+# They are plain claims and not `volumeClaimTemplates`, because a restore goes into a new
+# claim (D8) and a StatefulSet cannot be pointed away from a claim its template made.
+#
+# `kubectl delete -k` deletes both, the logbook and its backups included.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: loom-data
+  labels:
+    app.kubernetes.io/name: loom
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Room for LOOM_BACKUP_KEEP + 1 full copies of the database: 10Gi is enough while the
+# database is smaller than about 180 MB. When it is full, backups fail and say so.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: loom-backups
+  labels:
+    app.kubernetes.io/name: loom
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi

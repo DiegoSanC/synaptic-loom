@@ -156,6 +156,16 @@ A `⚠` row about `CLAUDE_CONFIG_DIR` means the shell you ran `loom doctor` from
 another directory than the one this install serves, so the sessions of the Claude Code
 that uses it are not captured. [Step 2](#2-run-the-installer) says how to move an install.
 
+A `⚠ session extracts` row, always the last one, names the projects you capture here whose
+redacted conversations the server keeps next to their summaries. Nothing is broken and the
+exit code does not change. Doctor asks the server for the list on each run, also at the end
+of `install.sh --update`. If the server gives none (it is unreachable, or refuses your
+token), doctor uses the list this machine cached last, and the row says so. The row is
+missing although a project keeps extracts in two cases only: `config.json` cannot be read,
+or the server gives no list and the cached one is absent or older than the change.
+[What actually leaves your machine](#what-actually-leaves-your-machine) says what is kept
+and how a team admin turns it off.
+
 ---
 
 ## Connect a project
@@ -260,8 +270,13 @@ included. It is sent only for projects whose listing says `store_extracts: true`
 the default; a team admin turns it off per project (`python -m server.admin extracts
 --remote <repo> off`, `--purge` to delete what is stored; copies already in the server's
 backups age out with them). Your client reads a cached listing, refreshed hourly, so for
-up to an hour after a switch-off it may still send one; the server drops it. `loom enable`, `loom register`,
-`loom status` and `loom doctor` name the projects you capture whose extracts are kept.
+up to an hour after a switch-off it may still send one; the server drops it. `loom enable`
+and `loom register` say so when they enable a project that keeps extracts. `loom doctor`
+(last row, so also the end of `install.sh --update`) shows a `⚠` row naming every project you
+capture whose extracts are kept, from the server's listing or, when it gives none, from the
+cached one. `loom status` shows the same row near the top, always from the cached listing:
+until the next refresh it can miss a project you just registered, or still name one that was
+just switched off.
 
 <a id="what-a-search-sends"></a>
 **The words of a search.** `loom log --grep "<words>"`, which is also what the `/loom` skill

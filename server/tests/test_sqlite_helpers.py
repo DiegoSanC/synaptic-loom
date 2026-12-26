@@ -71,6 +71,8 @@ def _make_db(path: Path, *rows: str) -> Path:
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE t (x TEXT)")
     conn.executemany("INSERT INTO t (x) VALUES (?)", [(r,) for r in rows])
+    for table in ("users", "projects", "entries"):   # backup.sh refuses a copy without them
+        conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
     conn.commit()
     conn.close()
     return path

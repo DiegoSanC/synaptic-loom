@@ -1,0 +1,43 @@
+# Every setting of the server and of its backups. Both containers read all of it at start,
+# so a change takes effect when the pod is replaced (`kubectl delete pod loom-0`).
+# The server itself reads no secret; what an installed plugin needs goes in the optional
+# Secret `loom-secrets` (secret.example.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loom-config
+data:
+  # The URL people open. Invitation links start with it, and the web UI refuses every write
+  # that comes from another origin.
+  LOOM_PUBLIC_URL: https://loom.example.com
+
+  # The client address, which keys the rate limits and the audit line (DESIGN.md D17):
+  # `peer` is the TCP peer, and uvicorn replaces it with the address in X-Forwarded-For only
+  # when the peer is listed in FORWARDED_ALLOW_IPS. That list must hold the addresses your
+  # ingress controller connects from, and is set in your overlay. The value here trusts no
+  # proxy: every client then shares the controller's address, and none can forge one.
+  # NEVER set it to `*`: any client could then name its own address.
+  LOOM_CLIENT_IP_SOURCE: peer
+  FORWARDED_ALLOW_IPS: 127.0.0.1
+
+  # One backup when the container starts and one per interval: a `sleep` duration (30m, 6h).
+  LOOM_BACKUP_INTERVAL: 6h
+  # How many copies the claim loom-backups keeps: 56 at 6h reach back 14 days (D8). Each
+  # restart of the pod and each backup by hand adds one, and so shortens that. Held copies
+  # (`backup.sh --hold`, before an upgrade) stay besides these.
+  LOOM_BACKUP_KEEP: "56"
+
+  # Paths inside the image and its mounts. Change none of them. LOOM_DB is also what selects
+  # SQLite: the image names no database (docs/DATABASE.md). The backups go in a
+  # subdirectory because backup.sh creates it 0700, and a mount point has the mode its
+  # volume driver gives it.
+  LOOM_DB: /data/loom.db
+  LOOM_BACKUP_DIR: /backups/loom
+  LOOM_SERVER_PY: /app/.venv/bin/python
+
+  # Optional, shown with the server's own defaults (docs/RUNBOOK.md §4).
+  # LOOM_DEVICE_TOKEN_TTL_S: "7776000"
+  # LOOM_SETUP_CODE_TTL_S: "600"
+  # LOOM_UI_LOGIN_CODE_TTL_S: "120"
+  # LOOM_UI_SESSION_TTL_S: "604800"
+  # LOOM_AUTH_EVENTS_RETENTION_DAYS: "180"
