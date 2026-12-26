@@ -212,7 +212,8 @@ For each marker (oldest first):
    its known limits are contracted in `contract/ATTRIBUTION.md`.
 3. Is the remote in the registry? (local cache of `GET /api/projects`, refreshed hourly;
    if the server does not answer and there is no cache → leave the marker, retry later).
-   Not registered → drop the marker.
+   Not registered → drop the marker. A 404 in step 9 expires the cache at once: the next
+   pass refreshes it whatever its age, and posts nothing until the server gives a listing.
    3b. (D9) In `opt_in` mode, is the remote **enabled on this machine**
    (`projects_local.json`)? Not enabled, or never decided → drop the marker with
    `dropped_not_enabled`; `loom status` counts these per project and `loom doctor` shows
@@ -316,7 +317,7 @@ quarantine and `failed/` per P4/P5 (§1).
 | POST 201 or 409 | advance the pointer, clear the marker | — |
 | POST 5xx / network | keep the marker (no attempts); the next pass posts the stored summary, no model call (step 9) | `loom status` |
 | POST 401 / 403 (the credential is refused) | keep the marker (no attempts), log `kept_auth_rejected`; the next pass posts the stored summary, no model call (step 9) | `loom status`: "AUTH REJECTED"; `loom doctor` |
-| POST 404 (project deleted on the server) | keep the marker (no attempts), `registry_error`; the next pass posts the stored summary, no model call (step 9) | `loom status` |
+| POST 404 (project deleted on the server) | keep the marker (no attempts), `registry_error`; expire the project listing. The next pass refreshes it first (step 3): not listed → drop the marker; no listing → keep the marker, no POST; listed → post the stored summary, no model call (step 9) | `loom status` |
 | POST 422, or any status not listed here | keep the marker (no attempts), log `error` with the status; every pass posts the stored summary again, no model call (step 9), until the server accepts it or the delta, the model or the prompt version changes | `loom status` |
 | marker file is not a JSON object (durable corruption) | move it to `failed/` unread | `loom status` |
 | `_process_marker` raised (bug or environment) | keep the marker, `attempts+1`, flag `pipeline_error`; ≥3 → move to `failed/` | `loom status` |

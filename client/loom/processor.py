@@ -776,7 +776,8 @@ def _load_registry(cfg: Config, api: ApiClient, *, force: bool = False,
     answer. ``stale_ok`` (``loom check``, ``loom log``) accepts a cache of ANY age when
     the refresh fails: an interactive read must answer from what it has rather than
     claim the project does not exist (#13). The processor keeps neither: an expired
-    cache and a dead server leave the markers for the next pass.
+    cache and a dead server leave the markers for the next pass. A cache that
+    :func:`_expire_registry` marked is expired whatever its age.
     """
     cache = _read_marker(cfg.cache_path)  # {"fetched_at", "projects"} or None
     fresh = False
@@ -784,7 +785,8 @@ def _load_registry(cfg: Config, api: ApiClient, *, force: bool = False,
     if cache and isinstance(cache.get("projects"), list):
         cached_projects = cache["projects"]
         fetched_at = cache.get("fetched_at", "")
-        fresh = _age_seconds(fetched_at) < cfg.cache_ttl_s
+        fresh = (_age_seconds(fetched_at) < cfg.cache_ttl_s
+                 and not cache.get("refresh_required"))
 
     if fresh and not force:
         return Registry(True, _remotes_of(cached_projects), cached_projects)
@@ -806,6 +808,25 @@ def _load_registry(cfg: Config, api: ApiClient, *, force: bool = False,
 
     _atomic_write_json(cfg.cache_path, {"fetched_at": _now_iso(), "projects": projects})
     return Registry(True, _remotes_of(projects), projects)
+
+
+def _expire_registry(cfg: Config) -> None:
+    """Expire the cached listing now: the server answered 404 for a project it lists.
+
+    The listing and its ``fetched_at`` stay, for the readers that accept any age. A cache
+    that cannot be rewritten is deleted instead. Never raises: the marker's disposition
+    must not depend on it.
+    """
+    cache = _read_marker(cfg.cache_path)
+    if cache is None:
+        return      # no usable cache: the next pass refreshes anyway
+    try:
+        _atomic_write_json(cfg.cache_path, {**cache, "refresh_required": True})
+    except OSError:
+        try:
+            cfg.cache_path.unlink(missing_ok=True)
+        except OSError as exc:
+            _log(cfg, "registry", "registry_not_expired", type(exc).__name__)
 
 
 def _remotes_of(projects: list[dict]) -> set[str]:
@@ -1585,6 +1606,9 @@ def _process_marker(
         _record(report, cfg, session_id, "kept_auth_rejected", f"{resp.status_code}")
         return
     if resp.status_code == 404:
+        # The listing this pass trusted is wrong. Expired before the marker is looked at,
+        # so a marker the hook replaced meets a fresh listing too.
+        _expire_registry(cfg)
         # The stamp is diagnosis, not state: if the hook replaced the marker while we
         # were summarizing, the fresh capture keeps its own payload and gets its own
         # pass. The outcome is reported either way.
