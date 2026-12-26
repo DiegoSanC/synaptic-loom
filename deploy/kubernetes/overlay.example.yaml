@@ -1,0 +1,49 @@
+# Copy to `kustomization.yaml` in a directory of your own next to the clone, edit, and apply
+# that directory (docs/SERVER-GUIDE.md Part 3 §3):
+#
+#   loom/        the clone
+#   loom-site/   kustomization.yaml (this file), ingress.yaml, networkpolicy.yaml, …
+#
+# Keep that directory under version control: it is the whole configuration of your server.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: loom
+resources:
+  - ../loom/deploy/kubernetes
+  - ingress.yaml
+  - networkpolicy.yaml
+  - backup-puller.yaml
+
+# The image you built and pushed. `name` is the placeholder in the manifests: leave it.
+images:
+  - name: registry.example.com/loom-server
+    newName: registry.example.com/loom-server
+    newTag: "0.1.0"
+
+patches:
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: loom-config
+      data:
+        LOOM_PUBLIC_URL: https://loom.example.com
+        # The addresses your ingress controller connects from, usually the pod range of the
+        # cluster. A comma-separated list of addresses and ranges, never `*`. The example
+        # range matches nothing.
+        FORWARDED_ALLOW_IPS: 192.0.2.0/24
+  # The claim the database lives on. A restore makes a new claim, and its name goes here;
+  # the old name here goes back to the old volume. In a new cluster a restored claim's name
+  # names nothing yet: the pod waits, and the restore gives you the name to put here.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: loom
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: loom-data

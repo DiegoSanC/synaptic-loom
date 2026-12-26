@@ -55,13 +55,19 @@ boundary per §10 — under that flag a missing `docker` is a FAILURE, not a ski
 The dependency is introduced two subprocess levels below the Makefile, so it is recorded
 here rather than left to be discovered from a stack trace. `gitleaks` (pinned 8.30.1) is
 required for the same reason and has been since phase 2; since D16 every processor/doctor
-test needs it too. Any test that runs `client/install.sh` must set `LOOM_SKIP_GITLEAKS=1`
+test needs it too. Wave `u` (D24) runs a Kubernetes node as a `--privileged` container and
+needs no `kubectl`, `kubeconform` or cluster of the host, but it does need about 1.2 GB of
+memory free in the Docker VM (two nodes, for the restores) and access to Docker Hub, ghcr.io,
+GitHub (the schemas) and the Debian mirrors (zsh).
+Any test that runs `client/install.sh` must set `LOOM_SKIP_GITLEAKS=1`
 (or supply `LOOM_GITLEAKS_TARBALL`), or the installer's step 1b tries to download gitleaks.
 
 **Two suites may share one Docker daemon** (e.g. from two worktrees). Waves `r` and `s` fix
 their stacks' subnets, so a second suite does not fail with "Pool overlaps"; it waits for
 a host-wide lock and prints one `waiting for the Compose-wave host lock … (held by pid …)`
-line. Mechanism and lock file: `test/waves/README.md`.
+line. Every Docker network of a test is inside `172.16.0.0/12`: a machine can route
+`10.0.0.0/8` or `192.168.0.0/16` to a VPN, which a Docker network would cut off
+from its containers. Subnets, mechanism and lock file: `test/waves/README.md`.
 
 **A git worktree needs its own `.venv` before the suite will run.** The doctrine above
 says to work in a worktree, and `make test` resolves `PYTHON` as

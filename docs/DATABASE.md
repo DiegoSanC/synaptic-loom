@@ -8,8 +8,8 @@ the clients are the same on both (`DESIGN.md` D28).
 |---|---|---|
 | Choose it when | You already run PostgreSQL, or buy it as a service | One small host, and no second service to run |
 | You supply | A database and its URL | A volume |
-| Backups | Yours, with PostgreSQL's tools: [POSTGRES-BACKUP.md](POSTGRES-BACKUP.md) | On Compose, the `backup` service: [SERVER-GUIDE.md](SERVER-GUIDE.md) Part 2 §8. On Fly, volume snapshots |
-| Deploy with | `deploy/compose/compose.postgresql.yml`: [§2](#2-deploy-on-postgresql) | `deploy/compose/docker-compose.yml` or `fly.toml`: [§3](#3-deploy-on-sqlite) |
+| Backups | Yours, with PostgreSQL's tools: [POSTGRES-BACKUP.md](POSTGRES-BACKUP.md) | On Compose, the `backup` service: [SERVER-GUIDE.md](SERVER-GUIDE.md) Part 2 §8. On Kubernetes, the `backup` container: Part 3 §8. On Fly, volume snapshots |
+| Deploy with | `deploy/compose/compose.postgresql.yml`: [§2](#2-deploy-on-postgresql) | `deploy/compose/docker-compose.yml`, `deploy/kubernetes/` or `fly.toml`: [§3](#3-deploy-on-sqlite) |
 
 Run **one** server process on either database: the rate limits live in the process.
 
@@ -170,10 +170,11 @@ Nothing in this stack makes a backup for you.
 
 ## 3. Deploy on SQLite
 
-Both existing deployments set `LOOM_DB=/data/loom.db` themselves, so they need no new setting:
+These deployments set `LOOM_DB=/data/loom.db` themselves, so they need no new setting:
 
 - **One host with Docker Compose + Caddy**, with backups: SERVER-GUIDE Part 2.
 - **Fly.io:** SERVER-GUIDE Part 1.
+- **Kubernetes**, with backups: SERVER-GUIDE Part 3. There is no Kubernetes example for PostgreSQL.
 
 With plain `docker run`, state the path and mount a volume on its directory:
 
@@ -184,7 +185,8 @@ docker run -d --name loom -p 127.0.0.1:8080:8080 \
 
 The entrypoint gives that whole directory to the user `app`, so it must hold nothing else.
 
-`server/start.sh`, `server/backup.sh` and `deploy/compose/restore.sh` are for SQLite only.
+`server/start.sh`, `server/backup.sh`, and the `restore.sh` of `deploy/compose/` and of
+`deploy/kubernetes/` are for SQLite only.
 
 ## 4. Changing from one database to the other
 
@@ -212,10 +214,19 @@ nothing backs up PostgreSQL. When a team moves off SQLite:
    docker compose exec backup /app/server/backup.sh
    ```
 
+   On Kubernetes the backups run in the server's pod, so take the backup first. An entry stored
+   after it is only on the claim `loom-data`. Stop the pod after step 3, in step 4:
+
+   ```bash
+   kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh
+   ```
+
 3. Copy that backup off the host, to a directory that no retention rule prunes.
 4. Remove every schedule that copies the old database. Look for all of these:
    - the Compose `backup` service: `docker compose stop` in the old clone. Not `down -v`, which
      deletes the database and its backups;
+   - the Kubernetes `backup` container: `kubectl -n loom scale statefulset/loom --replicas=0`. Not
+     `kubectl delete -k`, which deletes both claims. The next `kubectl apply -k .` starts it again;
    - the off-host pull, `loom-pull`, in the crontab of the machine that runs it;
    - a crontab entry that runs `server/backup.sh` on a host without Compose.
 
@@ -229,7 +240,7 @@ only adds to them.
 
 | Your deployment | On upgrade to the image with PostgreSQL support | Going back |
 |---|---|---|
-| Sets `LOOM_DB` (`fly.toml`, `docker-compose.yml`) | Nothing changes. | Run the previous checkout or image on the same volume. |
+| Sets `LOOM_DB` (`fly.toml`, `docker-compose.yml`, the ConfigMap of `deploy/kubernetes/`) | Nothing changes. | Run the previous checkout or image on the same volume. |
 | `docker run` that relied on the image's own `LOOM_DB` | Exits 78. Add `-e LOOM_DB=/data/loom.db`, the path the image used to set. | As above. |
 | New, on PostgreSQL | Starts on an empty database. | Only to an image that knows the [text format](#text-on-postgresql) of your database. Or restore a backup, and run an image that knows the backup's. |
 

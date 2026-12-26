@@ -1,0 +1,151 @@
+# The server and its backups, in one pod (DESIGN.md D24).
+#
+# SQLite has one writer and the rate limits live in the process, so there must never be two
+# servers. A StatefulSet creates `loom-0` again only after the old `loom-0` is gone from the
+# cluster: an upgrade, a deleted pod, a drained node. A Deployment gives that for its own
+# rollouts (`Recreate`) but not when its pod is deleted or evicted: the replacement starts
+# while the old pod still drains. Do not raise `replicas`.
+#
+# One command breaks it: `kubectl delete pod --force` removes `loom-0` from the cluster
+# without waiting for its process, so two servers can run on one database. Never use it here;
+# docs/RUNBOOK.md §3c says what to do when a node is lost.
+#
+# `OnDelete`: `kubectl apply` replaces no running pod. What you applied starts when the pod is
+# next replaced: when you delete it, or when it is evicted. The server migrates its schema when
+# it starts, so an upgrade takes its backup BEFORE the apply, and holds it
+# (docs/SERVER-GUIDE.md Part 3 §7).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: loom
+  labels:
+    app.kubernetes.io/name: loom
+spec:
+  replicas: 1
+  serviceName: loom
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: loom
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: loom
+    spec:
+      automountServiceAccountToken: false
+      # Must stay STRICTLY above the Dockerfile CMD's `--timeout-graceful-shutdown 25`, for
+      # the same reason as fly.toml's kill_timeout. It also lets a backup in progress finish.
+      terminationGracePeriodSeconds: 30
+      # 999 is the image's user `app`. Started as that user, the image's entrypoint skips
+      # its root step (the chown of /data): fsGroup hands the volumes over instead.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: loom
+          image: registry.example.com/loom-server:0.1.0
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: loom-config
+            - secretRef:
+                name: loom-secrets
+                optional: true
+          # The probes ask /api/health from inside the container, over loopback. The server
+          # allows each address 120 health requests a minute (DESIGN.md §6.2). A kubelet's
+          # `httpGet` comes from the node's address, and so can clients whose address a load
+          # balancer replaced: one of them could then use up the allowance of the probes and
+          # take the server out of service. Two things still arrive as 127.0.0.1:
+          # `kubectl port-forward`, and a client inside FORWARDED_ALLOW_IPS behind a controller
+          # that appends to X-Forwarded-For (docs/SERVER-GUIDE.md Part 3 §6).
+          #
+          # A migration runs before the server listens: up to 5 minutes before the kubelet
+          # gives up.
+          startupProbe:
+            exec: &health
+              command:
+                - python
+                - -c
+                - |
+                  import http.client, sys
+                  server = http.client.HTTPConnection("127.0.0.1", 8080, timeout=4)
+                  server.request("GET", "/api/health")
+                  sys.exit(server.getresponse().status != 200)
+            periodSeconds: 2
+            timeoutSeconds: 5
+            failureThreshold: 150
+          readinessProbe:
+            exec: *health
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec: *health
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext: &locked-down
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+
+        # server/backup.sh (D18) next to the server, because a ReadWriteOnce volume can only
+        # be mounted on the server's own node. /data is writable here because reading a WAL
+        # database takes locks in its -shm file; backup.sh opens the database read-only.
+        #
+        # backup.sh ends non-zero when a backup fails. This container must not: a pod is
+        # Ready only while all its containers run, so ending would take the server out of
+        # its Service. The loop logs the failure and tries again after 60 s. That can happen
+        # on the very first start, before the server has created the database. SIGTERM goes
+        # on to backup.sh, which finishes a backup in progress first.
+        - name: backup
+          image: registry.example.com/loom-server:0.1.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              trap 'kill "$child"; wait "$child"; exit 0' TERM INT
+              while :; do
+                /app/server/backup.sh --every "$LOOM_BACKUP_INTERVAL" & child=$!
+                wait "$child"
+                echo "backup container: BACKUP FAILED, the next try is in 60 s" >&2
+                sleep 60 & child=$!
+                wait "$child"
+              done
+          envFrom:
+            - configMapRef:
+                name: loom-config
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          securityContext: *locked-down
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: backups, mountPath: /backups}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        # A restore puts another claim name here, through your overlay.
+        - name: data
+          persistentVolumeClaim:
+            claimName: loom-data
+        - name: backups
+          persistentVolumeClaim:
+            claimName: loom-backups
+        # The root filesystem is read-only. SQLite writes one copy of the database here when
+        # it rewrites the file (`admin.py extracts … --purge`).
+        - name: tmp
+          emptyDir: {}

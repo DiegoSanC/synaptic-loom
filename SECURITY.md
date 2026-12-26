@@ -29,8 +29,9 @@ Synaptic Loom moves a team's knowledge between machines, so these matter most:
   installed sends is that plugin's own (D23); a way for a plugin to reach more than D23
   hands it, or to cost or change a capture, is in scope.
 - **Attribution:** a session filed under the wrong project (`contract/ATTRIBUTION.md`).
-- **The deployment guides:** a setting in `fly.toml` or `deploy/compose/` that exposes
-  the server or lets a client choose its own address (`docs/SERVER-GUIDE.md`).
+- **The deployment guides:** a setting in `fly.toml`, `deploy/compose/` or
+  `deploy/kubernetes/` that exposes the server or lets a client choose its own address
+  (`docs/SERVER-GUIDE.md`).
 
 Content of the logbook is out of scope: entries are machine-written summaries and are
 presented as unverified reference by design.

@@ -2,8 +2,9 @@
 
 The script is run as a subprocess with bash, against throwaway SQLite files in tmp_path —
 the same entry point the Compose `backup` service and an operator use. Nothing in it is
-imported or mocked. The schema is a two-column stand-in: the copy is SQLite's online
-backup API, which is schema-agnostic, so the server's schema would prove nothing more.
+imported or mocked. The schema is a stand-in: one table with an index to plant rows and
+damage in, and the three tables, empty, that both `restore.sh` scripts count and without
+which a copy cannot be restored.
 
 Expected values are literals: the file-name shape, the modes, the row sets planted here.
 The Docker boundary (the `backup` service, its volume, restore into a new volume) is goal
@@ -25,6 +26,7 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "backup.sh"
 BACKUP_NAME = re.compile(r"loom-\d{8}T\d{6}\.\d{6}Z\.db")
 MARKER = "MARKER-ROW-AAAAAAAAAAAAAAAA"
+LOOM_TABLES = ("users", "projects", "entries")   # what both restore.sh scripts count
 
 
 def _env(db: Path, backups: Path, keep: str = "14") -> dict:
@@ -43,13 +45,15 @@ def _run(db: Path, backups: Path, *args: str, keep: str = "14",
                           timeout=60)
 
 
-def _make_db(path: Path, rows, *, wal: bool = False) -> Path:
+def _make_db(path: Path, rows, *, wal: bool = False, tables=LOOM_TABLES) -> Path:
     conn = sqlite3.connect(path)
     if wal:
         conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("CREATE TABLE t (x TEXT)")
     conn.execute("CREATE INDEX t_x ON t (x)")
     conn.executemany("INSERT INTO t (x) VALUES (?)", [(r,) for r in rows])
+    for table in tables:
+        conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
     conn.commit()
     conn.close()
     return path
@@ -154,6 +158,28 @@ def test_a_corrupt_copy_fails_loudly_and_purges_nothing(tmp_path):
         "a failed copy must leave neither a new file nor a temporary one, and delete none")
 
 
+@pytest.mark.parametrize("tables, missing", [
+    (None, b"users, projects, entries"), ((), b"users, projects, entries"),
+    (("users", "projects"), b"entries")],
+    ids=["zero-length-file", "no-loom-table", "half-made-schema"])
+def test_a_copy_without_the_schema_is_refused_and_purges_nothing(tmp_path, tables, missing):
+    """The window between the server creating the file and installing its schema, or a live
+    file cut to nothing: `integrity_check` says ok, and restore.sh would refuse the copy."""
+    backups = tmp_path / "backups"
+    old = "loom-20200101T000000.000000Z.db"
+    _plant(backups, old)
+    db = tmp_path / "loom.db"
+    if tables is None:
+        db.touch()
+    else:
+        _make_db(db, ["a"], tables=tables)
+    done = _run(db, backups, keep="1")
+    assert done.returncode != 0, done.stdout
+    assert b"no table " + missing in done.stderr and b"nothing purged" in done.stderr, done.stderr
+    assert sorted(p.name for p in backups.iterdir()) == [".lock", old], (
+        "it must leave no file, and must not rotate the last good backup out")
+
+
 def test_the_copy_and_its_directory_are_private_even_under_a_permissive_umask(tmp_path):
     db = _make_db(tmp_path / "loom.db", ["a"])
     backups = tmp_path / "new" / "backups"
@@ -180,6 +206,54 @@ def test_retention_keeps_the_newest_and_deletes_only_what_it_named(tmp_path):
     assert _rows(backups / kept[2]) == ["a"], "the newest must be the copy just written"
     assert all((backups / name).exists() for name in foreign)
     assert b"purged 2" in done.stdout, done.stdout
+
+
+def test_a_held_backup_outlives_the_rotation_whatever_keep_is(tmp_path):
+    """What an upgrade needs to go back: KEEP=1 and the new version's own backups after it."""
+    db = _make_db(tmp_path / "loom.db", ["before the upgrade"])
+    backups = tmp_path / "backups"
+    held_run = _run(db, backups, "--hold", keep="1")
+    assert held_run.returncode == 0, held_run.stderr
+    [held] = _backups(backups)
+    assert f"{held} is held" in held_run.stdout.decode(), held_run.stdout
+    db.unlink()
+    _make_db(db, ["after the upgrade"])
+    for _ in range(3):
+        assert _run(db, backups, keep="1").returncode == 0
+    [first, newest] = _backups(backups)          # KEEP counts the others, and not this one
+    assert first == held and _rows(backups / held) == ["before the upgrade"]
+    assert _rows(backups / newest) == ["after the upgrade"]
+    # It is a backup like the others for whoever pulls or restores one.
+    export = _run(db, backups, "--export")
+    with tarfile.open(fileobj=io.BytesIO(export.stdout), mode="r:") as tar:
+        assert sorted(tar.getnames()) == [held, newest]
+    # Released by deleting its marker, the way the guide has it: the next run rotates it out.
+    (backups / f"{held}.hold").unlink()
+    assert _run(db, backups, keep="1").returncode == 0
+    assert len(_backups(backups)) == 1 and held not in _backups(backups)
+
+
+def test_a_hold_whose_backup_fails_holds_nothing(tmp_path):
+    db = _corrupt_db(tmp_path / "loom.db")
+    backups = tmp_path / "backups"
+    assert _run(db, backups, "--hold").returncode != 0
+    assert [p.name for p in backups.iterdir()] == [".lock"]
+
+
+@pytest.mark.parametrize("count, left", [(1, 1), (2, 1), (4, 2), (5, 3), (40, 20)])
+def test_free_half_makes_room_with_any_number_of_backups(tmp_path, count, left):
+    """The volume is full, so no new backup fits and the rotation never runs. It never takes
+    the last one, and never one that is held."""
+    backups = tmp_path / "backups"
+    names = [f"loom-20260101T0000{n:02d}.000000Z.db" for n in range(count)]
+    held = "loom-20250101T000000.000000Z.db"
+    for name in (held, *names):
+        _plant(backups, name)
+    (backups / f"{held}.hold").touch()
+    done = _run(tmp_path / "no-database-needed.db", backups, "--free-half")
+    assert done.returncode == 0, done.stderr
+    assert _backups(backups) == [held, *names[count - left:]]
+    assert f"{left} left" in done.stdout.decode(), done.stdout
 
 
 def test_a_stale_temporary_file_is_neither_counted_nor_left_behind(tmp_path):

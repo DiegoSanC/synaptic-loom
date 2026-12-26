@@ -1,0 +1,29 @@
+# Copy to `ingress.yaml` in your own directory and edit.
+#
+# TLS is not optional: device tokens and session cookies travel in every request. The Secret
+# `loom-tls` holds the certificate: `kubectl create secret tls`, or whatever issues
+# certificates in your cluster. Have the controller redirect plain HTTP, or not serve it.
+#
+# The controller must see each client's own address, or many clients share one rate-limit
+# bucket and one audit address. Behind a load balancer that usually means
+# `externalTrafficPolicy: Local` on the controller's Service, or the PROXY protocol.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: loom
+spec:
+  ingressClassName: your-ingress-class
+  tls:
+    - hosts: [loom.example.com]
+      secretName: loom-tls
+  rules:
+    - host: loom.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: loom
+                port:
+                  name: http

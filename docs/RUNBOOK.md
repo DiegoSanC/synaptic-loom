@@ -821,10 +821,11 @@ grep -P '\tplugin_(done|failed)\t' ~/.loom/log/processor.log | tail
 
 ## 3. Backup and restore
 
-Two topologies, two mechanisms. **3a** is the hosted deployment on Fly.io and becomes the
-only one that matters once the migration in §2 is done. **3b** is the phase-1 localhost
-server and is retired with it (#17). Both are for SQLite; on PostgreSQL the procedure is
-`docs/POSTGRES-BACKUP.md`.
+One mechanism per topology. **3a** is the hosted deployment on Fly.io and becomes the
+only one that matters for the pilot once the migration in §2 is done. **3b** is the phase-1
+localhost server and is retired with it (#17). **3c** is a server on Kubernetes. Docker
+Compose is in `docs/SERVER-GUIDE.md` Part 2 §8. All of these are for SQLite; on PostgreSQL the
+procedure is `docs/POSTGRES-BACKUP.md`.
 
 **If you move off SQLite, retire its backup schedule too.** A schedule that stays keeps
 copying the old database and keeps reporting success, while nothing backs up the new one. The
@@ -971,6 +972,225 @@ systemctl --user start loom-server
 
 > The backup inherits the sensitivity of the data (same host, same permissions) — DESIGN §8.
 
+### 3c. Kubernetes (DESIGN.md D24)
+
+For a server deployed with `docs/SERVER-GUIDE.md` Part 3, which explains each piece. Run the
+commands from your own directory, the one with your `kustomization.yaml`. Replace each `<…>`
+first. Paste one block at a time: every block works in bash and in zsh, and stops at the first
+command that fails.
+
+| Property | Value |
+|---|---|
+| Mechanism | `server/backup.sh` in the `backup` container of `loom-0`, into the claim `loom-backups`; another machine pulls the copies out of the cluster |
+| **RPO**, while backups and pulls succeed | Volume lost: the interval plus the time one backup takes, **about 6 h**. Cluster lost: that plus the time between two pulls, **about 12 h** with the 6-hourly pull. While they fail, the loss grows until someone acts on the alert |
+| Retention | The newest 56 copies in the cluster: 14 days of scheduled backups at 6 h, less for each restart of the pod and each backup by hand, because those add copies too. A held copy (`backup.sh --hold`, before an upgrade) stays besides those until you delete its marker. 30 days on the machine that pulls |
+| Alerting | The pull fails when it cannot reach the server, when a copy arrives damaged, or when the newest backup there is more than 13 h old; cron mails that if the machine delivers mail. In the cluster, **nothing**: the pod stays `2/2 Running` while backups fail, and only the container's log says `BACKUP FAILED` |
+
+**Back up now** — before an upgrade (before its `kubectl apply`, SERVER-GUIDE Part 3 §7), a
+restore, or anything that rewrites `/data`:
+
+```bash
+kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh
+```
+
+It answers `backup.sh: wrote /backups/loom/loom-<UTC time>.db (… bytes, integrity_check ok)`.
+Add `--hold` before an upgrade: that copy then stays until you release it.
+
+**Weekly check:**
+
+```bash
+kubectl -n loom logs loom-0 -c backup --tail=4
+kubectl -n loom exec loom-0 -c backup -- df -h /data /backups
+```
+
+The last `wrote` line has the UTC time of the newest backup in its name: less than 6 h ago. There
+is no `BACKUP FAILED` after it.
+
+When backups fail, the lines above `BACKUP FAILED` give the cause.
+
+- `no source database at …`: on the very first start, the server had not created the database
+  yet, and the next try succeeds. Later, the database file is gone: restore the newest backup.
+- `has no table …`: the database file exists without its tables. On the very first start the
+  server was creating them, and the next try succeeds. Later, the live file is damaged: treat it
+  as the next case.
+- `integrity_check … is not ok`: the copy is damaged, usually because the live database is.
+  Delete no older backup, and restore the newest one.
+- `database or disk is full`: `/backups` is full (`df` above). A lower `LOOM_BACKUP_KEEP` frees
+  nothing by itself, because old copies are deleted only after a new one is written, and that
+  one does not fit. Free the space by hand. First see that the machine that pulls has the
+  copies (`ls ~/loom-offsite`). This deletes the older half of the copies in the cluster, never
+  the last one and never a held one:
+
+  ```bash
+  kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh --free-half
+  ```
+
+  Back up now, and run it again if that still fails. When only one copy is left and a second one
+  does not fit, the claim is too small. Then make it last: set `LOOM_BACKUP_KEEP` in
+  `kustomization.yaml` to the number of copies that the command left, or less, apply and delete
+  the pod; or give `loom-backups` more room with a patch, if your storage class has
+  `allowVolumeExpansion`.
+
+**A node is lost** (`kubectl get nodes` says `NotReady`, and `loom-0` stays `Terminating`).
+Kubernetes starts no second `loom-0`, because it cannot know whether the first one still runs.
+That protects the database. **Never force it with `kubectl delete pod --force`**: if the node
+is only cut off, two servers then write to one database.
+
+1. If the node comes back, `loom-0` starts again by itself.
+2. If it does not, first make sure that it is **off**: power it off or delete the machine at
+   your provider. Only then tell the cluster, which removes the pod and makes a new one on
+   another node. A network disk follows it, and that can take some minutes:
+
+   ```bash
+   kubectl delete node <the lost node>
+   ```
+3. With a **local** disk, both volumes are gone with the node, the backups too, and `loom-0`
+   stays `Pending`. Make an empty backups claim, then restore the newest **off-cluster** copy
+   (below, from step 3):
+
+   ```bash
+   kubectl -n loom delete pvc loom-backups && kubectl apply -k .
+   ```
+
+**Restore, and the drill** — into a NEW volume, never over the live one. In another cluster,
+SERVER-GUIDE Part 3 §8b says how to begin; `kubectl config current-context` says where you are.
+
+**1. Take the backup out of the cluster**, or use the newest copy of the machine that pulls. The
+first block lists the backups, the second one fetches the one you chose.
+
+```bash
+kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh --export | tar -tvf -
+```
+
+```bash
+mkdir -p ~/restore && chmod 700 ~/restore &&
+kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh --export \
+  | tar -C ~/restore -xf - loom-<UTC time>.db
+```
+
+**2. Mark the server you leave**, if it still answers, now that the backup is taken. The
+restored server must not know this entry: that is how the drill tells the two apart. The entry
+stays in the logbook of the server you leave, so use a project that you keep for tests. The
+token is `token` in a client's `~/.loom/config.json`.
+
+```bash
+TOKEN='<a device token>'
+REMOTE='<the remote of a registered test project>'
+MARKER="drillmarker$(date -u +%Y%m%d%H%M%S)"
+```
+
+```bash
+kubectl -n loom exec -i loom-0 -c loom -- env TOKEN="$TOKEN" REMOTE="$REMOTE" MARKER="$MARKER" python - <<'PY'
+import hashlib, json, os, urllib.request
+marker = os.environ["MARKER"]
+text = f"## Notes\n\n- [fact] Restore drill: {marker} was written after the backup.\n"
+body = {"project_remote": os.environ["REMOTE"], "session_id": marker, "content_md": text,
+        "content_hash": hashlib.sha256(text.encode()).hexdigest()}
+request = urllib.request.Request(
+    "http://127.0.0.1:8080/api/entries", data=json.dumps(body).encode(),
+    headers={"Authorization": "Bearer " + os.environ["TOKEN"], "Content-Type": "application/json"})
+urllib.request.urlopen(request, timeout=10)
+print("marker stored:", marker)
+PY
+```
+
+**3. Fill a new claim** with the backup. The server keeps running; a bad file changes nothing.
+
+```bash
+../loom/deploy/kubernetes/restore.sh loom ~/restore/loom-<UTC time>.db
+```
+
+**4. Switch.** First put the claim name that `restore.sh` printed in `claimName` in
+`kustomization.yaml`. Then:
+
+```bash
+kubectl apply -k . &&
+kubectl -n loom delete pod loom-0 --ignore-not-found &&
+kubectl -n loom wait --for=create pod/loom-0 --timeout=60s &&
+kubectl -n loom wait --for=condition=Ready pod/loom-0 --timeout=300s
+```
+
+**5. Verify**: health, an authenticated read AND a `?q=` search, on the restored data. `NEW` is
+the claim that `restore.sh` printed. `WORD` is a word of an entry that is in the backup. `TOKEN`
+is a device token, as in step 2. The last line keeps the `MARKER` of step 2 and leaves it empty if
+you skipped that step or opened a new terminal.
+
+```bash
+NEW='<the new claim>'
+WORD='<a word you expect>'
+TOKEN='<a device token>'
+MARKER="${MARKER:-}"
+```
+
+```bash
+CLAIM=$(kubectl -n loom get pod loom-0 -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
+kubectl -n loom exec -i loom-0 -c loom -- env TOKEN="$TOKEN" CLAIM="$CLAIM" NEW="$NEW" WORD="$WORD" MARKER="$MARKER" python - <<'PY'
+import json, os, sys, urllib.parse, urllib.request
+env = os.environ
+def get(path):
+    request = urllib.request.Request("http://127.0.0.1:8080" + path,
+                                     headers={"Authorization": "Bearer " + env["TOKEN"]})
+    return json.load(urllib.request.urlopen(request, timeout=10))
+def hits(word):
+    return sum(len(get(f"/api/projects/{p['id']}/entries?q={urllib.parse.quote(word)}")["entries"])
+               for p in projects)
+health = get("/api/health")["status"]
+projects = get("/api/projects")["projects"]
+found, late = hits(env["WORD"]), hits(env["MARKER"]) if env["MARKER"] else 0
+print(f"health {health}; {len(projects)} projects; {found} entries with {env['WORD']!r}; claim {env['CLAIM']}")
+wrong = [text for bad, text in [
+    (health != "ok", "the server is not healthy"),
+    (env["CLAIM"] != env["NEW"], f"the pod does not mount {env['NEW']!r}"),
+    (not found, "the search finds nothing"),
+    (late, "the marker is there: this is the server you left, not the backup"),
+] if bad]
+if not env["MARKER"]:
+    print("no MARKER: only the claim's name says that this is the restored database")
+sys.exit("DRILL FAILED: " + "; ".join(wrong) if wrong else print("DRILL PASSED"))
+PY
+```
+
+Then, for the server that people use, `curl -sf https://loom.example.com/api/health` from a
+client machine proves the way in.
+
+**6. Only when step 5 says `DRILL PASSED`**, delete the claim you left. With most storage
+classes this deletes the disk. The first block lists the claims, and then the one in use, which
+you keep:
+
+```bash
+kubectl -n loom get pvc &&
+kubectl -n loom get pod loom-0 -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}{"\n"}'
+```
+
+```bash
+kubectl -n loom delete pvc <the old claim>
+```
+
+Until step 6, the way back is the old name in `claimName` and step 4 again. **If the old claim
+is `loom-data`, step 6 is not final**: that claim is in the manifests, so the next
+`kubectl apply -k .` makes it again, empty and unused.
+
+**Rollback.** The image and the data roll back separately, as on Fly (§2). **An older server on a
+database that a newer one has migrated is not supported**, so decide first which case you have:
+
+- **The new version changed the schema, or you do not know.** Go back to the held copy that the
+  upgrade made (SERVER-GUIDE Part 3 §7). Put the previous tag in `newTag`, and do not apply it
+  yet. Do step 1 above with the name of the held copy, then steps 3 to 5. The `apply` of step 4
+  starts the old version on the restored data. Entries written since the upgrade stay on the
+  volume you leave.
+- **The release notes of the new version say that the schema is the same.** Put the previous tag
+  in `newTag`, then:
+
+  ```bash
+  kubectl apply -k . &&
+  kubectl -n loom delete pod loom-0 &&
+  kubectl -n loom wait --for=create pod/loom-0 --timeout=60s &&
+  kubectl -n loom wait --for=condition=Ready pod/loom-0 --timeout=300s
+  ```
+
+`kubectl rollout undo` is not the way: it changes the cluster and not your files, and the next
+`kubectl apply -k .` undoes it.
+
 ---
 
 ## 4. Adding / removing users and machines
@@ -1030,11 +1250,12 @@ live machine has a **Retire** and a **Revoke (lost or stolen)** button (`revoked
 
 **Settings for the web's writes (D20).** Three server settings, read from the environment
 (`fly.toml [env]`; on Compose, the `loom` service's `environment:` in
-`deploy/compose/docker-compose.yml`):
+`deploy/compose/docker-compose.yml`; on Kubernetes, the ConfigMap `loom-config`, through your
+own `kustomization.yaml`):
 
 | Setting | Default | What it does |
 |---|---|---|
-| `LOOM_PUBLIC_URL` | Fly: `https://$FLY_APP_NAME.fly.dev`; Compose: `https://${LOOM_DOMAIN}`; otherwise none | The URL people open the UI at. Every `/ui` write must come from that origin (`403 bad_origin` otherwise), so set it whenever the browser reaches the server under another name. With no URL at all, every write — sign-out, "Add a machine", "Revoke", the *Users* forms — answers `403 public_url_unset` while browsing still works, and startup logs one `WARNING` from the logger `uvicorn.error.loom.public_url`: `public_url_unset: no LOOM_PUBLIC_URL (or FLY_APP_NAME), so every /ui write is refused (D20)`. Seeing it after a deploy means: set `LOOM_PUBLIC_URL` and restart |
+| `LOOM_PUBLIC_URL` | Fly: `https://$FLY_APP_NAME.fly.dev`; Compose: `https://${LOOM_DOMAIN}`; Kubernetes: the ConfigMap's; otherwise none | The URL people open the UI at. Every `/ui` write must come from that origin (`403 bad_origin` otherwise), so set it whenever the browser reaches the server under another name. With no URL at all, every write — sign-out, "Add a machine", "Revoke", the *Users* forms — answers `403 public_url_unset` while browsing still works, and startup logs one `WARNING` from the logger `uvicorn.error.loom.public_url`: `public_url_unset: no LOOM_PUBLIC_URL (or FLY_APP_NAME), so every /ui write is refused (D20)`. Seeing it after a deploy means: set `LOOM_PUBLIC_URL` and restart |
 | `LOOM_SETUP_CODE_TTL_S` | `600` (10 minutes) | Life of a setup code from *My machines* → "Add a machine", in seconds; read when a code is issued. A non-positive or non-numeric value is the default |
 | `LOOM_AUTH_EVENTS_RETENTION_DAYS` | `180` | `auth_events.client_ip` (the address of every web action and sign-in) is **personal data**, so the server deletes `auth_events` rows older than this many days every time it starts. A non-positive or non-numeric value is the default |
 

@@ -235,7 +235,7 @@ SHIPPED_UNIT_DIR_REL = ("client", "timer")
 def _read_json(path: Path) -> object | None:
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):       # ValueError: not JSON, or not even UTF-8
         return None
 
 
@@ -521,13 +521,28 @@ def _extract_projects(cfg: Config, projects: list[dict]) -> list[str]:
     names = []
     for project in projects:
         remote = project.get("canonical_remote")
-        if not remote or project.get("store_extracts") is not True:
+        if not remote or not isinstance(remote, str) or project.get("store_extracts") is not True:
             continue
         if (cfg.capture_mode == CAPTURE_MODE_OPT_IN
                 and projects_local.state_of(cfg, remote) != projects_local.ENABLED):
             continue
         names.append(remote)
     return sorted(names)
+
+
+def _extracts_check(cfg: Config, listed: object,
+                    source: str = "") -> tuple[str, str] | None:
+    """The ``⚠`` row naming the captured projects whose extracts the server keeps, from a
+    project listing (the server's or the cached one); ``None`` when there is none.
+    ``source`` is said in the row when the listing is not the one a reader would assume.
+
+    A warning and not an ``ok``: a project enabled before D22 got no notice then, and this
+    row is where its developer finds out. Never a ``✗``: nothing is broken.
+    """
+    kept = _extract_projects(cfg, [p for p in (listed if isinstance(listed, list) else [])
+                                   if isinstance(p, dict)])
+    return ("warn", f"session extracts{source}: {EXTRACTS_NOTICE}: {', '.join(kept)}"
+            ) if kept else None
 
 
 def _cwd_canonical() -> str | None:
@@ -2085,6 +2100,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     # NEXT pass would pause.
     _print_scanner_pause(cfg)
 
+    # D22: the captured projects whose extracts the server keeps. Up here with the rows
+    # that ask for attention, not among the routine sections below.
+    cache = _read_json(cfg.cache_path)
+    cached = isinstance(cache, dict) and cache.get("fetched_at")
+    extracts = _extracts_check(cfg, cache.get("projects") if cached else None)
+    if extracts:
+        level, msg = extracts
+        print(f"{_SYMBOL[level]} {msg}\n")
+
     # Who this machine's token is, and what changed on the account lately (D20).
     _print_account(cfg)
 
@@ -2147,15 +2171,10 @@ def cmd_status(args: argparse.Namespace) -> int:
                   f"(run 'loom enable' inside that repo, or 'loom disable' to silence this)")
 
     # Age of the registry cache.
-    cache = _read_json(cfg.cache_path)
     print("\nRegistry cache (projects_cache.json):")
-    if isinstance(cache, dict) and cache.get("fetched_at"):
+    if cached:
         n = len(cache.get("projects", []))
         print(f"  {n} project(s), refreshed {_human_age(cache['fetched_at'])} ago")
-        kept = _extract_projects(cfg, [p for p in cache.get("projects", [])
-                                       if isinstance(p, dict)])
-        if kept:
-            print(f"  Note: {EXTRACTS_NOTICE}: {', '.join(kept)}")
     else:
         print("  (no cache; it will be populated on the next run with a reachable server)")
 
@@ -3340,6 +3359,7 @@ def _client_plugins_check() -> tuple[str, str]:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     checks: list[tuple[str, str]] = []
+    listed: object = None       # the server's project listing, once it has given one
 
     # jq (used by the hook and the installer).
     if shutil.which("jq"):
@@ -3425,12 +3445,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                         listed = resp.json().get("projects")
                     except (ValueError, AttributeError):
                         listed = None
-                    kept = _extract_projects(cfg, [
-                        p for p in (listed if isinstance(listed, list) else [])
-                        if isinstance(p, dict)])
-                    if kept:
-                        checks.append(("ok", f"session extracts: {EXTRACTS_NOTICE}: "
-                                             f"{', '.join(kept)}"))
                     account = _account_check(cfg)
                     if account:
                         checks.append(account)
@@ -3496,6 +3510,30 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         _sweep_check(cfg),
         _unit_integrity_check(loom_home),
     ] + checks
+
+    # D22, the last row on purpose: `install.sh --update` ends with this output, and that is
+    # where an install that captured before D22 learns of it. Ordered here and not in
+    # install.sh, which on that first update still runs as it was before the pull. A server
+    # that gives no listing must not hide it: the cached one answers then, and the row says so.
+    # A listing it does give becomes the cached one, so that the next run, with the server
+    # down, does not say the opposite of this one.
+    if cfg:
+        source = ""
+        if isinstance(listed, list) and all(isinstance(p, dict) for p in listed):
+            try:
+                processor._atomic_write_json(
+                    cfg.cache_path, {"fetched_at": processor._now_iso(), "projects": listed})
+            except OSError:
+                pass        # a full disk is no reason to hide the other rows
+        elif not isinstance(listed, list):
+            cache = _read_json(cfg.cache_path)
+            if isinstance(cache, dict) and cache.get("fetched_at"):
+                listed = cache.get("projects")
+                source = (" (from the cached listing, "
+                          f"{_human_age(cache['fetched_at'])} old: the server gave none)")
+        extracts = _extracts_check(cfg, listed, source)
+        if extracts:
+            checks.append(extracts)
 
     for level, msg in checks:
         print(f"{_SYMBOL[level]} {msg}")
