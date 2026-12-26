@@ -91,7 +91,8 @@ def server(env, tmp_path, monkeypatch):
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-    live = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+    # This server shares the pytest process. Keep its log handlers for later server tests.
+    live = uvicorn.Server(uvicorn.Config(app, log_config=None))
     thread = threading.Thread(target=live.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
     try:
