@@ -1,0 +1,29 @@
+{
+  "rule": "One alternative per synonym and no-answer query of queries.json, written from its need and terms by this rule: an acronym becomes its standard expansion, other words of the query kept; any other query becomes one common phrasing of the same need. Committed before the retry benchmark was first run; never edited to improve a figure.",
+  "alternatives": {
+    "s1": "credential time to live",
+    "s2": "two-factor authentication",
+    "s3": "rate limiting",
+    "s4": "data deletion",
+    "s5": "exception monitoring",
+    "s6": "foreign exchange time to live",
+    "s7": "content security policy",
+    "s8": "business to consumer",
+    "s9": "relational database management system",
+    "s10": "primary account number redaction",
+    "s11": "shared cache",
+    "s12": "background jobs",
+    "s13": "CI failure",
+    "s14": "internal server error",
+    "s15": "service incident",
+    "s16": "manual deployment",
+    "n1": "feature toggles",
+    "n2": "iOS Android",
+    "n3": "graph query API",
+    "n4": "forgotten password",
+    "n5": "payment gateway",
+    "n6": "log expiry",
+    "n7": "Python runtime",
+    "n8": "bookkeeping software"
+  }
+}
