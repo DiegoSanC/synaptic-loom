@@ -64,6 +64,16 @@ If the file held nothing but the block (install.sh created it), delete it instea
 rm -rf ~/.claude/skills/loom ~/.claude/skills/loom-register ~/.claude/skills/loom-feedback
 ```
 
+Only if you ran `client/shared_skills.py install` (Codex, Antigravity CLI), also run this
+from your checkout of the repository:
+
+```bash
+python3 client/shared_skills.py remove
+```
+
+It deletes `loom` and `loom-feedback` from `~/.agents/skills/` and leaves that directory. If
+you edited one of them, it deletes neither and names it: delete them yourself.
+
 ## 1d. Remove the scheduled job
 
 From your checkout of the repository:

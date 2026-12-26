@@ -205,6 +205,45 @@ Ask where a repo stands at any time:
 > becomes readable by the whole team. Do not enable a repo carrying customer data, secrets
 > in the working tree, or anything you would not paste into a team channel.
 
+<a id="shared-skills"></a>
+### Optional: read the logbook from Codex or Antigravity CLI
+
+Two skills, `loom` and `loom-feedback`, can also serve the agents that read
+`~/.agents/skills`: Codex and Google Antigravity CLI (`agy`). There, the agent consults the
+logbook when you ask it to, reads an extract when you ask for a detail, and records feedback
+that you confirmed. **Loom captures nothing from those agents.**
+
+From your checkout of the repository:
+
+```bash
+python3 client/shared_skills.py install   # again after a git pull, to update them
+python3 client/shared_skills.py remove
+```
+
+Nothing installs or updates them for you. The script writes `~/.agents/skills/loom` and
+`~/.agents/skills/loom-feedback` and says so. It changes both or neither. It refuses to
+touch a skill of the same name that it did not install, one that you edited, and one behind
+a link. It also refuses to install when `~/.gemini/config/skills` has a skill of the same
+name, because `agy` would use that one.
+
+The skills run `~/.loom/venv/bin/loom`, so they need the client in `~/.loom`. On a machine
+that has none, and where you want **no capture**, this is enough, instead of
+[step 2](#2-run-the-installer):
+
+```bash
+uv venv ~/.loom/venv
+uv pip install --python ~/.loom/venv/bin/python -e '.[client]'
+~/.loom/venv/bin/loom enroll
+```
+
+It installs no hook, scheduled job or gitleaks, does not need `claude`, and configures no
+agent. `loom doctor` checks a capturing install, so it reports what is missing here.
+
+> **`loom enable` is more than permission to read.** The skills answer only where
+> `loom check` says `enabled`, and only you run `loom enable`. The same command also
+> authorizes the capture and upload of that repo's Claude Code sessions, wherever capture is
+> installed on this machine, now or later. There is no read-only setting.
+
 ---
 
 ## What it changes on your machine
@@ -219,6 +258,7 @@ touches your global Python — the venv sits inside `~/.loom`. With `CLAUDE_CONF
 | `~/.claude/settings.json` | Adds one SessionEnd hook entry. Merged with `jq`, never overwritten; every other setting preserved. | timestamped `settings.json.bak-<ts>` |
 | `~/.claude/CLAUDE.md` | Adds one block between `<!-- loom:start -->` and `<!-- loom:end -->`: the rule that makes your agent run `loom check` when a task begins. Not one byte outside the markers is touched; the file is created if absent. | timestamped backup, or delete the block |
 | `~/.claude/skills/` | Three skills: `loom`, `loom-register`, `loom-feedback`. | delete the three directories |
+| `~/.agents/skills/` | Nothing, unless you run [`shared_skills.py`](#shared-skills): then `loom` and `loom-feedback`. | `python3 client/shared_skills.py remove` |
 | Scheduler | One job every 15 min running `loom process` — a systemd **user** timer where `systemctl --user` works, otherwise a crontab block tagged `# loom-process`. Replaced in place, never duplicated. | `install.sh --uninstall-trigger`; previous crontab saved under `~/.loom/backup/` |
 
 The scheduled job carries its own `LOOM_HOME` and the PATH from install time. That second
@@ -398,6 +438,9 @@ for the item `17.2`.
 - "No extract is available" is one answer for three cases: no such entry, an entry stored
   without an extract, and an entry you cannot read.
 
+Your agent can run it for you: ask for the detail. The skill tells it to do so only when you
+ask, and only for an entry that its lookup printed.
+
 The command makes one request, which holds the entry's id and not the text you look for. The
 server answers with the whole extract, which your teammate's client redacted before the
 upload, and **your machine looks for the text in it**. The server does not search extracts:
@@ -559,7 +602,8 @@ a `jq` filter that strips only Loom's hook and leaves your other settings untouc
 
 1. Remove the SessionEnd hook from `~/.claude/settings.json`.
 2. Remove the block from `~/.claude/CLAUDE.md`.
-3. Remove the loom skills from `~/.claude/skills/`.
+3. Remove the loom skills from `~/.claude/skills/`, and the [shared ones](#shared-skills) if
+   you installed them.
 4. Remove the scheduled job, before the next step.
 5. `rm -rf ~/.loom` (this also removes the venv).
 
