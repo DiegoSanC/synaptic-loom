@@ -487,6 +487,22 @@ def test_timeline_filters(ui, seeded, params, expected):
     assert _ids(rows, "entry") == expected
 
 
+@pytest.mark.parametrize("before", ["²", "٣", "9" * 5000],
+                         ids=["superscript", "arabic", "5000 digits"])
+def test_a_timeline_cursor_that_is_no_entry_id_is_the_same_404_as_any_other(ui, seeded, before):
+    path = f"/ui/projects/{seeded['alpha']}"
+    other = ui.get(path, params={"tab": "timeline", "before": "x"})
+    answer = ui.get(path, params={"tab": "timeline", "before": before})
+
+    assert other.status_code == 404
+    assert (answer.status_code, answer.text) == (404, other.text)
+
+
+def test_a_timeline_cursor_may_be_as_large_as_the_largest_row_id(ui, seeded):
+    page = _project_page(ui, seeded, tab="timeline", before="9223372036854775807")
+    assert _ids(_section(page, "timeline"), "entry") == ["6", "5", "4", "3", "2", "1"]
+
+
 # --------------------------------------------------------------------------- #
 # B — the `curation` tab (AC-12: feedback is NAMED here)                       #
 # --------------------------------------------------------------------------- #

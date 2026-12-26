@@ -69,7 +69,8 @@ def _count(conn, table: str) -> int:
 # --------------------------------------------------------------------------- #
 TABLES = {"users", "projects", "project_paths", "entries", "entry_item_types", "entry_items",
           "entry_links", "item_links", "device_tokens", "enrolment_codes", "ui_login_codes",
-          "ui_sessions", "recall_events", "recall_feedback", "auth_events", "entry_extracts"}
+          "ui_sessions", "recall_events", "recall_feedback", "auth_events", "entry_extracts",
+          "access_requirement"}
 
 
 def _tables(conn) -> set[str]:
@@ -227,7 +228,7 @@ def test_a_new_database_states_its_version_and_its_text_format(url):
     with _owner(url) as owner:
         found = owner.execute("SELECT * FROM loom_schema")
         assert [column.name for column in found.description] == ["version", "text_format"]
-        assert found.fetchall() == [(1, 1)]
+        assert found.fetchall() == [(2, 1)]
 
 
 # What each change leaves is not a database this server wrote, or it cannot tell.
@@ -304,7 +305,7 @@ def test_a_start_that_waited_reads_the_format_again_under_the_lock(url, monkeypa
     holder = db.connect()
     holder.begin()
     holder.execute("CREATE TABLE loom_schema (version BIGINT NOT NULL)")
-    holder.execute("INSERT INTO loom_schema VALUES (1)")
+    holder.execute("INSERT INTO loom_schema VALUES (2)")
     begin, waiting = storage.PostgresConnection.begin, threading.Event()
 
     def begin_and_say(conn, *args, **kwargs):
@@ -322,7 +323,7 @@ def test_a_start_that_waited_reads_the_format_again_under_the_lock(url, monkeypa
     finally:
         holder.close()
     assert _everything(url)[0] == ["loom_schema"]
-    assert len(pg_schema.MIGRATIONS) == 1
+    assert len(pg_schema.MIGRATIONS) == 2
 
 
 @pytest.mark.parametrize("sql", [

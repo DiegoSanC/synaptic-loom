@@ -429,6 +429,50 @@ An older client works against the new server: its entries have no session time a
 no origin. Rolling the image back after step 2 keeps the values already stored, although the
 old image does not serve them; what it accepts in that window is stored without them.
 
+#### A database that requires an access policy (D27)
+
+A server plugin may decide which projects each user reaches. **The plugin, not the server,
+records in the database that its policy is needed**, when it writes a rule that limits
+access. With that record, a server without the policy does not start, and the last lines of
+its log name both:
+
+```
+RuntimeError: this database requires the access policy 'example', version 2 or later; the policy in use is none. …
+Application startup failed. Exiting.
+```
+
+- `the policy in use is none`: the image has no plugin that provides one. Another name, or a
+  lower version: it has another plugin, or an older copy.
+- **The fix is the image, not the database:** deploy one that has the plugin, at that version
+  or later. The data is untouched, and a restored backup asks for the same policy.
+
+`access-requirement` prints the record. It works while the server is down, from any process
+that can open the database, on SQLite and on PostgreSQL:
+
+```bash
+.venv/bin/python -m server.admin access-requirement
+# -> A server starts on this database only with the access policy 'example', version 2 or later (since …).
+# Compose: the container does not stay up for `exec`, so start one for the command.
+docker compose run --rm --no-deps loom python -m server.admin access-requirement
+```
+
+`access-requirement --clear` removes the record. It is for whoever stops using the plugin.
+**From the next start without the policy, every user of the server reads every project.**
+
+**Without the record, a server without the plugin starts, and every user reads every
+project.** Installing the plugin does not, by itself, write it. So run
+`access-requirement` before you remove or replace the plugin, and after a restore. If it
+answers `No access policy is required to start a server on this database.`, nothing stops a
+server that lacks the plugin, whatever the plugin limits today.
+
+Two more cases that the record does not cover:
+
+- **An image from before D27 does not look for it**, on SQLite or on PostgreSQL: it starts, and
+  shows every project to every user. Never open a database whose plugin limits access with such
+  an image, and do not roll back to one. This includes a copy restored from a backup.
+- A backup from before a rule was written does not hold that rule. After a restore, check the
+  plugin's rules before you let users in.
+
 #### Rollback restores the IMAGE, not the data
 
 Fly's own wording. `fly deploy --image` puts an old image back; it does **not** roll back
@@ -951,6 +995,7 @@ export LOOM_DB=~/.loom-server/loom.db
 .venv/bin/python -m server.admin extracts --remote github.com/org/repo off        # D22: stop keeping its extracts
 .venv/bin/python -m server.admin extracts --remote github.com/org/repo off --purge  # …and delete the stored ones
 .venv/bin/python -m server.admin extracts --remote github.com/org/repo on
+.venv/bin/python -m server.admin access-requirement                               # D27: the access policy this database needs (§2)
 # Break-glass: a permanent token printed once (pre-#20 flow; still valid, never expires)
 .venv/bin/python -m server.admin adduser --name dev2 --email dev2@example.test
 ```

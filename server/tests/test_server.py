@@ -168,6 +168,25 @@ def test_failed_auth_allowance_recovers_after_one_minute(client, clock):
     assert client.get("/api/projects", headers=headers).status_code == 401
 
 
+def test_the_wait_is_counted_from_the_first_failure_not_from_the_last(client, clock):
+    """Ten failures, 3 s apart: the first leaves the window 60 s after it was made, which is
+    30 s after the eleventh attempt. Counted from the last failure it would be 57 s."""
+    headers = {
+        "Authorization": "Bearer always-invalid",
+        "Fly-Client-IP": "203.0.113.25",
+    }
+
+    for _ in range(10):
+        assert client.get("/api/projects", headers=headers).status_code == 401
+        clock[0] += 3
+
+    limited = client.get("/api/projects", headers=headers)
+    assert (limited.status_code, limited.headers["Retry-After"]) == (429, "30")
+
+    clock[0] += 30
+    assert client.get("/api/projects", headers=headers).status_code == 401
+
+
 def test_successful_authentication_does_not_consume_the_failure_allowance(
         client, user_factory):
     user = user_factory("dev1")

@@ -140,9 +140,15 @@ _VERSION_1 = (
         entry_id BIGINT PRIMARY KEY REFERENCES entries(id),
         body BYTEA NOT NULL, chars BIGINT NOT NULL, created_at {_TEXT} NOT NULL)""",
 )
-MIGRATIONS: tuple[tuple[str, ...], ...] = (_VERSION_1,)
+# The access policy that the database requires (D27): at most one row.
+_VERSION_2 = (
+    f"""CREATE TABLE access_requirement (
+        id BIGINT PRIMARY KEY CHECK (id = 1), policy {_TEXT} NOT NULL,
+        min_version BIGINT NOT NULL, set_at {_TEXT} NOT NULL)""",
+)
+MIGRATIONS: tuple[tuple[str, ...], ...] = (_VERSION_1, _VERSION_2)
 
-_TABLES = [name for statement in _VERSION_1
+_TABLES = [name for step in MIGRATIONS for statement in step
            for name in re.findall(r"^CREATE TABLE (\w+)", statement)]
 
 

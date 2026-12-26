@@ -169,9 +169,8 @@ CASES = {
         Ask({"project_id": 1}), Ask({"project_id": 1}, {"type": "fact"}),
         Ask({"project_id": 1}, {"limit": 1}), Ask({"project_id": 1}, {"since": "2026-02-02"}),
         Ask({"project_id": 1}, {"limit": 2}),    # all it holds: `has_more` is false
-        Ask({"project_id": 1}, {"q": "webhook"}, known="rank"),
-        Ask({"project_id": 1}, {"q": "webhook unheard", "fallback": "any_term"},
-            known="rank"),
+        Ask({"project_id": 1}, {"q": "webhook"}),
+        Ask({"project_id": 1}, {"q": "webhook unheard", "fallback": "any_term"}),
         Ask({"project_id": 1}, {"q": "retries deadline", "fallback": "any_term"},
             known="order"),
         Ask({"project_id": 1}, {"q": "retries OR deadline", "limit": 1}, known="order")],
@@ -183,7 +182,11 @@ CASES = {
             {"show_replaced": "1"}, {"tab": "current"}, {"tab": "timeline"},
             {"tab": "timeline", "author": "dev2"}, {"tab": "timeline", "since": "2026-02-02"},
             {"tab": "timeline", "since": "yesterday"}, {"tab": "timeline", "before": "5"},
-            {"tab": "curation"})],
+            {"tab": "curation"},
+            # Every parameter of the tab in one request; `curation` has none.
+            {"tab": "current", "type": "fact", "author": "dev1", "q": "deadline",
+             "show_replaced": "1"},
+            {"tab": "timeline", "author": "dev1", "since": "2026-02-01", "before": "5"})],
     ("GET", "/ui/items/{entry_id:int}.{ordinal:int}"): [
         Ask({"entry_id": entry_id, "ordinal": 1}) for entry_id in (3, 4, 5, 1)],
     ("GET", "/ui/entries/{entry_id:int}"): [
@@ -198,12 +201,12 @@ CASES = {
 # The answers that differ                                                      #
 # --------------------------------------------------------------------------- #
 def _registration(hidden, missing):
-    """A remote, or a path of one machine, belongs to one project of the whole server. The
-    lookup that would name that project finds none in scope, the insert meets the unique
-    constraint, and the answer is the generic fault. It names no project, but a remote that
-    nobody registered is created."""
-    assert hidden[:2] == (500, {"error": "internal_error",
-                                "detail": "The server could not complete the request."})
+    """A remote, or a path of one machine, belongs to one project of the whole server, so
+    this one cannot be registered again. The refusal names no project, but a remote that
+    nobody registered is created: whoever already knows the remote learns that it is taken."""
+    assert hidden[:2] == (422, {"error": "remote_not_available",
+                                "detail": "This remote cannot be registered with your "
+                                          "account. Ask an administrator of this server."})
     assert missing[0] == 201
     assert not hidden.written
 
@@ -218,32 +221,20 @@ def _duplicate_entry(hidden, missing):
     assert not hidden.written
 
 
-def _rank(hidden, missing):
-    """`bm25` weighs a word by its frequency in the whole index, and an entry by its length
-    against the average of the whole index, which holds every project. The hits and every
-    other field are the same; the number is not. In these cases the order is the same too,
-    because the two entries match alike; `_order` is where it is not."""
-    def split(answer):
-        ranks = [entry.pop("rank") for entry in answer.body["entries"]]
-        return answer[:2], ranks
-
-    assert hidden.written == missing.written
-    (hidden, hidden_ranks), (missing, missing_ranks) = split(hidden), split(missing)
-    assert hidden == missing and hidden[0] == 200
-    assert len(hidden_ranks) == len(missing_ranks) == 2
-    assert hidden_ranks != missing_ranks
-
-
 def _order(hidden, missing):
-    """The hits are sorted by the number of `_rank`, and `limit` cuts after the sort. So a
-    hidden project can change which hit comes first, and which hits a page holds. Here entry 1 holds one word and entry 2 the other: they weigh the same,
-    and the newer entry is first, until the hidden project makes the word of entry 2 the more
-    frequent one."""
+    """`bm25` weighs a word by its frequency in the whole index, and an entry by its length
+    against the average of the whole index, which holds every project. The hits are sorted
+    by that number, and `limit` cuts after the sort. So a hidden project can change which hit
+    comes first, and which hits a page holds; `rank` says only the position. Here entry 1
+    holds one word and entry 2 the other: they weigh the same, and the newer entry is first,
+    until the hidden project makes the word of entry 2 the more frequent one."""
     page = len(missing.body["entries"])
     assert page in (1, 2)
     assert [entry["id"] for entry in missing.body["entries"]] == [2, 1][:page]
     assert [entry["id"] for entry in hidden.body["entries"]] == [1, 2][:page]
     assert hidden.status == missing.status == 200
+    assert [entry["rank"] for entry in hidden.body["entries"]] == [-1.0, -0.5][:page]
+    assert [entry["rank"] for entry in missing.body["entries"]] == [-1.0, -0.5][:page]
     assert hidden.body["has_more"] == missing.body["has_more"] == (page == 1)
     assert hidden.written == missing.written
 
@@ -257,7 +248,7 @@ def _created_id(hidden, missing):
     assert hidden_id > missing_id
 
 
-KNOWN = {"registration": _registration, "duplicate_entry": _duplicate_entry, "rank": _rank,
+KNOWN = {"registration": _registration, "duplicate_entry": _duplicate_entry,
          "order": _order, "created_id": _created_id}
 
 
@@ -266,7 +257,6 @@ def test_the_answers_known_to_differ_are_exactly_these():
             if ask.known is not None} == {
         (("POST", "/api/projects"), "registration"),
         (("POST", "/api/entries"), "duplicate_entry"),
-        (("GET", "/api/projects/{project_id}/entries"), "rank"),
         (("GET", "/api/projects/{project_id}/entries"), "order"),
         (("POST", "/api/projects"), "created_id"),
         (("POST", "/api/entries"), "created_id"),
@@ -274,7 +264,7 @@ def test_the_answers_known_to_differ_are_exactly_these():
         (("POST", "/api/item-links"), "created_id"),
         (("POST", "/api/feedback"), "created_id"),
     }
-    assert set(KNOWN) == {"registration", "duplicate_entry", "rank", "order", "created_id"}
+    assert set(KNOWN) == {"registration", "duplicate_entry", "order", "created_id"}
 
 
 # --------------------------------------------------------------------------- #
@@ -355,6 +345,17 @@ def test_a_hidden_project_answers_as_a_missing_one(send, route):
             # The length follows the body, which is what is known to differ.
             assert ({**hidden.headers, "content-length": None}
                     == {**missing.headers, "content-length": None}), ask
+
+
+@pytest.mark.parametrize("route", [route for route in PROJECT_ROUTES
+                                   if route[1].startswith("/ui/")], ids=" ".join)
+def test_head_of_a_page_answers_for_a_hidden_project_as_for_a_missing_one(send, route):
+    """The pages answer `HEAD` too, and a handler could treat it in another way."""
+    head = ("HEAD", route[1])
+    for ask in CASES[route]:
+        hidden = send(head, ask, VISIBLE, hidden=True)
+        assert hidden == send(head, ask, VISIBLE, hidden=False), ask
+        assert hidden.status == send(route, ask, VISIBLE, hidden=True).status, ask
 
 
 def _reaches_the_hidden_project(send, route, ask) -> bool:

@@ -404,7 +404,11 @@ def read_view(conn: Connection) -> Iterator[None]:
     try:
         yield
     finally:
-        conn.rollback()
+        if is_postgres(conn):
+            conn.rollback()
+        elif conn.in_transaction:
+            # In SQL: `rollback()` does nothing on a connection opened with `autocommit=True`.
+            conn.execute("ROLLBACK")
 
 
 def insert(conn: Connection, sql: str, params: Sequence) -> int:

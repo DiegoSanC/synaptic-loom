@@ -243,6 +243,13 @@ only adds to them.
 > it starts, shows some texts wrong and can write texts that later images cannot read correctly.
 > Nothing repairs them. If it ran, stop it and restore a backup from before that.
 
+> **Never open a database that requires an access policy with an image from before access
+> policies**, on PostgreSQL or on SQLite, nor a copy restored from it. That image does not read the
+> table `access_requirement`, so it does not stop: it starts, and every user reads every project.
+> Before you go back to an older image, run `python -m server.admin access-requirement` with the
+> current one. RUNBOOK §2, "A database that requires an access policy (D27)", explains the record
+> and when it can be missing.
+
 If you moved a team from SQLite to PostgreSQL and want to go back, start the previous
 checkout with its own `.env` and volume. Entries written to PostgreSQL in the meantime stay
 there.
@@ -295,7 +302,8 @@ Every other character is stored as it is, so most texts look the same.
 ### Search on PostgreSQL
 
 The order of the results, their `rank` and their snippets can differ from SQLite's. A snippet near
-a U+0000 is an example.
+a U+0000 is an example. For a user whose access policy gives less than every project, `rank` is the
+position of the hit on both: `-1`, `-0.5`, and so on.
 
 **Open limit:** for characters that Unicode added or changed after version 6.1, and for a query
 nested deeper than 32 levels, PostgreSQL can also find other entries than SQLite, or

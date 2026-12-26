@@ -72,12 +72,16 @@ From your checkout of the repository:
 bash client/install.sh --uninstall-trigger
 ```
 
+If you installed with a different `LOOM_HOME`, put it before the command:
+`LOOM_HOME=<dir> bash client/install.sh --uninstall-trigger`. Without it the job is removed
+too, but the copy of your crontab goes to `~/.loom/backup/`, which step 2 then does not delete.
+
 It removes the systemd user timer and the crontab block tagged `# loom-process`, whichever
 this machine has, and keeps every other crontab entry. Without this step the scheduler still
 starts `~/.loom/venv/bin/loom` every 15 minutes after step 2 has deleted it. Before it changes
-a crontab it saves a copy in `~/.loom/backup/`, so if you run it after step 2, that directory
-is there again: delete it. If the checkout is gone, `docs/RUNBOOK.md` has the commands to do it
-by hand.
+a crontab it saves a copy in `~/.loom/backup/`, or in `<dir>/backup/` when you put
+`LOOM_HOME=<dir>` before the command. So if you run it after step 2, that directory is there
+again: delete it. If the checkout is gone, `docs/RUNBOOK.md` has the commands to do it by hand.
 
 ## 2. Delete the local state
 

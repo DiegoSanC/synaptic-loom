@@ -299,7 +299,9 @@ actually leaves your machine" has the details.
 Everything after "it is running and people can enrol" is `docs/RUNBOOK.md`: deploys and
 what to watch afterwards, backups and the restore drill (§3a), rollback (§3), adding and
 removing machines (§4), curation (§6). Read §0 first — it tells you which topology is
-authoritative and which sections are rollback history.
+authoritative and which sections are rollback history. If the server stops at start with
+`this database requires the access policy …`, that is §2 → "A database that requires an
+access policy (D27)".
 
 ---
 

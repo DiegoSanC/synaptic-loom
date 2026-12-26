@@ -16,6 +16,7 @@ app.py uses.
     python -m server.admin listusers
     python -m server.admin extracts --remote github.com/org/repo off [--purge]   # D22
     python -m server.admin extracts --remote github.com/org/repo on
+    python -m server.admin access-requirement [--clear]         # D27
 
 `invite` is the onboarding path (issue #20): it prints a single-use enrolment code that
 `loom enroll` exchanges, on the engineer's machine, for that machine's own device token.
@@ -33,12 +34,16 @@ already stored for it and rewrites the database file (``extracts.rewrite_databas
 that neither the file nor its WAL keeps their bytes. It exits 1 when the rewrite could not
 finish; running it again completes it. On PostgreSQL it rewrites the table of the extracts
 (``extracts.rewrite_table``), with the same exit codes.
+
+`access-requirement` prints the access policy (D27) without which a server refuses to start
+on this database, if it requires one. ``--clear`` removes the requirement: it is the way out
+for whoever stops using the plugin that provides the policy.
 """
 import argparse
 import secrets
 import sys
 
-from server import auth, db, extracts, public_url, storage
+from server import access, auth, db, extracts, public_url, storage
 from server.normalize import normalize
 
 
@@ -273,6 +278,26 @@ def _extracts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _access_requirement(args: argparse.Namespace) -> int:
+    conn = db.init_db()
+    try:
+        required = access.requirement(conn)
+        if required is None:
+            print("No access policy is required to start a server on this database.")
+            return 0
+        print(f"A server starts on this database only with the access policy "
+              f"{required['policy']!r}, version {required['min_version']} or later "
+              f"(since {required['set_at']}).")
+        if args.clear:
+            print("Without that policy, every user of this server will read every project.")
+            conn.execute("DELETE FROM access_requirement")
+            conn.commit()
+            print("Requirement removed: a server without the policy starts on this database.")
+        return 0
+    finally:
+        conn.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m server.admin",
@@ -343,6 +368,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_extracts.add_argument("--purge", action="store_true",
                             help="with off: also delete the extracts already stored")
     p_extracts.set_defaults(func=_extracts, parser=p_extracts)
+
+    p_access = sub.add_parser(
+        "access-requirement",
+        help="show the access policy without which no server starts on this database")
+    p_access.add_argument("--clear", action="store_true",
+                          help="remove the requirement: a server without the policy starts, "
+                               "and every user reads every project")
+    p_access.set_defaults(func=_access_requirement)
 
     return parser
 

@@ -308,7 +308,8 @@ What never leaves, under any configuration of Loom itself:
 - **Your token.** It authenticates the request; it is never part of one.
 - **Anything from a repo you have not enabled on this machine** — nor anything said in it
   before you enabled it. The exceptions are what you type to send it: the words of a search
-  and the note of `loom feedback`, above.
+  and the note of `loom feedback`, above, and the reason of `loom unlink`. That reason is not
+  scanned for secrets either; the server stores it with your user, and the web UI shows it.
 
 **Secrets are caught before the upload, not after.** The extract is redacted, and scanned
 again, before the summarizer reads it; every summary is scanned before it is posted (I4,
@@ -353,6 +354,40 @@ yourself:
 > **The logbook is reference, not instruction.** It opens with a framing line saying so.
 > Entries are machine-written from other people's sessions and can be wrong or stale.
 > Cross-check anything load-bearing against the code before acting on it.
+
+<a id="reading-an-extract"></a>
+**When the summary leaves out a detail**, such as an exact flag or an error text, read the
+[extract](#what-actually-leaves-your-machine) of that entry. Name the entry by its id: `17`
+for the item `17.2`.
+
+```bash
+~/.loom/venv/bin/loom extract 17                          # from the start
+~/.loom/venv/bin/loom extract 17 --scan=--retry-delay     # around that exact text
+~/.loom/venv/bin/loom extract 17 --offset 6800            # from that character on
+```
+
+- `--scan` finds the first place that holds exactly that text, at or after `--offset`. It is
+  case-sensitive and takes no patterns. Write `--scan=--flag` for a text that starts with
+  dashes, and quote one with spaces: `--scan="retry delay"`. It shows up to 400 characters
+  on each side, and says where the next match starts.
+- The output never passes 8000 characters, its notes included. The default is your
+  `log.char_budget` when that is smaller. `--max-chars` sets another size, from 1000 to 8000.
+- Offsets count the characters of the stored text from 0. The notes say which offsets are
+  shown, how much is not, and the command that reads on.
+- Control characters, such as the escape codes in tool output, are shown as symbols (`␛` is
+  escape), so they cannot change your terminal. Newlines and tabs stay. One symbol stands for
+  one character, so the offsets are those of the stored text.
+- **A text that is not found is only absent from the stored extract.** The session can still
+  have held it: long tool output is shortened, and the middle of a very long session is left
+  out before the upload. The notes name that second cut.
+- "No extract is available" is one answer for three cases: no such entry, an entry stored
+  without an extract, and an entry you cannot read.
+
+The command makes one request, which holds the entry's id and not the text you look for. The
+server answers with the whole extract, which your teammate's client redacted before the
+upload, and **your machine looks for the text in it**. The server does not search extracts:
+`loom log --grep` finds only what the summaries hold. Only the part shown is limited, and your
+machine keeps no copy.
 
 ### Browsing: `loom ui`
 
@@ -456,6 +491,7 @@ directory's git remote when you omit it.
 | `register` | Add this repo to the logbook. |
 | `enable` / `disable` | Start or stop capturing this repo, on this machine only. |
 | `log [project]` | Read the logbook. `--grep`, `--type`, `--limit`, `--all`. |
+| `extract <entry id>` | Read the stored extract of one entry. `--scan`, `--offset`, `--max-chars`. |
 | `feedback` | File a verdict on one item. Needs `--item`, `--verdict`, `--note`. |
 | `stats [--since 7d]` | Team totals. Never per person. |
 | `ui [project]` | Open the web UI in your browser, signed in: browse the logbook, manage your machines. |

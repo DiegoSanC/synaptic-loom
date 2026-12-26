@@ -9,6 +9,7 @@ Implements the normative contracts of DESIGN.md §6.2. Cross-cutting rules:
 """
 import logging
 import os
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -27,6 +28,10 @@ from server import (access, auth, auth_events, client_ip, db, extracts, feedback
 from server import ui_admin, ui_machines  # noqa: F401
 from server.normalize import normalize
 from server.rate_limit import RateLimiter
+
+# First: what follows replaces the application, its limiters and its settings when this
+# module is reloaded, and sets the level of loggers that the whole process shares.
+plugins.refuse_another_load()
 
 VERSION = "0.1.0"
 HSTS_HEADER = "max-age=31536000; includeSubDomains"
@@ -91,6 +96,7 @@ async def lifespan(app: FastAPI):
     # Ensure the schema on the configured DB at startup (idempotent).
     conn = db.init_db()
     try:
+        access.verify(conn)  # D27: before anything else reads the database
         STORAGE_LOG.info("storage %s", storage.describe(conn))
         _log_orphan_count(conn)
         auth_events.prune(conn)  # client_ip is personal data (D20, DESIGN §6.4)
@@ -202,6 +208,26 @@ def _conflict(row: storage.Row) -> JSONResponse:
         registered_by=row["created_by"],
         registered_at=row["created_at"],
     )
+
+
+def _taken(conn: storage.Connection, exc: Exception, table: str, key: tuple,
+           lookup: Callable[[], storage.Row | None]) -> JSONResponse:
+    """The answer when the insert of a project met the unique ``key`` of ``table``: its
+    remote, or its path, belongs to a project that the lookup before the insert did not find.
+
+    ``lookup`` is that same lookup, made again after the rollback. It finds the project when
+    another request registered it in between. When it does not, the project is outside the
+    user's scope (D27), and the answer says nothing about it. Never a ``409``: `loom register`
+    reads one as "already registered" and enables capture for a project its listing will not
+    show. Any other violation, one of this key by another value included, is raised again.
+    """
+    if not storage.already_stored(conn, exc, table, *key):
+        raise exc
+    if (existing := lookup()) is not None:
+        return _conflict(existing)
+    return _err(422, "remote_not_available",
+                "This remote cannot be registered with your account. "
+                "Ask an administrator of this server.")
 
 
 # --------------------------------------------------------------------------- #
@@ -882,14 +908,9 @@ def create_project(payload: ProjectCreate, request: Request):
                 )
                 conn.commit()
             except storage.INTEGRITY_ERRORS as exc:
-                # Race: another registration created the same remote between check and insert.
                 conn.rollback()
-                if not storage.is_duplicate(exc, "projects"):
-                    raise
-                existing = _project_by_remote(conn, scope, canonical)
-                if existing is None:
-                    raise  # a conflict is told only about a project in scope (D25)
-                return _conflict(existing)
+                return _taken(conn, exc, "projects", (canonical,),
+                              lambda: _project_by_remote(conn, scope, canonical))
             return JSONResponse(
                 status_code=201,
                 # D22: a new project keeps extracts (the column's default).
@@ -916,14 +937,11 @@ def create_project(payload: ProjectCreate, request: Request):
                 )
                 conn.commit()
             except storage.INTEGRITY_ERRORS as exc:
-                # UNIQUE(user_id, hostname, path): the path was already registered (race).
-                conn.rollback()
-                if not storage.is_duplicate(exc, "project_paths"):
-                    raise
-                existing = _project_by_path(conn, scope, uid, payload.hostname, payload.path)
-                if existing is None:
-                    raise  # as for a remote
-                return _conflict(existing)
+                conn.rollback()    # the project's row too
+                return _taken(conn, exc, "project_paths",
+                              (uid, payload.hostname, payload.path),
+                              lambda: _project_by_path(conn, scope, uid, payload.hostname,
+                                                       payload.path))
             return JSONResponse(
                 status_code=201,
                 content={"id": pid, "canonical_remote": None, "name": name,

@@ -292,6 +292,9 @@ def home(request: Request):
 
 
 TABS = (("current", "Current"), ("timeline", "Timeline"), ("curation", "Curation"))
+# An entry id, in at most the digits of the largest one (`db.MAX_ROW_ID`). ASCII digits only:
+# `str.isdigit` also takes characters that `int` refuses.
+_CURSOR_RE = re.compile(r"[0-9]{1,19}")
 _EMPTY_CURRENT = {"groups": [], "digest": None, "unitemized": [], "authors": []}
 
 
@@ -317,7 +320,7 @@ def project_page(
         return not_found(request)
     if tab not in dict(TABS) or (item_type is not None and item_type not in search.ITEM_TYPES):
         return not_found(request)
-    if before is not None and not before.isdigit():
+    if before is not None and not _CURSOR_RE.fullmatch(before):
         return not_found(request)
     error, older_url, since_floor = None, None, None
     if since:

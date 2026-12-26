@@ -279,7 +279,8 @@ def _needs_backfill(conn: sqlite3.Connection) -> bool:
 # Search                                                                       #
 # --------------------------------------------------------------------------- #
 # The seven frozen response fields (phase1-api-contracts) + the two additive
-# ranking fields. `rank` is bm25: negative, ascending = best first.
+# ranking fields. `rank` is bm25: negative, ascending = best first. `search_entries`
+# replaces it under a scope that is not everything.
 _SELECT = (
     "SELECT e.id, u.name AS author, e.session_id, e.created_at, e.covered_from, "
     "e.covered_to, e.content_md, "
@@ -432,13 +433,14 @@ def search_entries(
     since: str | None = None,
     limit: int = DEFAULT_LIMIT,
     any_term: bool = False,
-) -> tuple[list[storage.Row], bool]:
+) -> tuple[list[storage.Row] | list[dict], bool]:
     """BM25-ranked hits with snippet/rank, none when the project is outside ``scope``.
     Raises InvalidQuery on FTS5 syntax errors.
 
     ``q`` is a user query, mapped to a MATCH expression by `_fts_expression`; it is
     always bound, never concatenated. Rows carry the seven frozen entry fields plus
-    ``snippet`` and ``rank`` (bm25: negative, ascending = best first). ``item_type``
+    ``snippet`` and ``rank`` (negative, ascending = best first: bm25 when ``scope`` is
+    everything, else ``-1/position``). ``item_type``
     must belong to `ITEM_TYPES`; ``since`` and ``limit`` behave as in the unranked
     listing, and ``has_more`` is decided by reading one row past ``limit``.
     """
@@ -464,8 +466,9 @@ def search_entries(
             # No statement runs, and a malformed expression is refused as inside the scope.
             pg_search_query.parse(match_expression, "content_md")
             return [], False
-        return on_postgres(conn, "entries", project_id, match_expression,
-                           item_type=item_type, since=since, limit=limit)
+        rows, has_more = on_postgres(conn, "entries", project_id, match_expression,
+                                     item_type=item_type, since=since, limit=limit)
+        return _positions(scope, rows), has_more
 
     # One row over the limit: the cheapest honest `has_more` (same trick as the
     # unranked listing).
@@ -487,7 +490,16 @@ def search_entries(
         cur.close()
 
     has_more = len(rows) > limit
-    return rows[:limit], has_more
+    return _positions(scope, rows[:limit]), has_more
+
+
+def _positions(scope: access.Scope, rows: list) -> list:
+    """``rows``, best first, with the position in place of ``rank`` unless ``scope`` is
+    everything. bm25 on SQLite weighs a word by its frequency in the index of every project,
+    so the number would tell how often the entries outside the scope hold it (D27)."""
+    if scope.everything:
+        return rows
+    return [{**dict(row), "rank": -1 / position} for position, row in enumerate(rows, start=1)]
 
 
 def _is_infrastructure_error(exc: sqlite3.OperationalError) -> bool:

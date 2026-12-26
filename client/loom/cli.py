@@ -25,6 +25,11 @@ Subcommands and exit semantics:
   it; ``--no-digest`` restores the uncapped, digest-free rendering. Exit 0; **1** if the
   project can't be resolved or the server rejects the query (its error code, no
   traceback).
+- ``extract <entry_id> [--scan LITERAL] [--offset N] [--max-chars N]`` — prints one entry's
+  stored extract (D22), or the part around the first exact ``LITERAL``, after the same
+  framing and within the same kind of budget (never over 8000 characters). One GET; nothing
+  is kept. Exit 0, also when the literal is not there; **1** if no extract is available or
+  the answer cannot be used; **2** for arguments that make no sense or a missing config.
 - ``curate [<project>] [--from <entry_id>] [--reset]`` — one batch curation pass
   (T.F5): the entries above the project's watermark are compared against their FTS5
   neighbours by ONE tool-less LLM pass, and the verdicts become ``entry_links`` rows.
@@ -69,8 +74,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from loom import (auth, curate, okf, plugins, processor, projects_local, scan_engine,
-                  undelivered)
+from loom import (auth, curate, extract_view, okf, plugins, processor, projects_local,
+                  scan_engine, undelivered)
 from loom.api_client import ApiClient, ServerUnreachable
 from loom.config import (
     CAPTURE_MODE_ALL_REGISTERED,
@@ -115,6 +120,9 @@ SHORT_PAGE_NOTE = ("(fewer entries than --limit: this page filled up with digest
                    "raise --limit to reach further back)")
 # Opens the ranked-hit snippet line printed before each `--grep` hit.
 SNIPPET_PREFIX = "match: "
+# A snippet printed UNDER the note that its hit was replaced is indented, so that it is not
+# read as opening the item on the next line, which is what a snippet at the margin does.
+NOTED_SNIPPET_INDENT = "  "
 
 # --- The digest section and the character budget (T.F6, t-budgeted-log) -------------
 # A rule of its own, in a different character from the entry separator: the digest is
@@ -176,6 +184,11 @@ MATCH_ANY_TERM = "any_term"
 ANY_TERM_NOTE = ("(no entry holds every word of this search; "
                  "these hold some of them, best first)")
 ANY_TERM_ITEMS = "each holding some of the words"
+# The one next step under a search that found nothing, or nothing but partial matches.
+# Fixed text: it can name no entry, so it cannot reveal one the reader is not shown.
+EMPTY_SEARCH_HINT = "(try again with fewer words, or with other words for the same thing)"
+PARTIAL_MATCH_HINT = ("(to narrow it, search again with words from a hit below, "
+                      "or with fewer words)")
 
 # Timeout for the git remote command (seconds): resolving the remote must not hang the CLI.
 GIT_TIMEOUT = 10
@@ -895,6 +908,31 @@ def _item_text(item: dict, *, show_all: bool) -> str:
     return note if note is not None else f"{_item_id(item)}  {item['text_md']}"
 
 
+def _item_hit(item: dict, *, show_all: bool) -> str:
+    """A matching item under ``--type``/``--grep``: its snippet, then its text.
+
+    An item printed as a note opens with the note, and what matched goes under it: a
+    reader who stops at the first line must not leave with the replaced wording.
+    """
+    snippet = _snippet_line(item) or ""
+    text = f"{_item_text(item, show_all=show_all)}\n"
+    if show_all or _item_note(item) is None:
+        return snippet + text
+    return text + (NOTED_SNIPPET_INDENT + snippet if snippet else "")
+
+
+def _replaced_title_item(title: str, items: list[dict]) -> dict | None:
+    """The replaced item ``title`` quotes, or ``None`` when the title still holds.
+
+    An entry's title is its first bold decision (`okf.extract_title`), so the first item
+    with that title is the one it was cut from. A duplicate is not a replaced decision.
+    """
+    item = next((i for i in items if okf.extract_title(i["text_md"]) == title), None)
+    if item is None or item.get("status") != "superseded" or _item_note(item) is None:
+        return None
+    return item
+
+
 def _with_item_ids(content: str, items: list[dict], *, show_all: bool) -> str:
     """``content`` with every item's text located in place and replaced by `_item_text`.
 
@@ -978,25 +1016,34 @@ def _entry_block(entry: dict, page: dict[int, dict], *, show_all: bool,
         if not matching:
             return ""
         loose = any(item.get("match_mode") == MATCH_ANY_TERM for item in matching)
-        lines = [rule, _entry_header(entry) + "\n",
-                 f"{json.dumps(_entry_title(entry.get('content_md') or ''), ensure_ascii=False)}"
-                 f"  ·  {len(matching)} of {len(items)} items"
-                 f"{', ' + ANY_TERM_ITEMS if loose else ''}\n", "\n"]
-        for item in matching:
-            snippet = _snippet_line(item)
-            if snippet is not None:
-                lines.append(snippet)
-            lines.append(_item_text(item, show_all=show_all) + "\n")
+        title = _entry_title(entry.get("content_md") or "")
+        quoted = None if show_all else _replaced_title_item(title, items)
+        lines = [rule, _entry_header(entry) + "\n"]
+        if quoted is not None:
+            lines.append(f"{_item_note(quoted)}\n")
+        lines.append(f"{json.dumps(title, ensure_ascii=False)}"
+                     f"  ·  {len(matching)} of {len(items)} items"
+                     f"{', ' + ANY_TERM_ITEMS if loose else ''}\n")
+        if any(item is quoted for item in matching):
+            # Its note is above the title, so all it has left to print is what matched.
+            matching = [item for item in matching if item is not quoted]
+            snippet = _snippet_line(quoted)
+            lines += [NOTED_SNIPPET_INDENT + snippet] if snippet is not None else []
+        if matching:
+            lines.append("\n")
+        lines += [_item_hit(item, show_all=show_all) for item in matching]
         lines.append("\n")
         return "".join(lines)
-    lines = [rule]
-    snippet = _snippet_line(entry)
-    if snippet is not None:
-        lines.append(snippet)
-    lines.append(_entry_header(entry) + "\n")
+    header = _entry_header(entry) + "\n"
+    snippet = _snippet_line(entry) or ""
+    if collapse is None:
+        lines = [rule, snippet, header]
+    elif snippet and served_status:
+        lines = [rule, header, collapse + "\n", NOTED_SNIPPET_INDENT + snippet]
+    else:       # `--whole-entries` (no `served_status`) keeps the order it has always had
+        lines = [rule, snippet, header, collapse + "\n"]
     if collapse is not None:
-        lines.append(collapse + "\n\n")
-        return "".join(lines)
+        return "".join(lines) + "\n"
     if items and not show_all:
         notes = [_item_note(item) for item in items]
         if all(note is not None for note in notes):
@@ -1084,11 +1131,19 @@ def _fit_to_budget(head: str, framing_len: int, blocks: list[str],
     return "".join(out)
 
 
+def _only_partly_matched(entry: dict, items: list[dict]) -> bool:
+    """No text of this hit holds every word: the page is loose, or each matching item is."""
+    matching = [item for item in items if item.get("match")]
+    return entry.get("match_mode") == MATCH_ANY_TERM or (
+        bool(matching) and all(i.get("match_mode") == MATCH_ANY_TERM for i in matching))
+
+
 def _render_log(entries: list[dict], *, empty_note: str, show_all: bool,
                 digest: dict | None, budget: int | None,
                 short_page: bool = False,
                 items: dict[int, list[dict]] | None = None,
-                filtered: bool = False, served_status: bool = False) -> str:
+                filtered: bool = False, served_status: bool = False,
+                hints: bool = False) -> str:
     # I5: the framing is ALWAYS first, even with no entries — and before any curation or
     # budget decision, so a collapsed or truncated view is still framed as unverified
     # data. It is also the one block that is never cut.
@@ -1109,10 +1164,17 @@ def _render_log(entries: list[dict], *, empty_note: str, show_all: bool,
                 for entry in entries]
     blocks = [block for block in rendered if block]
     hidden = rendered.count("")
+    # `blocks[0]` with the search's next step in it, when there is one to give.
+    hinted = None
+    all_partial = all(_only_partly_matched(entry, items.get(entry.get("id")) or [])
+                      for entry, block in zip(entries, rendered) if block)
+    if blocks and all_partial:
+        hinted = PARTIAL_MATCH_HINT + "\n\n" + blocks[0]
     if blocks and any(entry.get("match_mode") == MATCH_ANY_TERM for entry in page.values()):
         # Part of the first entry's block, not a block of its own: it is shown exactly
         # when an entry is, and the budget's "k of n entries" never counts it.
         blocks[0] = ANY_TERM_NOTE + "\n\n" + blocks[0]
+        hinted = f"{ANY_TERM_NOTE}\n{hinted}" if hinted is not None else None
     if not blocks:
         if short_page:
             # The page came back with fewer entries than asked for while the server said
@@ -1136,6 +1198,8 @@ def _render_log(entries: list[dict], *, empty_note: str, show_all: bool,
         # The note goes through the budget as a block of its own: a digest big enough to
         # overflow on its own must not escape the cap just because nothing follows it.
         blocks = [note + "\n"]
+        if not (short_page or entries):     # the other notes are not about the words
+            hinted = f"{note}\n{EMPTY_SEARCH_HINT}\n"
     else:
         if hidden:
             blocks.append(HIDDEN_BY_ITEMS_NOTE.format(n=hidden) + "\n")
@@ -1143,6 +1207,12 @@ def _render_log(entries: list[dict], *, empty_note: str, show_all: bool,
             blocks.append(SHORT_PAGE_NOTE + "\n")
     if budget is None:
         return head + "".join(blocks)
+    if hints and hinted is not None:
+        # The hint may cost the last, weakest entry its place, never the first one: when
+        # the budget cannot hold it beside the answer, the answer goes out without it.
+        text = _fit_to_budget(head, len(framing), [hinted, *blocks[1:]], budget)
+        if hinted in text:
+            return text
     return _fit_to_budget(head, len(framing), blocks, budget)
 
 
@@ -1150,7 +1220,8 @@ def _print_log(entries: list[dict], *, empty_note: str = EMPTY_LOG_NOTE,
                show_all: bool = False, digest: dict | None = None,
                budget: int | None = None, short_page: bool = False,
                items: dict[int, list[dict]] | None = None,
-               filtered: bool = False, served_status: bool = False) -> None:
+               filtered: bool = False, served_status: bool = False,
+               hints: bool = False) -> None:
     """Prints the logbook, digest first, capped at ``budget`` when one is given.
 
     ``digest``/``budget`` default OFF, which is the rendering ``--no-digest`` reaches:
@@ -1163,12 +1234,14 @@ def _print_log(entries: list[dict], *, empty_note: str = EMPTY_LOG_NOTE,
     digests.
 
     ``items``/``filtered``/``served_status`` (D13, slice D) default OFF too, which is
-    the rendering ``--whole-entries`` reaches: see `_entry_block`.
+    the rendering ``--whole-entries`` reaches: see `_entry_block`. ``hints`` (a word
+    search) adds its one next step, and only under a ``budget``: ``--no-digest`` keeps the
+    older rendering reachable (RT.4.2), as ``--all`` and ``--whole-entries`` do.
     """
     sys.stdout.write(_render_log(entries, empty_note=empty_note, show_all=show_all,
                                  digest=digest, budget=budget, short_page=short_page,
                                  items=items, filtered=filtered,
-                                 served_status=served_status))
+                                 served_status=served_status, hints=hints))
 
 
 def _get_entries(api: ApiClient, project_id: int, params: dict,
@@ -1396,7 +1469,75 @@ def cmd_log(args: argparse.Namespace) -> int:
         items=items,
         filtered=filtered,
         served_status=not whole,
+        hints=bool(args.grep) and not whole and not getattr(args, "all", False),
     )
+    return 0
+
+
+def _whole_number(what: str, low: int, high: int | None = None):
+    """An argparse type: a whole number in range, else ``what`` as the usage error."""
+    def parse(raw: str) -> int:
+        # 18 digits: past any row id, and never the ValueError of a very long int().
+        if raw.isascii() and raw.isdigit() and len(raw) <= 18:
+            if low <= int(raw) and (high is None or int(raw) <= high):
+                return int(raw)
+        raise argparse.ArgumentTypeError(what)
+    return parse
+
+
+def _scan_literal(raw: str) -> str:
+    if not raw:
+        raise argparse.ArgumentTypeError("the text to find cannot be empty")
+    return raw
+
+
+def cmd_extract(args: argparse.Namespace) -> int:
+    """One stored extract (D22), or the part of it around a literal, from one GET.
+
+    The literal is looked for here, in the redacted text the server returned, and never
+    sent: no search of the server reads an extract. No message shows any part of an answer
+    that is not the extract asked for: it could hold text of a session, without the framing.
+    """
+    cfg = _require_config()
+    if cfg is None:
+        return 2
+    entry_id = args.entry_id
+    try:
+        resp = ApiClient(cfg.server_url, cfg.token)._request(
+            "GET", f"/api/entries/{entry_id}/extract")
+    except ServerUnreachable as exc:
+        # The kind of failure only: the text of some of them quotes what was received.
+        print(f"Could not reach the server at {cfg.server_url} "
+              f"({type(exc.__cause__).__name__}).", file=sys.stderr)
+        return 1
+    if resp.status_code == 404:
+        # One message, whatever the cause or the body: which case it is tells a reader that
+        # an entry outside their scope exists (D25).
+        print("No extract is available for that entry: it may not exist, have no stored "
+              "extract or be one that you cannot read.", file=sys.stderr)
+        return 1
+    if resp.status_code != 200:
+        print(f"Server error: HTTP {resp.status_code}", file=sys.stderr)
+        if resp.status_code in (401, 403):
+            print(f"Hint: {auth.REJECTED_HINT}", file=sys.stderr)
+        return 1
+    try:
+        text = extract_view.text_of(resp.json(), entry_id)
+    except (ValueError, RecursionError):
+        text = None
+    if text is None:
+        print(f"The server's answer for entry {entry_id} is not a valid extract, so nothing "
+              "of it is shown.", file=sys.stderr)
+        return 1
+    if args.offset >= len(text):
+        print(f"--offset {args.offset} is past the end: the stored extract of entry "
+              f"{entry_id} has {len(text)} characters, so the last offset is "
+              f"{len(text) - 1}.", file=sys.stderr)
+        return 2
+    sys.stdout.write(extract_view.render(
+        entry_id, text, framing=REFERENCE_FRAMING, offset=args.offset, literal=args.scan,
+        budget=args.max_chars or min(cfg.log_char_budget, extract_view.MAX_CHARS),
+        page_size=args.max_chars))
     return 0
 
 
@@ -1558,7 +1699,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
     except (ValueError, KeyError, TypeError):
         print("Server error: /api/stats did not return the expected totals.", file=sys.stderr)
         return 1
-    lines = [f"Team totals, all projects, since {body.get('since') or 'the start'} "
+    lines = [f"Team totals, the projects you can read, since {body.get('since') or 'the start'} "
              "(never per person)",
              "Recalls:   " + " · ".join(f"{k} {v}" for k, v in recalls.items()),
              "Feedback:  " + " · ".join(f"{k} {v}" for k, v in verdicts.items())]
@@ -3372,7 +3513,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 # Parser / dispatch                                                            #
 # --------------------------------------------------------------------------- #
 _STRING_VALUE_OPTIONS = frozenset({"--token", "--server-url", "--grep", "--type", "--device-name",
-                                   "--item", "--note", "--since", "--reason"})
+                                   "--item", "--note", "--since", "--reason", "--scan"})
 
 
 def _bind_option_values(argv: list[str]) -> list[str]:
@@ -3448,6 +3589,31 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="Who is consulting: 'skill' (the agent, via /loom) or 'cli' "
                             "(a person; the default). Recorded server-side per read.")
     p_log.set_defaults(func=cmd_log)
+
+    p_extract = sub.add_parser(
+        "extract", help="Read one entry's stored extract, or find an exact text in it.")
+    p_extract.add_argument(
+        "entry_id", metavar="ENTRY_ID",
+        type=_whole_number("an entry id is a positive integer (for item 17.2 it is 17)", 1),
+        help="The entry's id, the number before the dot of an item id (17 for 17.2).")
+    p_extract.add_argument(
+        "--scan", metavar="LITERAL", type=_scan_literal,
+        help="Show the first place that holds exactly this text (case-sensitive), with "
+             "some context. Write --scan=--flag for a text that starts with dashes. This "
+             "machine looks for it in the redacted extract; it is never sent.")
+    p_extract.add_argument(
+        "--offset", metavar="N", default=0,
+        type=_whole_number("an offset is a whole number, 0 or more", 0),
+        help="Start at this character of the stored text, counted from 0 (default 0).")
+    p_extract.add_argument(
+        "--max-chars", dest="max_chars", metavar="N",
+        type=_whole_number("a size is a whole number of characters from "
+                           f"{extract_view.MIN_CHARS} to {extract_view.MAX_CHARS}",
+                           extract_view.MIN_CHARS, extract_view.MAX_CHARS),
+        help=f"Longest output, notes included: {extract_view.MIN_CHARS} to "
+             f"{extract_view.MAX_CHARS} (default: log.char_budget, at most "
+             f"{extract_view.MAX_CHARS}).")
+    p_extract.set_defaults(func=cmd_extract)
 
     p_feedback = sub.add_parser(
         "feedback", help="Say whether one logbook item helped (useful, not_applicable, stale).")

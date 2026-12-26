@@ -37,7 +37,7 @@ def test_feedback_on_a_printed_item_id_is_recorded_once_and_counted(logbook):  #
     stats = _cli(home, "stats")
     assert stats.returncode == 0, stats.stderr
     assert stats.stdout == (
-        "Team totals, all projects, since the start (never per person)\n"
+        "Team totals, the projects you can read, since the start (never per person)\n"
         "Recalls:   skill 1 · cli 0\n"
         "Feedback:  useful 1 · not_applicable 0 · stale 0\n"
         "Most useful items:\n"
