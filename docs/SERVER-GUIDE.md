@@ -957,16 +957,19 @@ server cannot damage what is already here**: a good copy is never replaced. A da
 - The server does not answer, or one run waits for it longer than an hour (`LOOM_PULL_TIMEOUT_S`).
   What arrived stays, and the next run continues.
 - A copy is damaged.
-- Another file is where a backup must go. On a disk that ignores the case (macOS), a copy renamed
-  to `loom-…t…z.db` has the name of the backup `loom-…T…Z.db`. The script leaves that file as it
-  is, and deletes no old copy until you give it another name.
+- The directory cannot be made or used.
+- Something else is where a backup must go: a directory, a link, or a file that appeared while the
+  backup arrived. On a disk that ignores the case (macOS), a copy renamed to `loom-…t…z.db` also
+  has the name of the backup `loom-…T…Z.db`. The script leaves it as it is, and deletes no old
+  copy until you give it another name.
 
 It deletes copies older than 30 days (`LOOM_PULL_KEEP_DAYS`), only when a recent one is here,
 and never the newest. To keep a copy for longer, rename it, for example to
 `loom-before-upgrade.db`: the script does not delete or check a file whose name is not exactly
-one that `backup.sh` gives. One other form of name is reserved for the script's own unfinished
-copies: `.loom-pull.` with exactly six letters or digits after it. It deletes such a file after a
-day, in the directory itself and not below it.
+one that `backup.sh` gives. Do that while no pull runs: the script looks at a name just before
+it stores a backup there, but not in the same instant. One other form of name is reserved for
+the script's own unfinished copies: `.loom-pull.` with exactly six letters or digits after it.
+It deletes such a file after a day, in the directory itself and not below it.
 
 The alert proves that a recent backup arrived whole. That it can be restored is what the drill
 proves (§8c).

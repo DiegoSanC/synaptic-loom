@@ -19,8 +19,11 @@
 #   name is not exactly one that backup.sh gives (a copy you renamed) is not deleted or checked.
 #   The one exception is this script's own unfinished copy: a file `.loom-pull.` with six letters
 #   or digits after it, in the directory itself, goes after a day.
-# - On a disk that ignores the case (macOS), such a file can stand where a backup must go. It
-#   fails then, and leaves the file and the old copies as they are.
+# - It replaces only a damaged copy: a regular file with exactly a backup's name. If something
+#   else has the name, or has it in another case on a disk that ignores the case (macOS), the
+#   script fails, and leaves that and the old copies as they are. It looks before a copy arrives
+#   and again just before the `mv`. An instant remains between the two. `mv -n` protects what
+#   takes the name then, but not a broken link on macOS, and not what replaces a damaged copy.
 #
 # Environment:
 #   LOOM_PULL_MAX_AGE_H   the alert: LOOM_BACKUP_INTERVAL + the time between two pulls + 1,
@@ -96,18 +99,50 @@ whole() {
   [ "$((page * (((b[28] * 256 + b[29]) * 256 + b[30]) * 256 + b[31])))" -eq "$(size "$1")" ]
 }
 
-# Does the disk find another file under this name? One that ignores the case does. The list of
-# the directory has each name as it is written.
-taken() {
+# What does the disk find under a backup's name: `nothing`, a regular `file` with exactly that
+# name, an `alias` (its name has another case, and the disk ignores that), or `other` (a
+# directory, a link)? The list of the directory has each name as it is written.
+found() {
   local entry
-  [ -e "$DEST/$1" ] || [ -L "$DEST/$1" ] || return 1
+  [ -e "$DEST/$1" ] || [ -L "$DEST/$1" ] || { echo nothing; return; }
   for entry in "$DEST"/*; do
-    [[ "${entry##*/}" != "$1" ]] || return 1
+    [[ "${entry##*/}" = "$1" ]] || continue
+    if [ -f "$entry" ] && ! [ -L "$entry" ]; then echo file; else echo other; fi
+    return
   done
+  echo alias
+}
+
+refuse() {
+  say "FAILED: $1 cannot be here: something else has that name, or has it in another case on a" \
+      "disk that ignores the case. Give that another name. Until then no old copy is deleted."
+  TAKEN=yes
+}
+
+# Give the copy in $PART its name. $2 is what found() said before the copy arrived, $3 its sum.
+store() {
+  local name="$1" before="$2" sum="$3"
+  case "$(found "$name")/$before" in
+    nothing/*) mv -n -- "$PART" "$DEST/$name" || true ;;
+    file/file) whole "$DEST/$name" || mv -f -- "$PART" "$DEST/$name" ;;
+  esac
+  # `mv -n` exits 0 when it moves nothing, and it moves INTO a directory: only the result counts.
+  # The same content under the name is another pull that was faster.
+  case "$(found "$name")" in
+    file)
+      if ! [ -e "$PART" ] || [ "$(sha256 "$DEST/$name" | cut -d' ' -f1)" = "$sum" ]; then
+        rm -f -- "$PART"
+        return
+      fi ;;
+    nothing) fail "$name arrived and could not be stored" ;;
+  esac
+  rm -f -- "$PART"
+  [ ! -d "$DEST/$name" ] || rm -f -- "$DEST/$name/${PART##*/}"
+  refuse "$name"
 }
 
 fetch() {
-  local name="$1" facts want sum
+  local name="$1" before="$2" facts want sum
   # shellcheck disable=SC2016
   facts="$(server 'cd "$LOOM_BACKUP_DIR" && if [ -e "$1" ]; then wc -c < "$1"; sha256sum < "$1"; fi' "$name")" \
     || fail "the server gave no size and checksum for $name"
@@ -118,7 +153,7 @@ fetch() {
   server 'cat "$LOOM_BACKUP_DIR/$1"' "$name" > "$PART" || fail "$name did not arrive"
   if [ "$(size "$PART")" = "$want" ] && [ "$(sha256 "$PART" | cut -d' ' -f1)" = "$sum" ] && whole "$PART"; then
     sync "$PART"
-    mv -f -- "$PART" "$DEST/$name"
+    store "$name" "$before" "$sum"
   else
     say "FAILED: $name arrived damaged ($(size "$PART") of $want bytes) and was not kept"
     BAD=yes
@@ -127,10 +162,13 @@ fetch() {
   PART=""
 }
 
-mkdir -p "$DEST" && chmod 700 "$DEST"
-# What a killed run left: exactly the names that `mktemp` makes in fetch().
+mkdir -p "$DEST" || fail "cannot use $DEST: it is not a directory, and cannot become one"
+chmod 700 "$DEST" || fail "cannot use $DEST: its mode cannot become 700"
+# What a killed run left: exactly the names that `mktemp` makes in fetch(). `/.` because $DEST
+# can be a link to the directory.
 x='[[:alnum:]]'
-find "$DEST" -maxdepth 1 -type f -name ".loom-pull.$x$x$x$x$x$x" -mtime +0 -exec rm -f -- {} +
+find "$DEST/." -mindepth 1 -maxdepth 1 -type f -name ".loom-pull.$x$x$x$x$x$x" -mtime +0 \
+  -exec rm -f -- {} +
 
 # shellcheck disable=SC2016
 listing="$(server 'ls "$LOOM_BACKUP_DIR"')" || fail "cannot list the backups on the server"
@@ -145,13 +183,12 @@ done
 
 for name in $names; do
   [[ "$name" = "$newest" || "$name" > "$expired" ]] || continue
-  if taken "$name"; then
-    say "FAILED: $name cannot be here: this disk ignores the case, and another file has that" \
-        "name in other letters. Rename that file. Until then no old copy is deleted."
-    TAKEN=yes
-  else
-    whole "$DEST/$name" || fetch "$name"
-  fi
+  here="$(found "$name")"
+  case "$here" in
+    alias) refuse "$name" ;;
+    other) whole "$DEST/$name" || refuse "$name" ;;      # a link to a good copy is a good copy
+    *) whole "$DEST/$name" || fetch "$name" "$here" ;;
+  esac
 done
 
 if [[ "$newest" < "$fresh" ]]; then

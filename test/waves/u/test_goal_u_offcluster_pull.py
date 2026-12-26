@@ -44,7 +44,7 @@ print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")
 """
 # It keeps all that the server sent in $FAKE_SENT. FAKE_CUT is a connection that ends early
 # and exits 0, FAKE_GARBLES one that changes a copy, FAKE_DOWN=quiet one that fails without a
-# word.
+# word. FAKE_DURING is what somebody does on this machine while a copy arrives.
 FAKE_KUBECTL = """#!/bin/sh
 case "$FAKE_DOWN" in
   "") ;;
@@ -59,6 +59,7 @@ esac
 export LOOM_BACKUP_DIR="$FAKE_SERVER" PATH="${0%/*}/container:$PATH"
 "$@" > "$FAKE_SENT.now" || exit
 cat "$FAKE_SENT.now" >> "$FAKE_SENT"
+if [ "$(wc -c < "$FAKE_SENT.now")" -gt 5000 ]; then sh -c "$FAKE_DURING" || exit; fi
 if [ -n "$FAKE_GARBLES" ] && [ "$(wc -c < "$FAKE_SENT.now")" -gt 5000 ]; then
   LC_ALL=C tr . , < "$FAKE_SENT.now"
 elif [ -n "$FAKE_CUT" ]; then head -c "$FAKE_CUT" "$FAKE_SENT.now"; else cat "$FAKE_SENT.now"; fi
@@ -111,12 +112,14 @@ class Machine:
         _database(self.server / name, name)
         return name
 
-    def pull(self, now: datetime, *options: str, **env: str) -> subprocess.CompletedProcess:
+    def pull(self, now: datetime, *options: str, to: Path | None = None,
+             **env: str) -> subprocess.CompletedProcess:
         self.sent.write_bytes(b"")
         return subprocess.run(
-            [BASH, *options, str(PULL_SH)], capture_output=True, text=True, timeout=60,
+            [BASH, *options, str(PULL_SH), *([str(to)] if to else [])],
+            capture_output=True, text=True, timeout=60,
             env={"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_DOWN": "",
-                 "FAKE_CUT": "", "FAKE_GARBLES": "", "FAKE_SENT": str(self.sent),
+                 "FAKE_CUT": "", "FAKE_GARBLES": "", "FAKE_DURING": "", "FAKE_SENT": str(self.sent),
                  "FAKE_NOW": str(now.timestamp()),
                  "FAKE_SERVER": str(self.server), **self.settings, **env})
 
@@ -370,6 +373,15 @@ def _plant_in_another_case(machine: Machine, name: str, what: str) -> Path:
     return file
 
 
+def _disk(tmp_path: Path, simulated: bool) -> tuple[dict[str, str], bool]:
+    """The environment for a pull, and whether its disk ignores the case."""
+    if simulated:
+        (tmp_path / "disk.sh").write_text(DISK_THAT_IGNORES_CASE, encoding="utf-8")
+        return {"BASH_ENV": str(tmp_path / "disk.sh")}, True
+    (tmp_path / "probe").touch()
+    return {}, (tmp_path / "PROBE").exists()
+
+
 @pytest.mark.parametrize("simulated", [False, True], ids=["this-disk", "disk-ignores-case"])
 @pytest.mark.parametrize("which, what", [
     ("newest", "whole"), ("newest", "cut"), ("older", "whole"), ("older", "link")])
@@ -384,13 +396,9 @@ def test_a_file_with_a_backups_name_in_another_case_is_not_taken_for_it(
     names = {"older": machine.backup(START - timedelta(hours=6)), "newest": machine.backup(START)}
     theirs = _plant_in_another_case(machine, names[which], what)
     before = _content(theirs)
-    env = {}
-    if simulated:
-        (tmp_path / "disk.sh").write_text(DISK_THAT_IGNORES_CASE, encoding="utf-8")
-        env["BASH_ENV"] = str(tmp_path / "disk.sh")
-    (tmp_path / "probe").touch()
+    env, ignores_case = _disk(tmp_path, simulated)
     done = machine.pull(START, **env)
-    if simulated or (tmp_path / "PROBE").exists():
+    if ignores_case:
         [other] = set(names.values()) - {names[which]}
         assert done.returncode != 0, "the backup is not here"
         assert "loom-pull: FAILED" in done.stderr and names[which] in done.stderr, done.stderr
@@ -414,11 +422,139 @@ def test_a_name_in_another_case_does_not_hide_the_alert(tmp_path):
     assert machine.kept() == [theirs.name]
 
 
-def test_only_what_a_killed_pull_left_is_cleaned_up(tmp_path):
+def _somebodys(file: Path, what: str) -> None:
+    """Something of the operator's, to put under a backup's name."""
+    if what == "directory":
+        file.mkdir()
+        (file / "notes.txt").write_text("mine", encoding="utf-8")
+    elif what == "link":
+        file.symlink_to("a-disk-that-is-not-mounted")
+    else:
+        file.write_bytes(_database(file, "the operator's")[:5000 if what == "cut" else None])
+
+
+def _state(file: Path) -> object:
+    return sorted(p.name for p in file.iterdir()) if file.is_dir() else _content(file)
+
+
+# `mv -n` exits 0 when it moves nothing (macOS, and GNU in most versions); this one always does.
+MV_AFTER_SOMEBODY = """#!/bin/sh
+sh -c "$FAKE_BEFORE_MV"
+PATH=/usr/bin:/bin mv "$@"
+exit 0
+"""
+
+
+@pytest.mark.parametrize("moment, what, simulated", [
+    ("FAKE_DURING", "whole", False), ("FAKE_DURING", "cut", False),
+    ("FAKE_DURING", "directory", False), ("FAKE_DURING", "link", False),
+    ("FAKE_DURING", "other-case", False), ("FAKE_DURING", "other-case", True),
+    ("FAKE_DURING", "whole-over-a-damaged-copy", False),
+    ("FAKE_BEFORE_MV", "whole", False), ("FAKE_BEFORE_MV", "directory", False),
+    ("FAKE_BEFORE_MV", "other-case", False)])
+def test_what_takes_a_backups_name_during_the_download_survives(
+        tmp_path, moment, what, simulated):
+    """FAKE_BEFORE_MV is the last instant: the script has looked, and its `mv` has not run."""
+    machine = Machine(tmp_path)
+    expired = machine.backup(START - timedelta(days=31))
+    assert machine.pull(START - timedelta(days=31)).returncode == 0
+    name = machine.backup(START)
+    if what == "whole-over-a-damaged-copy":
+        (machine.offsite / name).write_bytes(b"")
+    theirs = machine.offsite / (name.lower() if what == "other-case" else name)
+    _somebodys(tmp_path / "theirs", what)
+    before = _state(tmp_path / "theirs")
+    if moment == "FAKE_BEFORE_MV":
+        (machine.bin / "mv").write_text(MV_AFTER_SOMEBODY, encoding="utf-8")
+        (machine.bin / "mv").chmod(0o755)
+    env, ignores_case = _disk(tmp_path, simulated)
+    done = machine.pull(START, **env, **{moment: f"/bin/mv '{tmp_path}/theirs' '{theirs}'"})
+    assert not (tmp_path / "theirs").exists() and _state(theirs) == before
+    if what == "other-case" and not ignores_case:
+        assert (done.returncode, done.stderr) == (0, "") and machine.same(name)
+        assert machine.kept() == sorted([name, theirs.name])
+    else:
+        assert done.returncode != 0
+        assert "loom-pull: FAILED" in done.stderr and name in done.stderr, done.stderr
+        assert machine.kept() == sorted([expired, theirs.name]), "no old copy is deleted"
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+@pytest.mark.parametrize("moment", ["FAKE_DURING", "FAKE_BEFORE_MV"])
+def test_another_pull_that_was_faster_is_not_an_error(tmp_path, moment, damaged):
+    machine = Machine(tmp_path)
+    name = machine.backup(START)
+    machine.offsite.mkdir()
+    if damaged:
+        (machine.offsite / name).write_bytes(b"")
+    (machine.bin / "mv").write_text(MV_AFTER_SOMEBODY, encoding="utf-8")
+    (machine.bin / "mv").chmod(0o755)
+    shutil.copy(machine.server / name, tmp_path / "theirs")
+    done = machine.pull(START, **{
+        "FAKE_BEFORE_MV": "", moment: f"/bin/mv '{tmp_path}/theirs' '{machine.offsite}/{name}'"})
+    assert (done.returncode, done.stderr) == (0, "")
+    assert machine.kept() == [name] and machine.same(name)
+
+
+@pytest.mark.parametrize("what", ["directory", "link", "link-to-a-damaged-file"])
+def test_only_a_file_is_replaced_as_a_damaged_copy(tmp_path, what):
+    machine = Machine(tmp_path)
+    name = machine.backup(START)
+    machine.offsite.mkdir()
+    if what == "link-to-a-damaged-file":
+        (tmp_path / "damaged").write_bytes(b"")
+        (machine.offsite / name).symlink_to(tmp_path / "damaged")
+    else:
+        _somebodys(machine.offsite / name, what)
+    before = _state(machine.offsite / name)
+    done = machine.pull(START)
+    assert done.returncode != 0
+    assert "loom-pull: FAILED" in done.stderr and name in done.stderr, done.stderr
+    assert machine.kept() == [name] and _state(machine.offsite / name) == before
+
+
+def test_a_link_to_a_good_copy_is_a_good_copy(tmp_path):
+    """The operator moved it to a larger disk."""
+    machine = Machine(tmp_path)
+    name = machine.backup(START)
+    machine.offsite.mkdir()
+    shutil.copy(machine.server / name, tmp_path / "moved.db")
+    (machine.offsite / name).symlink_to(tmp_path / "moved.db")
+    done = machine.pull(START)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert (machine.offsite / name).is_symlink() and machine.same(name)
+
+
+@pytest.mark.parametrize("problem", ["a-file", "chmod"])
+def test_a_destination_that_cannot_be_set_up_ends_the_pull(tmp_path, problem):
+    """`mkdir` failed on a file, the script went on, and its clean-up deleted that file."""
+    machine = Machine(tmp_path)
+    machine.backup(START)
+    file = destination = tmp_path / ".loom-pull.Old123"
+    if problem == "chmod":
+        destination = tmp_path / "copies"
+        destination.mkdir()
+        file = destination / ".loom-pull.Old123"
+        (machine.bin / "chmod").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (machine.bin / "chmod").chmod(0o755)
+    file.write_bytes(b"the operator's")
+    os.utime(file, (time.time() - 3 * 86400,) * 2)
+    done = machine.pull(START, to=destination)
+    assert file.read_bytes() == b"the operator's"
+    assert done.returncode != 0 and f"FAILED: cannot use {destination}" in done.stderr, done.stderr
+    assert machine.sent.read_bytes() == b"", "it does not ask the server"
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["directory", "link-to-a-directory"])
+def test_only_what_a_killed_pull_left_is_cleaned_up(tmp_path, linked):
     """Its unfinished copy, by the name that `mktemp` gives it, after a day. Everything else with
     a name like that is the operator's."""
     machine = Machine(tmp_path)
     name = machine.backup(START)
+    if linked:
+        (tmp_path / "large-disk").mkdir()
+        machine.offsite.symlink_to(tmp_path / "large-disk")
+        machine.offsite = tmp_path / "large-disk"
     (machine.offsite / "archive").mkdir(parents=True)
     old = [subprocess.run(["mktemp", str(machine.offsite / ".loom-pull.XXXXXX")], check=True,
                           capture_output=True, text=True).stdout.strip() for _ in range(9)]
