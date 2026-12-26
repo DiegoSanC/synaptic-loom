@@ -1472,6 +1472,27 @@ that its summary left out. Nothing runs it automatically.
   that is not the length) and any other status are reported without any part of the body.
   Exit 1.
 - **Arguments that make no sense,** an offset past the end included: exit 2.
+- **From a skill:** the `loom` skill gives the command for one case. The user asks for a
+  detail, and the entry is one that the same lookup printed.
+
+**Other agents (opt-in).** `client/shared_skills.py install` writes the `loom` and
+`loom-feedback` skills to `~/.agents/skills`, which Codex and Google Antigravity CLI read;
+`remove` deletes them. This covers consumption only: capture stays with Claude Code (§4).
+
+- **One source:** the text is that of `client/skills`, with the phrases that only Claude Code
+  understands replaced (slash commands, `$ARGUMENTS`, the `CLAUDE.md` block). A phrase that
+  is missing, or a new one left over, stops the install.
+- **On request:** no block tells these agents to look, so the shared `loom` skill is for when
+  the user asks. The rest holds: only where `loom check` answers `enabled`, the project of
+  the cwd, `--source skill`, the framing, and feedback that the user confirmed.
+- **No consent of its own:** the script never runs `enable` or `register`, and
+  `loom-register` is not shared. `loom enable` keeps its one meaning, capture *and* recall
+  (D9), and the script says so.
+- **All or nothing:** each directory has a `.synaptic-loom` file with the checksum of its
+  SKILL.md. A directory without it, with other content or behind a link is refused, and then
+  neither skill changes. So is an install that a skill of the same name in
+  `~/.gemini/config/skills` would hide from Antigravity.
+- `install.sh` neither runs the script nor updates these copies.
 
 MCP server: **deferred**. A skill that calls the API covers the use case; MCP only if
 semantic search or deeper integration is ever needed.

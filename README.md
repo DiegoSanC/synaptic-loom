@@ -56,8 +56,10 @@ real hosts: Fly.io, and a VPS with Docker Compose and a public certificate. It i
 under active development; expect changes between versions. Before upgrading a server,
 take a backup and follow the upgrade checks in the [runbook](docs/RUNBOOK.md).
 
-**It works with Claude Code only, for now.** The design keeps the agent-specific parts at
-the edges, so adapting it to Codex or another agent harness should be contained. These
+**It captures Claude Code sessions only, for now.** Codex and Google Antigravity CLI can read
+the logbook when you ask them to, with [two optional
+skills](docs/USER-GUIDE.md#shared-skills). The design keeps the agent-specific parts at
+the edges, so adapting capture to another agent harness should be contained. These
 are the places that know about Claude Code:
 
 | Seam | Today | For another harness |
@@ -94,6 +96,7 @@ client/
   hooks/           # the SessionEnd hook
   skills/          # Claude Code skills: loom, loom-register, loom-feedback
   install.sh       # idempotent installer (venv, hook, skills, scheduled job, gitleaks)
+  shared_skills.py # optional: loom and loom-feedback for Codex and Antigravity CLI
 prompts/           # versioned summarizer prompts
 contract/          # verified facts about the Claude Code CLI and transcript format,
                    # and the project-attribution rule (ATTRIBUTION.md)
