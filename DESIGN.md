@@ -1755,6 +1755,16 @@ backends (§6.5).
   the budget and can cost the last entry its place, never the first: if the budget cannot
   hold both, the line is dropped. `--no-digest`, `--whole-entries` and `--all` do not
   print it.
+- **RT.1.6** (2026-12-26) **One retry after an empty topic search, by the agent.** The
+  `/loom` skill tells the agent to repeat a `--grep` search once, with one other phrasing
+  or acronym, when the command succeeded and answered `(no entries match this search)`.
+  Only the terms change: the project, the filters and the source stay, access is never
+  widened, and no sensitive term is sent. A failure, an invalid configuration, any hit
+  (partial ones included), an output with a digest and a note about hidden, collapsed or
+  unfetched entries are not retried. The CLI never searches twice by itself, and ranking,
+  matching and the API do not change. Accepted: a project that has a digest answers
+  `(no entries beyond the digest above)` instead, so its empty searches are not retried;
+  and a retry is a second consultation in `recall_events`.
 - **AC:** on a seeded corpus the on-topic entry ranks above off-topic ones and an empty
   result is a clean 200; FTS5-reserved characters (`"`, `*`, `NEAR`) cannot crash the
   endpoint; the backfill migration is idempotent; the WAL concurrency test
