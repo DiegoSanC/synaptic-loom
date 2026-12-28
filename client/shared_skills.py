@@ -60,6 +60,8 @@ command fails, show the user the error. Keep
          "   Write each note as plain words, with no secret, quote, `$`, backtick or backslash.\n"),
     ],
 }
+# Under HOME. Antigravity CLI prefers a skill of the same name here (docs/CLIENT-COMPATIBILITY.md).
+ANTIGRAVITY_OWN = (".gemini/config/skills", ".gemini/antigravity-cli/skills")
 CLAUDE_ONLY = re.compile(r"claude|\$ARGUMENTS|(?<![\w.])/loom", re.IGNORECASE)
 
 ENABLE_NOTICE = """\
@@ -167,11 +169,11 @@ def run(command: str) -> list[str]:
         if not os.access(loom, os.X_OK):
             raise Refused(f"{loom} is not there, and the skills run it. Install the client "
                           "first (docs/USER-GUIDE.md).")
-        for name in PHRASES:
-            native = home / ".gemini" / "config" / "skills" / name
+        for native in (home / directory / name for directory in ANTIGRAVITY_OWN
+                       for name in PHRASES):
             if os.path.lexists(native):
                 raise Refused(f"{native} exists, and Antigravity would use it instead of "
-                              f"{root / name}. Move it away first.")
+                              f"{root / native.name}. Move it away first.")
         wanted = {name: shared_text(name).encode() for name in PHRASES}
         new = {name: skill for name, skill in wanted.items() if skill != old[name]}
         lines = [f"{'unchanged' if name not in new else 'updated' if old[name] else 'installed'}"

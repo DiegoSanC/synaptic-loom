@@ -207,10 +207,11 @@ def test_a_conflict_in_one_skill_changes_neither(home, conflict, command):
     assert tree(home) == before
 
 
-def test_install_refuses_when_antigravity_would_read_another_skill(home):
-    """agy prefers its own directory, so the shared copy would not be the one in use."""
-    other = home / ".gemini" / "config" / "skills" / "loom"
-    other.mkdir()
+@pytest.mark.parametrize("native", [".gemini/config/skills", ".gemini/antigravity-cli/skills"])
+def test_install_refuses_when_antigravity_would_read_another_skill(home, native):
+    """agy prefers its own directories, so the shared copy would not be the one in use."""
+    other = home / native / "loom"
+    other.mkdir(parents=True)
     before = tree(home)
 
     result = run(home, "install")
