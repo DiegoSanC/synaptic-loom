@@ -9,7 +9,7 @@ Three clients can use the `loom` and `loom-feedback` skills. All three run the s
 | Skills in | `~/.claude/skills` | `~/.agents/skills` | `~/.agents/skills` |
 | Oldest version | not determined | not determined | 1.5.16 |
 | When it looks | at the start of a task | when you ask | when you ask |
-| Other directories it reads | not checked | `~/.codex/skills` | `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills` |
+| Other directories it reads | not checked | `~/.codex/skills` | `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` |
 | Skill of the same name there | not checked | `install` does **not** detect it | it wins, so `install` refuses |
 
 ## What the check proves
@@ -34,14 +34,19 @@ proves that:
 
 ## Where the facts come from
 
-They were read from the text inside the programs, which were not run:
+Most were read from the text inside the programs, which were not run. The last one is from
+Google's documentation:
 
 - **Codex 0.180.0:** it names `.agents/skills` as the user's skills and `$CODEX_HOME/skills`
   (`~/.codex/skills`) as its own. The limits are those of its `skill-creator` skill: only known
   fields, a hyphen-case name, a description of at most 1024 characters with no `<` or `>`.
 - **Antigravity CLI, changelog up to 1.6.3:** version 1.5.16 "added discovery of user-global
   skills in `~/.agents/skills`", "with skills in `~/.gemini` taking precedence on name
-  collisions". Version 1.6.1 names both `~/.gemini` directories of the table.
+  collisions". Version 1.6.1 names `~/.gemini/config/skills` and
+  `~/.gemini/antigravity-cli/skills`.
+- **Antigravity CLI, `~/.gemini/skills`:** Google's
+  [customization discovery](https://antigravity.google/docs/customization-discovery/?tab=cli)
+  page gives it priority over `~/.agents/skills`.
 
 A later version can change this. Read these facts again before you change `ROOTS` in the check
 or `ANTIGRAVITY_OWN` in the script.

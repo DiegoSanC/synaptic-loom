@@ -61,7 +61,7 @@ command fails, show the user the error. Keep
     ],
 }
 # Under HOME. Antigravity CLI prefers a skill of the same name here (docs/CLIENT-COMPATIBILITY.md).
-ANTIGRAVITY_OWN = (".gemini/config/skills", ".gemini/antigravity-cli/skills")
+ANTIGRAVITY_OWN = (".gemini/config/skills", ".gemini/antigravity-cli/skills", ".gemini/skills")
 CLAUDE_ONLY = re.compile(r"claude|\$ARGUMENTS|(?<![\w.])/loom", re.IGNORECASE)
 
 ENABLE_NOTICE = """\

@@ -224,9 +224,10 @@ python3 client/shared_skills.py remove
 Nothing installs or updates them for you. The script writes `~/.agents/skills/loom` and
 `~/.agents/skills/loom-feedback` and says so. It changes both or neither. It refuses to
 touch a skill of the same name that it did not install, one that you edited, and one behind
-a link. It also refuses to install when `~/.gemini/config/skills` or
-`~/.gemini/antigravity-cli/skills` has a skill of the same name, because `agy` would use that
-one. It does not look in `~/.codex/skills`: delete any copy of these skills that you put there.
+a link. It also refuses to install when `~/.gemini/config/skills`,
+`~/.gemini/antigravity-cli/skills` or `~/.gemini/skills` has a skill of the same name, because
+`agy` would use that one. It does not look in `~/.codex/skills`: delete any copy of these
+skills that you put there.
 
 The skills run `~/.loom/venv/bin/loom`, so they need the client in `~/.loom`. On a machine
 that has none, and where you want **no capture**, this is enough, instead of

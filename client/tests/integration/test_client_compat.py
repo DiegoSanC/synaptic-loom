@@ -23,7 +23,8 @@ AGENTS = ".agents/skills"
 ROOTS = {
     "claude": (".claude/skills",),
     "codex": (".codex/skills", AGENTS),
-    "antigravity": (".gemini/config/skills", ".gemini/antigravity-cli/skills", AGENTS),
+    "antigravity": (".gemini/config/skills", ".gemini/antigravity-cli/skills",
+                    ".gemini/skills", AGENTS),
 }
 
 
