@@ -130,8 +130,8 @@ test. The target is complete when all seven rows pass with released clients; inv
 ## Decision log and implementation scope
 
 2026-12-29 · D-1 and D-4 approved for separate source consent, identities and queues.
-D-3 approved only after version-specific proof. D-2, D-5 and D-6 remain open for
-the owner before live use. Defaults are no real adapters, no implicit limits and
+D-3 approved only after version-specific proof. D-2 allows a bounded synthetic
+check only after isolation and protected input are proven. D-5 and D-6 remain open. Defaults are no real adapters, no implicit limits and
 no change at all to the original Claude Code profile. No new CLI, installer,
 scheduler or old checkpoint changes in the offline engine slice. Appetite one iteration.
 
@@ -176,10 +176,8 @@ test_new_consent_during_summarization_invalidates_the_old_result.
 
 The Python engine keeps source consent in the source directory. Native formats,
 executors, CLI and scheduler wiring, extract and plugin delivery, and actual downgrade
-behavior remain outside this offline slice. An uncertain delivery followed by a
-new window cutting through the pending range can repeat part of a prior entry.
-A discarded waiting range can return if consent storage is lost and the person
-later explicitly includes waiting history. Resolve both before enabling native clients.
+behavior remain outside this offline slice. Recovery after a lost consent file
+or an uncertain delivery is documented below.
 
 ## 2026-12-29 · Native qualification and recovery
 
@@ -201,6 +199,27 @@ Test: test_uncertain_overlap. A complete exclusion of the old interval still dis
 it. A fully authorized retry retains the same hash. Keep decisions and state local.
 Do not infer success, disclose excluded text, or broaden an earlier permission.
 Rollback keeps the old client isolated. No ambiguous range is sent automatically.
+
+## Qualification record
+
+Both [Codex](../docs/qualification/codex.md) and [agy](../docs/qualification/agy.md)
+remain disabled for capture and execution. Neither met the prerequisites for
+a live check. The Codex normalizer accepts synthetic protocol objects only in
+tests. No client is registered by these checks.
+
+The offline engine keeps a revision and a time limit in `cutoffs.json`.
+This file never grants access. Missing or mismatched records, including grants
+from an earlier offline layout, require fresh consent. Losing `consents.json`
+alone cannot undo a discard. The recovery guarantee assumes the cutoff survives.
+
+When a new window overlaps an uncertain delivery, the engine reports
+`paused_delivery`. Use `pending_delivery(key, session_id)` to obtain the hash.
+Only after independently verifying receipt or absence for that exact hash,
+call `resolve_delivery(key, session_id, content_hash, received=True)` for receipt
+or pass `received=False` for confirmed absence. An unknown outcome must wait.
+These are Python methods. There is no receipt lookup API or recovery CLI.
+Refusal deletes prepared text while retaining enough metadata to check the
+receipt. A later pass that excludes the entire range can clear the hold.
 
 ## Open decisions
 A version with incomplete proof remains unqualified. New transcript contracts

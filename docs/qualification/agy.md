@@ -50,7 +50,16 @@ so `client/loom/portable_agy.py` does not exist and no fixture imitates the form
    the version it applies to. Then a synthetic session recorded with a test account.
 2. **R2:** an option that removes all tools, hooks, plugins and rules for one run. Then runs with
    a test account and planted secrets, hooks and rules, and the exact sign-in and quota errors.
-3. **Both:** the owner's decision D-2: who records the evidence, and with which test account.
+3. **Both:** D-2 permits synthetic live checks only after isolation and protected input
+   have been demonstrated independently. These prerequisites remain unmet.
+
+## Input transport
+
+The [headless CLI guide](https://antigravity.google/docs/cli/headless/) documents
+one user message per line on stdin with `--input-format stream-json --output-format stream-json`.
+This supplies the message shape missing from local help. It does not establish how the
+client handles the text after reading it, or whether tools and rules are disabled.
+The report below records only what the installed build exposes locally.
 
 ## Recorded output
 

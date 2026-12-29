@@ -91,12 +91,22 @@ Do these before R1 can pass:
   proof that the tools are gone.
 - **Instructions.** `project_doc_max_bytes=0` removes the `AGENTS.md` of the directory. The one of
   the profile stays.
-- **Transport.** The help says that `exec` reads instructions from stdin. No run showed it.
+- **Transport.** The offline tool checks the stdin option in help. A separate local experiment
+  exercised it with synthetic input, as described below.
 - **Failures.** The schema has codes for quota and sign-in. The output of `exec` for them is unknown.
 
 `debug prompt-input` rendered these prompts. It is not `exec`, so it can show a problem and cannot
-prove a safeguard. A run of `exec` against a local synthetic endpoint could show the exact request:
-stdin, tools and instructions. This check makes no model request, so it does not do that.
+prove a safeguard. The automated check makes no model request.
+
+### Separate local experiment
+
+A loopback HTTP stub received the synthetic stdin marker from `exec` in an empty temporary
+profile with planted instruction files. The request had no authorization header and offered
+no tools in this configuration. With `--ignore-user-config`, `--ignore-rules` and
+`project_doc_max_bytes=0`, the project marker was absent, but the marker from
+`CODEX_HOME/AGENTS.md` still reached the stub. The stub returned an error without inference.
+This blocks execution in a profile with its own instructions. A clean profile would need
+its own qualification before use.
 
 ## A request to avoid
 

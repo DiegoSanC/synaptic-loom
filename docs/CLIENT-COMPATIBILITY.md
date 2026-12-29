@@ -2,6 +2,8 @@
 
 Three clients can use the `loom` and `loom-feedback` skills. All three run the same command,
 `~/.loom/venv/bin/loom`. **Loom captures sessions from Claude Code only.**
+See the separate capture and execution checks for [Codex](qualification/codex.md)
+and [agy](qualification/agy.md).
 
 | | Claude Code | Codex | Antigravity CLI (`agy`) |
 |---|---|---|---|
