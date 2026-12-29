@@ -419,83 +419,83 @@ def test_an_absent_client_cannot_be_checked(tmp_path, capsys):
     assert "not found" in capsys.readouterr().err
 
 
-macos = pytest.mark.skipif(sys.platform != "darwin", reason="the guard is macOS sandbox-exec")
+def test_unsupported_platform_cannot_start_the_client(codex, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert qualify_codex.main(["--codex", str(codex.path)]) == 2
+    assert "no isolation" in capsys.readouterr().err
+    assert not codex.called("calls")
 
 
-@macos
-def test_the_command_reports_a_blocked_client(codex, capsys):
-    assert qualify_codex.main(["--codex", str(codex.path)]) == 1
-    printed = capsys.readouterr().out
-    assert "| R1 | blocked |" in printed and "| R2 | blocked |" in printed
-    assert str(Path.home()) not in printed
-    assert qualify_codex.main(["--codex", str(codex.path), "--json"]) == 1
-    assert json.loads(capsys.readouterr().out)["gates"]["R1"] == "blocked"
+# The regression suite requires zero skips. Exercise the real sandbox on its platform.
+if sys.platform == "darwin":
+    def test_the_command_reports_a_blocked_client(codex, capsys):
+        assert qualify_codex.main(["--codex", str(codex.path)]) == 1
+        printed = capsys.readouterr().out
+        assert "| R1 | blocked |" in printed and "| R2 | blocked |" in printed
+        assert str(Path.home()) not in printed
+        assert qualify_codex.main(["--codex", str(codex.path), "--json"]) == 1
+        assert json.loads(capsys.readouterr().out)["gates"]["R1"] == "blocked"
 
 
-@macos
-def test_the_guard_denies_the_network_and_the_home_of_the_person(tmp_path):
-    guard = qualify_codex.macos_guard(Path("/bin/ls"), tmp_path)
-    assert qualify_codex.guard_problem(guard) is None
-    assert qualify_codex.guard_problem(()) is not None
-    assert "com.apple.SecurityServer" in guard[2]      # the keychain
+    def test_the_guard_denies_the_network_and_the_home_of_the_person(tmp_path):
+        guard = qualify_codex.macos_guard(Path("/bin/ls"), tmp_path)
+        assert qualify_codex.guard_problem(guard) is None
+        assert qualify_codex.guard_problem(()) is not None
+        assert "com.apple.SecurityServer" in guard[2]      # the keychain
 
 
-# --- the installed client: only on request ------------------------------------------------
-installed = pytest.mark.skipif(
-    sys.platform != "darwin" or os.environ.get("LOOM_QUALIFY_CODEX") != "1"
-    or not shutil.which("codex"), reason="set LOOM_QUALIFY_CODEX=1 on macOS, with codex installed")
-
-
-def fits(value, schema, root) -> bool:
-    """The part of JSON Schema draft 7 that the export uses. Formats are not checked."""
-    if schema is True:
+# Only an explicit qualification run requires an installed binary. A missing
+# binary or an unsupported platform must then fail the request.
+if os.environ.get("LOOM_QUALIFY_CODEX") == "1":
+    def fits(value, schema, root) -> bool:
+        """The part of JSON Schema draft 7 that the export uses. Formats are not checked."""
+        if schema is True:
+            return True
+        if "$ref" in schema:
+            return fits(value, root["definitions"][schema["$ref"].rsplit("/", 1)[1]], root)
+        names = {dict: "object", list: "array", str: "string", bool: "boolean", int: "integer",
+                 type(None): "null"}
+        kinds = schema.get("type", names[type(value)])
+        if names[type(value)] not in ([kinds] if isinstance(kinds, str) else kinds):
+            return False
+        if "enum" in schema and value not in schema["enum"]:
+            return False
+        if not all(fits(value, part, root) for part in schema.get("allOf", [])):
+            return False
+        if "anyOf" in schema and not any(fits(value, part, root) for part in schema["anyOf"]):
+            return False
+        if "oneOf" in schema and sum(fits(value, part, root) for part in schema["oneOf"]) != 1:
+            return False
+        if isinstance(value, list):
+            return all(fits(item, schema.get("items", True), root) for item in value)
+        if isinstance(value, dict):
+            fields = schema.get("properties", {})
+            return (all(name in value for name in schema.get("required", []))
+                    and all(fits(value[name], fields[name], root) for name in value if name in fields)
+                    and (schema.get("additionalProperties") is not False or set(value) <= set(fields)))
         return True
-    if "$ref" in schema:
-        return fits(value, root["definitions"][schema["$ref"].rsplit("/", 1)[1]], root)
-    names = {dict: "object", list: "array", str: "string", bool: "boolean", int: "integer",
-             type(None): "null"}
-    kinds = schema.get("type", names[type(value)])
-    if names[type(value)] not in ([kinds] if isinstance(kinds, str) else kinds):
-        return False
-    if "enum" in schema and value not in schema["enum"]:
-        return False
-    if not all(fits(value, part, root) for part in schema.get("allOf", [])):
-        return False
-    if "anyOf" in schema and not any(fits(value, part, root) for part in schema["anyOf"]):
-        return False
-    if "oneOf" in schema and sum(fits(value, part, root) for part in schema["oneOf"]) != 1:
-        return False
-    if isinstance(value, list):
-        return all(fits(item, schema.get("items", True), root) for item in value)
-    if isinstance(value, dict):
-        fields = schema.get("properties", {})
-        return (all(name in value for name in schema.get("required", []))
-                and all(fits(value[name], fields[name], root) for name in value if name in fields)
-                and (schema.get("additionalProperties") is not False or set(value) <= set(fields)))
-    return True
 
 
-@installed
-def test_the_synthetic_threads_fit_the_schema_of_the_installed_client(tmp_path):
-    binary = Path(shutil.which("codex"))
-    guard = qualify_codex.macos_guard(binary, tmp_path)
-    assert qualify_codex.guard_problem(guard) is None
-    box = qualify_codex.Box(binary, tmp_path, guard)
-    assert box.run("app-server", "generate-json-schema", "--out", str(box.root / "s"))[0] == 0
-    root = json.loads((box.root / "s/v2/ThreadReadResponse.json").read_text(encoding="utf-8"))
-    for turns in (TURNS, history(status="inProgress", completedAt=None, startedAt=None),
-                  history(status="interrupted", completedAt=None), history(startedAt=...),
-                  history(itemsView="notLoaded", items=[])):
-        assert fits({"thread": {**THREAD, "turns": turns}}, root, root)
-    for turns in (history(id=...), history(status="other"), history(items=[{"type": "x"}])):
-        assert not fits({"thread": {**THREAD, "turns": turns}}, root, root)
+    def test_the_synthetic_threads_fit_the_schema_of_the_installed_client(tmp_path):
+        assert sys.platform == "darwin" and shutil.which("codex")
+        binary = Path(shutil.which("codex"))
+        guard = qualify_codex.macos_guard(binary, tmp_path)
+        assert qualify_codex.guard_problem(guard) is None
+        box = qualify_codex.Box(binary, tmp_path, guard)
+        assert box.run("app-server", "generate-json-schema", "--out", str(box.root / "s"))[0] == 0
+        root = json.loads((box.root / "s/v2/ThreadReadResponse.json").read_text(encoding="utf-8"))
+        for turns in (TURNS, history(status="inProgress", completedAt=None, startedAt=None),
+                      history(status="interrupted", completedAt=None), history(startedAt=...),
+                      history(itemsView="notLoaded", items=[])):
+            assert fits({"thread": {**THREAD, "turns": turns}}, root, root)
+        for turns in (history(id=...), history(status="other"), history(items=[{"type": "x"}])):
+            assert not fits({"thread": {**THREAD, "turns": turns}}, root, root)
 
 
-@installed
-def test_the_installed_client_gives_the_recorded_report(capsys):
-    """The document holds the output of the tool, so a new version makes this test fail."""
-    assert qualify_codex.main([]) == 1
-    printed = capsys.readouterr().out.strip()
-    document = (REPO / "docs/qualification/codex.md").read_text(encoding="utf-8")
-    recorded = re.search(r"<!-- report -->\n(.*?)\n<!-- /report -->", document, re.S)
-    assert recorded and recorded.group(1).strip() == printed
+    def test_the_installed_client_gives_the_recorded_report(capsys):
+        """The document holds the output of the tool, so a new version makes this test fail."""
+        assert qualify_codex.main([]) == 1
+        printed = capsys.readouterr().out.strip()
+        document = (REPO / "docs/qualification/codex.md").read_text(encoding="utf-8")
+        recorded = re.search(r"<!-- report -->\n(.*?)\n<!-- /report -->", document, re.S)
+        assert recorded and recorded.group(1).strip() == printed

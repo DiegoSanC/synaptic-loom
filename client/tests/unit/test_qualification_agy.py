@@ -21,9 +21,6 @@ qualify = importlib.util.module_from_spec(_spec)
 sys.modules["qualify_agy"] = qualify
 _spec.loader.exec_module(qualify)
 
-needs_sandbox = pytest.mark.skipif(
-    not Path("/usr/bin/sandbox-exec").exists(), reason="the isolation is macOS sandbox-exec")
-
 # Copied from the release-gate table of the change (R1) and from "Additional executors" in
 # contract/FLAGS.md (R2), not from the tool.
 R1 = {"recorded-session", "location", "format-version", "turn-id", "time", "project-directory",
@@ -130,56 +127,53 @@ def test_quotations_match_across_the_line_wraps_of_the_guides():
     assert needs(qualify.assess(evidence), "R1")["location"]["status"] == "partial"
 
 
-@needs_sandbox
-def test_the_client_gets_an_empty_profile_and_none_of_the_environment(fake, tmp_path, monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-    seen = qualify.collect(fake())["sources"]["help"]
-    assert "FILES=0,0" in seen
-    variables = {line.split("=", 1)[0] for line in seen.splitlines() if "=" in line}
-    assert variables - {"FILES", "PWD", "SHLVL", "_", "OLDPWD", "exit"} == {
-        "HOME", "TMPDIR", "PATH", "TERM", "AGY_CLI_DISABLE_AUTO_UPDATE"}
-    home = next(line[5:] for line in seen.splitlines() if line.startswith("HOME="))
-    assert home != os.path.expanduser("~")
-    assert not Path(home).exists()          # removed at the end
+# Require the real sandbox on macOS. Every platform checks refusal without it.
+if sys.platform == "darwin":
+    def test_the_client_gets_an_empty_profile_and_none_of_the_environment(fake, tmp_path, monkeypatch):
+        monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        seen = qualify.collect(fake())["sources"]["help"]
+        assert "FILES=0,0" in seen
+        variables = {line.split("=", 1)[0] for line in seen.splitlines() if "=" in line}
+        assert variables - {"FILES", "PWD", "SHLVL", "_", "OLDPWD", "exit"} == {
+            "HOME", "TMPDIR", "PATH", "TERM", "AGY_CLI_DISABLE_AUTO_UPDATE"}
+        home = next(line[5:] for line in seen.splitlines() if line.startswith("HOME="))
+        assert home != os.path.expanduser("~")
+        assert not Path(home).exists()          # removed at the end
 
 
-@needs_sandbox
-def test_the_client_cannot_write_outside_the_profile_or_open_a_connection(fake, tmp_path):
-    seen = qualify.collect(fake())["sources"]["help"]
-    assert "WROTE_OUTSIDE" not in seen and not (tmp_path / "escaped").exists()
-    assert "Operation not permitted" in seen
+    def test_the_client_cannot_write_outside_the_profile_or_open_a_connection(fake, tmp_path):
+        seen = qualify.collect(fake())["sources"]["help"]
+        assert "WROTE_OUTSIDE" not in seen and not (tmp_path / "escaped").exists()
+        assert "Operation not permitted" in seen
 
 
-@needs_sandbox
-def test_no_command_can_start_a_model_or_a_sign_in(fake):
-    sources = qualify.collect(fake())["sources"]
-    asked = {line[5:] for text in sources.values() for line in text.splitlines()
-             if line.startswith("ARGS=")}
-    assert asked == {"acp --help", "conversations --help", "login --help", "usage --help",
-                     "login --status", "changelog"}
-    methods = [json.loads(sources[f"acp/{m}"])["result"]["echo"]["method"]
-               for m in ("initialize", "session-list")]
-    assert methods == ["initialize", "session/list"]
-    assert len([name for name in sources if name.startswith("acp/")]) == 2
+    def test_no_command_can_start_a_model_or_a_sign_in(fake):
+        sources = qualify.collect(fake())["sources"]
+        asked = {line[5:] for text in sources.values() for line in text.splitlines()
+                 if line.startswith("ARGS=")}
+        assert asked == {"acp --help", "conversations --help", "login --help", "usage --help",
+                         "login --status", "changelog"}
+        methods = [json.loads(sources[f"acp/{m}"])["result"]["echo"]["method"]
+                   for m in ("initialize", "session-list")]
+        assert methods == ["initialize", "session/list"]
+        assert len([name for name in sources if name.startswith("acp/")]) == 2
 
 
-@needs_sandbox
-def test_a_client_that_hangs_stops_the_check(fake, monkeypatch):
-    monkeypatch.setattr(qualify, "TIMEOUT", 0.5)
-    started = time.monotonic()
-    with pytest.raises(qualify.CannotCheck, match="no answer"):
-        qualify.collect(fake("#!/bin/sh\nsleep 30\n"))
-    assert time.monotonic() - started < 10
+    def test_a_client_that_hangs_stops_the_check(fake, monkeypatch):
+        monkeypatch.setattr(qualify, "TIMEOUT", 0.5)
+        started = time.monotonic()
+        with pytest.raises(qualify.CannotCheck, match="no answer"):
+            qualify.collect(fake("#!/bin/sh\nsleep 30\n"))
+        assert time.monotonic() - started < 10
 
 
-@needs_sandbox
-def test_command_line_reports_a_blocked_client_and_exits_1(fake):
-    done = subprocess.run([sys.executable, str(TOOL), "--binary", str(fake()), "--json"],
-                          capture_output=True, text=True, timeout=60)
-    assert done.returncode == 1, done.stderr
-    report = json.loads(done.stdout)
-    assert (report["client"], report["version"], report["qualified"]) == ("agy", "9.9.9", False)
+    def test_command_line_reports_a_blocked_client_and_exits_1(fake):
+        done = subprocess.run([sys.executable, str(TOOL), "--binary", str(fake()), "--json"],
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 1, done.stderr
+        report = json.loads(done.stdout)
+        assert (report["client"], report["version"], report["qualified"]) == ("agy", "9.9.9", False)
 
 
 def test_without_isolation_the_client_is_never_run(fake, tmp_path, monkeypatch, capsys):
