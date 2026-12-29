@@ -1352,3 +1352,31 @@ def test_whole_range_excluded_after_hold_allows_future_turns(world):
     assert world.run() == [("posted", "")]
     assert source.executor.inputs[-1] == "[assistant]: turn 90"
     assert world.engine.pending_delivery(source.key, "s1") is None
+
+
+@pytest.mark.parametrize("clients", [
+    ("claude",), ("codex",), ("antigravity",),
+    ("claude", "codex"), ("claude", "antigravity"), ("codex", "antigravity"),
+    ("claude", "codex", "antigravity"),
+])
+def test_simulated_sources_resume_independently_with_matching_ids(world, clients):
+    """The offline engine alone. No native adapter or existing profile is used."""
+    sources = [world.add(name) for name in clients]
+    for size in (100, 150):
+        for source in sources:
+            source.reader.put(turns(1, size))
+        assert world.run() == [("posted", "")] * len(sources)
+        assert world.run() == []
+
+    assert len(world.server.stored) == len(world.server.posts) == 2 * len(sources)
+    for source in sources:
+        first, delta = source.executor.inputs
+        assert len(first.splitlines()) == 100
+        assert len(delta.splitlines()) == 50
+        assert delta.startswith("[user]: turn 101\n")
+        assert delta.endswith("[assistant]: turn 150")
+        session = f"{source.client}:p1:s1"
+        assert [(p["covered_from"], p["covered_to"]) for p in world.server.posts
+                if p["session_id"] == session] == [
+            (session + ":start", session + ":turn:t100"),
+            (session + ":turn:t100", session + ":turn:t150")]
