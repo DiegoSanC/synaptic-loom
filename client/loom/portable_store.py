@@ -7,6 +7,7 @@ reads or writes a file of the Claude Code profile served today::
     sources/executors.json            quota and sign-in pauses, by executor
     sources/<client>-<profile id>/
         consents.json                 the person's answers; written by allow/refuse only
+        cutoffs.json                  consent revisions and lower bounds, never a grant
         suspended.json                consents that a pass suspended
         calls.json                    model calls of one UTC day, counted before each call
         projects/                     the project each session belongs to, for good
@@ -166,8 +167,23 @@ class SourceStore:
         return self.dir / kind / name
 
     # --- consents: written by the person's commands, read by the pass ------------------
+    def _cutoffs(self) -> dict[str, dict]:
+        records = read_object(self.dir / "cutoffs.json", "cutoffs") or {}
+        for record in records.values():
+            try:
+                if (not isinstance(record["id"], str) or type(record["refused"]) is not bool
+                        or datetime.fromisoformat(record["floor"]).tzinfo is None):
+                    raise ValueError
+            except (TypeError, KeyError, ValueError):
+                raise StateUnreadable("cutoffs file unreadable") from None
+        return records
+
     def consents(self) -> dict[str, dict]:
-        return read_object(self.dir / "consents.json", "consents") or {}
+        answers = read_object(self.dir / "consents.json", "consents") or {}
+        cutoffs = self._cutoffs()
+        # A restored or interrupted write never revives a superseded grant.
+        return {key: answer for key, answer in answers.items()
+                if key in cutoffs and answer.get("id") == cutoffs[key]["id"]}
 
     def edit_consent(self, project: str, change) -> None:
         """Replace the record of ``project`` by ``change(previous record or {})``."""
@@ -175,7 +191,16 @@ class SourceStore:
         private_dir(self.dir)
         with file_lock(self.dir / "consents.lock", wait=True):
             consents = self.consents()
-            consents[project] = change(consents.get(project) or {})
+            cutoffs = self._cutoffs()
+            previous = cutoffs.get(project, {})
+            answer = change({"floor": previous.get("floor"),
+                             "state": "disabled" if previous.get("refused") else None})
+            # Persist the restriction before the grant. After a crash between
+            # writes there is no matching permission, but the cutoff survives.
+            cutoffs[project] = {"id": answer["id"], "refused": answer["state"] == "disabled",
+                                "floor": answer["floor"] or answer["since"]}
+            processor._atomic_write_json(self.dir / "cutoffs.json", cutoffs)
+            consents[project] = answer
             processor._atomic_write_json(self.dir / "consents.json", consents)
 
     # --- suspended consents ------------------------------------------------------------

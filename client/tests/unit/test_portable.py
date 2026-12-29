@@ -1235,3 +1235,38 @@ def test_new_consent_during_summarization_invalidates_the_old_result(world, refu
     assert world.run() == [("posted", "")]
     assert source.executor.inputs[-1] == "[user]: turn 301"
     assert len(world.server.posts) == 1
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_discard_survives_loss(world, parked):
+    source = world.add()
+    source.reader.put([turn(1), turn(90)])
+    world.engine.sweep()
+    if parked:
+        source.executor.reply = ExecutorError("failed")
+        for _ in range(3):
+            world.run()
+        assert world.files(source, "failed")
+        source.executor.inputs.clear()
+        source.executor.reply = SUMMARY
+    world.allow(source, since=NINE + timedelta(minutes=60), include_waiting=False)
+    (world.dir(source) / "consents.json").unlink()
+    if parked:
+        assert world.engine.recover(source.key, "s1")
+    world.run()
+    assert source.executor.inputs == []
+    assert not world.server.posts
+    world.allow(source, since=NINE + timedelta(minutes=80), include_waiting=True)
+    assert world.run() == [("posted", "")]
+    assert source.executor.inputs == ["[assistant]: turn 90"]
+
+
+def test_restoring_an_old_consent_cannot_undo_refusal(world):
+    source = world.add()
+    source.reader.put(turns(1, 2))
+    home = world.dir(source)
+    previous = (home / "consents.json").read_bytes()
+    world.engine.refuse(source.key, PROJECT)
+    (home / "consents.json").write_bytes(previous)
+    world.run()
+    assert not source.executor.inputs and not world.server.posts
