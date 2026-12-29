@@ -264,11 +264,14 @@ class PortableCapture:
             raise ValueError("since needs a time zone")
 
         def change(previous: dict) -> dict:
+            # Refusal ends the previous capture period, even for parked work or
+            # when no sweep ran while disabled. Nothing waited under consent in that interval.
+            resume_waiting = include_waiting and previous.get("state") != "disabled"
             return {"id": uuid.uuid4().hex, "state": "enabled", "since": _iso(since),
                     "account": account, "executor": asdict(executor),
-                    "include_waiting": include_waiting,
+                    "include_waiting": resume_waiting,
                     # Turns that an earlier answer left out stay out.
-                    "floor": previous.get("floor") if include_waiting else _iso(since)}
+                    "floor": previous.get("floor") if resume_waiting else _iso(since)}
 
         self._store(key).edit_consent(project, change)
 
@@ -394,7 +397,7 @@ class _SourcePass:
     def _paused(self, reason: str) -> tuple[str, str]:
         return "paused_source", f"source={self.source.key} reason={reason}"
 
-    def _consent(self, project: str) -> dict:
+    def _consent(self, project: str, expected_id: str | None = None) -> dict:
         """The valid consent, read again each time: the person can answer during a pass."""
         consent = self.store.consents().get(project)
         if consent is None:
@@ -407,6 +410,9 @@ class _SourcePass:
             consent = {**consent, "since": datetime.fromisoformat(consent["since"])}
         except (KeyError, TypeError, ValueError):
             raise StateUnreadable("consents file unreadable") from None
+        if expected_id is not None and consent_id != expected_id:
+            # Even a new yes may have a later cutoff. Reselect turns next pass.
+            raise _Stop("keep", *self._paused("consent_changed"))
         reason = self.store.suspension(project, consent_id)
         if reason is None:
             if self.accounts - {account}:
@@ -574,7 +580,7 @@ class _SourcePass:
             elif not _covers(target, turns):
                 raise _Stop("park", "failed_parked", "history_changed")
             else:
-                self._deliver(name, who, project, prepared)
+                self._deliver(name, who, project, prepared, consent["id"])
                 done, replayed = target, True
 
         new = turns[done.turns:]
@@ -590,9 +596,10 @@ class _SourcePass:
                 self.record(who, "dropped_before_enable" if early else "dropped_empty_delta")
             return
 
-        summary = self._summarize(path, marker, who, project, text)
+        summary = self._summarize(path, marker, who, project, text, consent["id"])
         if summary is None:
             return
+        self._consent(project, consent["id"])
         if summary.strip() == processor.NO_ENTRY:
             self.store.settle(name, _checkpoint(turns))
             self.store.remove_marker(name)
@@ -601,11 +608,11 @@ class _SourcePass:
         prepared = self._prepare(who, project, turns, captured, text, summary)
         # Stored or not sent: an entry that a retry cannot repeat could be posted twice.
         self.store.prepare(name, prepared)
-        self._deliver(name, who, project, prepared)
+        self._deliver(name, who, project, prepared, consent["id"])
         self.store.remove_marker(name)
 
     def _summarize(self, path: Path, marker: dict, who: str, project: str,
-                   text: str) -> str | None:
+                   text: str, consent_id: str) -> str | None:
         """The summary; ``None`` when the redaction failed and already counted an attempt."""
         self._check_executor()
         prompt = self.cfg.read_prompt()
@@ -617,7 +624,7 @@ class _SourcePass:
         if len(safe) > limit:
             raise _Stop("park", "failed_parked",
                         f"input_too_large chars={len(safe)} limit={limit}")
-        self._consent(project)
+        self._consent(project, consent_id)
         self.store.count_call(self._today())
         try:
             summary = self.source.executor.run(prompt, safe,
@@ -664,14 +671,15 @@ class _SourcePass:
                 "label_fallbacks": sum(not item.labelled for item in items),
                 "checkpoint": _checkpoint(turns)}
 
-    def _deliver(self, name: str, who: str, project: str, prepared: dict) -> None:
+    def _deliver(self, name: str, who: str, project: str, prepared: dict,
+                 consent_id: str) -> None:
         """Scan and post. Returns when the delivery is settled, and stops the marker if not."""
         payload = prepared["payload"]
         try:
             findings = scan_engine.scan(payload["content_md"], self.cfg)
         except Exception as exc:  # noqa: BLE001 — fail-closed (I4).
             findings = [secret_scan.Finding(kind="scan_error", redacted=type(exc).__name__)]
-        self._consent(project)
+        self._consent(project, consent_id)
         if findings:
             processor._quarantine(self.cfg, {"session_id": Path(name).stem}, project, payload,
                                   findings)

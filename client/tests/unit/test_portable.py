@@ -1185,3 +1185,53 @@ def test_work_that_names_another_project_than_the_record_of_its_session_waits(
     [path] = world.files(both, kind)
     path.write_text(json.dumps({**json.loads(path.read_text()), "project": OTHER}))
     assert_withheld(world, both)
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_include_waiting_never_includes_turns_during_refusal(world, parked):
+    source = world.add()
+    source.reader.put([turn(1)])
+    world.engine.sweep()
+    if parked:
+        source.executor.reply = ExecutorError("failed")
+        for _ in range(3):
+            world.run()
+        assert world.files(source, "failed")
+        source.executor.inputs.clear()
+        source.executor.reply = SUMMARY
+
+    world.now = NINE + timedelta(minutes=10)
+    world.engine.refuse(source.key, PROJECT)
+    world.now = NINE + timedelta(hours=4)
+    if parked:
+        world.run()
+    source.reader.put([turn(1), turn(30), turn(90)])
+    world.allow(source, since=NINE + timedelta(hours=1), include_waiting=True)
+    if parked:
+        assert world.engine.recover(source.key, "s1")
+    assert world.run() == [("posted", "")]
+    assert source.executor.inputs == ["[assistant]: turn 90"]
+
+
+@pytest.mark.parametrize("refuse_first", [False, True])
+def test_new_consent_during_summarization_invalidates_the_old_result(world, refuse_first):
+    source = world.add()
+    source.reader.put(turns(1, 2))
+
+    def change_permission(_text):
+        if refuse_first:
+            world.engine.refuse(source.key, PROJECT)
+        world.allow(source, since=world.now)
+        return SUMMARY
+
+    source.executor.reply = change_permission
+    world.run()
+    assert len(source.executor.inputs) == 1
+    assert world.server.posts == []
+    assert not world.files(source, "undelivered")
+    source.executor.reply = SUMMARY
+    source.reader.put([turn(1), turn(2), turn(301)])
+    world.now += timedelta(hours=2)
+    assert world.run() == [("posted", "")]
+    assert source.executor.inputs[-1] == "[user]: turn 301"
+    assert len(world.server.posts) == 1

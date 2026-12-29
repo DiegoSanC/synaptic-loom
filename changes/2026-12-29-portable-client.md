@@ -161,3 +161,22 @@ private to the offline engine pending native evidence.
 Use one resolved root with a registered canonical project supplied by the caller.
 Withhold two roots even for the same project. Simulate loss of consent in E12.
 Actual downgrade and real client registration remain open release checks.
+
+## Offline implementation record
+
+The engine binds queued and continued work to its original canonical project. WHEN
+the root now resolves to a different project THEN the marker waits, even if both
+projects have consent. Test: test_pending_work_does_not_follow_the_session_to_another_project.
+
+WHEN a person refuses capture and later asks to include waiting work THEN turns
+from the disabled interval stay out. Test: test_include_waiting_never_includes_turns_during_refusal.
+WHEN permission changes while preparing a summary THEN discard the in-flight
+result and reevaluate the time window before another attempt. Test:
+test_new_consent_during_summarization_invalidates_the_old_result.
+
+The Python engine keeps source consent in the source directory. Native formats,
+executors, CLI and scheduler wiring, extract and plugin delivery, and actual downgrade
+behavior remain outside this offline slice. An uncertain delivery followed by a
+new window cutting through the pending range can repeat part of a prior entry.
+A discarded waiting range can return if consent storage is lost and the person
+later explicitly includes waiting history. Resolve both before enabling native clients.
