@@ -101,8 +101,10 @@ prove a safeguard. The automated check makes no model request.
 ### Separate local experiment
 
 A loopback HTTP stub received the synthetic stdin marker from `exec` in an empty temporary
-profile with planted instruction files. The request had no authorization header and offered
-no tools in this configuration. With `--ignore-user-config`, `--ignore-rules` and
+profile with planted instruction files. The request had no authorization header. That experiment inspected
+only the top-level `tools` field. An empty field does not establish isolation because
+`input` can contain an `additional_tools` item. See the [isolated profile
+check](codex-profile.md) for the full check and its limitations. With `--ignore-user-config`, `--ignore-rules` and
 `project_doc_max_bytes=0`, the project marker was absent, but the marker from
 `CODEX_HOME/AGENTS.md` still reached the stub. The stub returned an error without inference.
 This blocks execution in a profile with its own instructions. A clean profile would need

@@ -224,3 +224,16 @@ receipt. A later pass that excludes the entire range can clear the hold.
 ## Open decisions
 A version with incomplete proof remains unqualified. New transcript contracts
 and live activation require separate recorded evidence before release.
+
+## Follow-up checks
+
+The [Codex profile experiment](../docs/qualification/codex-profile.md) demonstrates
+stdin and isolation in a synthetic setup with a clean profile and an altered
+catalog. Real account isolation and reliable session and quota errors remain
+unproven. The [agy history check](../docs/qualification/agy-history.md) stops at
+authentication before receiving replay events. Neither source can be enabled.
+
+The seven source subsets in test_simulated_sources_resume_independently_with_matching_ids
+exercise the offline engine with fake readers and executors, a shared profile
+name and a shared session ID. Each source processes the first 100 and only the
+next 50 after resume. This covers neither installation nor native capture.
