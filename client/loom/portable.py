@@ -282,6 +282,38 @@ class PortableCapture:
             "id": uuid.uuid4().hex, "state": "disabled", "floor": _iso(self.clock())})
         store.discard_prepared_of(project)
 
+    def pending_delivery(self, key: str, session_id: str) -> str | None:
+        """Get the content hash requiring a receipt check, without the summary."""
+        with self._exclusive():
+            store = self._store(key)
+            store.open()
+            return (store.prepared(file_name(session_id)) or {}).get("receipt")
+
+    def resolve_delivery(self, key: str, session_id: str, content_hash: str, *,
+                         received: bool) -> bool:
+        """Record a verified receipt or verified absence. No network or model call.
+
+        A positive confirmation settles the original range. A negative one leaves
+        the old checkpoint; the next pass selects turns under the current grant.
+        Stale or repeated confirmations have no effect.
+        """
+        if not content_hash or type(received) is not bool:
+            raise ValueError("the exact receipt and a boolean outcome are required")
+        with self._exclusive():
+            store = self._store(key)
+            store.open()
+            name = file_name(session_id)
+            waiting = store.prepared(name)
+            if not waiting or waiting.get("receipt") != content_hash:
+                return False
+            if store.project(name) != waiting["project"]:
+                return False
+            if received:
+                store.settle(name, waiting["checkpoint"])
+            else:
+                store.discard_prepared(name)
+            return True
+
     def resume(self, key: str) -> None:
         """End the quota or sign-in pause of the executor of this source."""
         with self._exclusive():
@@ -575,10 +607,19 @@ class _SourcePass:
         replayed = False
         if prepared is not None:
             target = prepared["checkpoint"]
-            if target.turns <= done.turns or prepared["first_at"] < since:
+            if target.turns <= done.turns:
                 self.store.discard_prepared(name)
             elif not _covers(target, turns):
                 raise _Stop("park", "failed_parked", "history_changed")
+            elif "receipt" in prepared:
+                raise _Stop("keep", "paused_delivery", "confirm_receipt")
+            elif prepared["first_at"] < since:
+                # The original POST may have succeeded. Rebuilding the overlapping
+                # suffix would change its hash and silently publish it twice.
+                if _capturable(turns[done.turns:target.turns], since):
+                    self.store.hold_receipt(name, prepared)
+                    raise _Stop("keep", "paused_delivery", "confirm_receipt")
+                self.store.discard_prepared(name)
             else:
                 self._deliver(name, who, project, prepared, consent["id"])
                 done, replayed = target, True

@@ -286,6 +286,11 @@ class SourceStore:
         if data is None:
             return None
         try:
+            if "receipt" in data:
+                if not isinstance(data["receipt"], str) or not data["receipt"]:
+                    raise ValueError
+                return {"project": str(data["project"]), "receipt": data["receipt"],
+                        "checkpoint": Checkpoint.parse(data["checkpoint"], "undelivered")}
             return {"project": str(data["project"]), "payload": dict(data["payload"]),
                     "label_fallbacks": int(data["label_fallbacks"]),
                     "first_at": datetime.fromisoformat(data["first_at"]),
@@ -296,6 +301,12 @@ class SourceStore:
     def prepare(self, name: str, prepared: dict) -> None:
         processor._atomic_write_json(self.path("undelivered", name), {
             **prepared, "first_at": prepared["first_at"].isoformat(),
+            "checkpoint": vars(prepared["checkpoint"])})
+
+    def hold_receipt(self, name: str, prepared: dict) -> None:
+        """Replace an excluded summary atomically. No message text is needed to reconcile."""
+        processor._atomic_write_json(self.path("undelivered", name), {
+            "project": prepared["project"], "receipt": prepared["payload"]["content_hash"],
             "checkpoint": vars(prepared["checkpoint"])})
 
     def discard_prepared(self, name: str) -> None:

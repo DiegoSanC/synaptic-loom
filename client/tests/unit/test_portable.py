@@ -1270,3 +1270,40 @@ def test_restoring_an_old_consent_cannot_undo_refusal(world):
     (home / "consents.json").write_bytes(previous)
     world.run()
     assert not source.executor.inputs and not world.server.posts
+
+
+@pytest.mark.parametrize("received", [True, False])
+def test_uncertain_overlap(world, received):
+    source = world.add()
+    source.reader.put(turns(1, 4))
+    if received:
+        world.server.answer = Died()
+        with pytest.raises(Died):
+            world.run()
+    else:
+        world.server.answer = ServerUnreachable("offline")
+        world.run()
+    world.server.answer = None
+    original = world.server.posts[0]["content_hash"]
+    world.allow(source, since=NINE + timedelta(minutes=3))
+    source.reader.put(turns(1, 6))
+
+    for _ in range(2):
+        assert world.run() == [("paused_delivery", "confirm_receipt")]
+        assert len(world.server.posts) == len(source.executor.inputs) == 1
+        [pending] = world.files(source, "undelivered")
+        assert "Use the queue" not in pending.read_text()
+    assert world.engine.pending_delivery(source.key, "s1") == original
+    assert not world.engine.resolve_delivery(source.key, "s1", "other", received=received)
+    assert world.engine.pending_delivery(source.key, "s1") == original
+    assert world.engine.resolve_delivery(source.key, "s1", original, received=received)
+    assert world.engine.pending_delivery(source.key, "s1") is None
+    assert not world.engine.resolve_delivery(source.key, "s1", original, received=received)
+
+    assert world.run() == [("posted", "")]
+    expected = "[user]: turn 5\n[assistant]: turn 6"
+    if not received:
+        expected = "[user]: turn 3\n[assistant]: turn 4\n" + expected
+    assert source.executor.inputs[-1] == expected
+    assert len(world.server.stored) == (2 if received else 1)
+    assert world.run() == []
