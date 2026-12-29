@@ -580,7 +580,7 @@ class _SourcePass:
             processor._write_marker(path, {**marker, "pipeline_error": stop.detail})
             processor._park_marker(self.cfg, path)
         elif stop.fate == "drop":
-            self.store.discard_prepared(path.name)
+            self.store.forget_text(path.name)
             self.store.remove_marker(path.name)
         self.record(who, stop.action, stop.detail)
 
@@ -611,13 +611,12 @@ class _SourcePass:
                 self.store.discard_prepared(name)
             elif not _covers(target, turns):
                 raise _Stop("park", "failed_parked", "history_changed")
-            elif "receipt" in prepared:
-                raise _Stop("keep", "paused_delivery", "confirm_receipt")
-            elif prepared["first_at"] < since:
+            elif "receipt" in prepared or prepared["first_at"] < since:
                 # The original POST may have succeeded. Rebuilding the overlapping
                 # suffix would change its hash and silently publish it twice.
                 if _capturable(turns[done.turns:target.turns], since):
-                    self.store.hold_receipt(name, prepared)
+                    if "receipt" not in prepared:
+                        self.store.hold_receipt(name, prepared)
                     raise _Stop("keep", "paused_delivery", "confirm_receipt")
                 self.store.discard_prepared(name)
             else:

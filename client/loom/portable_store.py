@@ -13,6 +13,7 @@ reads or writes a file of the Claude Code profile served today::
         projects/                     the project each session belongs to, for good
         queue/ failed/                markers: ids and times, no session text
         undelivered/                  the prepared delivery of a session, sent again as it is
+        receipts/                     unresolved delivery hashes and ranges, never text
         checkpoints/                  how far each session was settled
         quarantine/ log/
 
@@ -37,7 +38,7 @@ from loom import processor
 from loom.config import Config
 
 SOURCES_DIR = "sources"
-_SESSION_DIRS = ("projects", "queue", "failed", "undelivered", "checkpoints", "quarantine")
+_SESSION_DIRS = ("projects", "queue", "failed", "undelivered", "receipts", "checkpoints", "quarantine")
 
 
 class StateUnreadable(Exception):
@@ -261,7 +262,7 @@ class SourceStore:
         data = read_object(self.path("projects", name), "projects")
         if data is None:
             if self.is_known(name) or any(self.path(kind, name).exists()
-                                          for kind in ("checkpoints", "undelivered")):
+                                          for kind in ("checkpoints", "undelivered", "receipts")):
                 raise StateUnreadable("projects file unreadable")
             return None
         if not isinstance(data.get("project"), str):
@@ -282,11 +283,13 @@ class SourceStore:
         self.discard_prepared(name)
 
     def prepared(self, name: str) -> dict | None:
-        data = read_object(self.path("undelivered", name), "undelivered")
+        receipt = read_object(self.path("receipts", name), "receipts")
+        data = (receipt if receipt is not None
+                else read_object(self.path("undelivered", name), "undelivered"))
         if data is None:
             return None
         try:
-            if "receipt" in data:
+            if receipt is not None or "receipt" in data:
                 if not isinstance(data["receipt"], str) or not data["receipt"]:
                     raise ValueError
                 return {"project": str(data["project"]), "receipt": data["receipt"],
@@ -304,13 +307,23 @@ class SourceStore:
             "checkpoint": vars(prepared["checkpoint"])})
 
     def hold_receipt(self, name: str, prepared: dict) -> None:
-        """Replace an excluded summary atomically. No message text is needed to reconcile."""
-        processor._atomic_write_json(self.path("undelivered", name), {
+        """Write the text-free receipt first. If interrupted, it takes precedence."""
+        processor._atomic_write_json(self.path("receipts", name), {
             "project": prepared["project"], "receipt": prepared["payload"]["content_hash"],
             "checkpoint": vars(prepared["checkpoint"])})
 
+        self.path("undelivered", name).unlink(missing_ok=True)
+
+    def forget_text(self, name: str) -> None:
+        prepared = self.prepared(name)
+        if prepared and "receipt" not in prepared:
+            self.hold_receipt(name, prepared)
+        else:
+            self.path("undelivered", name).unlink(missing_ok=True)
+
     def discard_prepared(self, name: str) -> None:
         self.path("undelivered", name).unlink(missing_ok=True)
+        self.path("receipts", name).unlink(missing_ok=True)
 
     def discard_prepared_of(self, project: str) -> None:
         """The person said no: their prepared text does not wait for the next pass."""
@@ -320,4 +333,4 @@ class SourceStore:
             except StateUnreadable:
                 continue
             if data.get("project") == project:
-                path.unlink(missing_ok=True)
+                self.forget_text(path.name)

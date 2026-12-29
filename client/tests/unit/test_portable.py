@@ -1291,8 +1291,10 @@ def test_uncertain_overlap(world, received):
     for _ in range(2):
         assert world.run() == [("paused_delivery", "confirm_receipt")]
         assert len(world.server.posts) == len(source.executor.inputs) == 1
-        [pending] = world.files(source, "undelivered")
+        assert not world.files(source, "undelivered")
+        [pending] = world.files(source, "receipts")
         assert "Use the queue" not in pending.read_text()
+        assert set(json.loads(pending.read_text())) == {"receipt", "project", "checkpoint"}
     assert world.engine.pending_delivery(source.key, "s1") == original
     assert not world.engine.resolve_delivery(source.key, "s1", "other", received=received)
     assert world.engine.pending_delivery(source.key, "s1") == original
@@ -1307,3 +1309,46 @@ def test_uncertain_overlap(world, received):
     assert source.executor.inputs[-1] == expected
     assert len(world.server.stored) == (2 if received else 1)
     assert world.run() == []
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("sweep", [False, True])
+def test_refusal_erases_text_but_not_uncertain_receipt(world, held, sweep):
+    source = world.add()
+    source.reader.put(turns(1, 4))
+    world.server.answer = Died()
+    with pytest.raises(Died):
+        world.run()
+    world.server.answer = None
+    original = world.server.posts[0]["content_hash"]
+    if held:
+        world.allow(source, since=NINE + timedelta(minutes=3))
+        assert world.run() == [("paused_delivery", "confirm_receipt")]
+    world.engine.refuse(source.key, PROJECT)
+    if sweep:
+        world.run()
+    assert not world.files(source, "undelivered")
+    assert world.engine.pending_delivery(source.key, "s1") == original
+    world.allow(source, since=NINE + timedelta(minutes=3))
+    source.reader.put(turns(1, 6))
+    assert world.run() == [("paused_delivery", "confirm_receipt")]
+    assert len(source.executor.inputs) == len(world.server.posts) == 1
+    assert world.engine.resolve_delivery(source.key, "s1", original, received=True)
+    assert world.run() == [("posted", "")]
+    assert source.executor.inputs[-1] == "[user]: turn 5\n[assistant]: turn 6"
+
+
+def test_whole_range_excluded_after_hold_allows_future_turns(world):
+    source = world.add()
+    source.reader.put(turns(1, 4))
+    world.server.answer = Died()
+    with pytest.raises(Died):
+        world.run()
+    world.server.answer = None
+    world.allow(source, since=NINE + timedelta(minutes=3))
+    assert world.run() == [("paused_delivery", "confirm_receipt")]
+    world.allow(source, since=NINE + timedelta(minutes=60))
+    source.reader.put(turns(1, 4) + [turn(90)])
+    assert world.run() == [("posted", "")]
+    assert source.executor.inputs[-1] == "[assistant]: turn 90"
+    assert world.engine.pending_delivery(source.key, "s1") is None
