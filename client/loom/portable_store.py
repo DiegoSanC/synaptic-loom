@@ -9,6 +9,7 @@ reads or writes a file of the Claude Code profile served today::
         consents.json                 the person's answers; written by allow/refuse only
         suspended.json                consents that a pass suspended
         calls.json                    model calls of one UTC day, counted before each call
+        projects/                     the project each session belongs to, for good
         queue/ failed/                markers: ids and times, no session text
         undelivered/                  the prepared delivery of a session, sent again as it is
         checkpoints/                  how far each session was settled
@@ -35,7 +36,7 @@ from loom import processor
 from loom.config import Config
 
 SOURCES_DIR = "sources"
-_SESSION_DIRS = ("queue", "failed", "undelivered", "checkpoints", "quarantine")
+_SESSION_DIRS = ("projects", "queue", "failed", "undelivered", "checkpoints", "quarantine")
 
 
 class StateUnreadable(Exception):
@@ -227,6 +228,23 @@ class SourceStore:
     def remove_marker(self, name: str) -> None:
         self.path("queue", name).unlink(missing_ok=True)
         self.path("failed", name).unlink(missing_ok=True)
+
+    # --- the project of a session ------------------------------------------------------
+    def project(self, name: str) -> str | None:
+        """The canonical project the session was first queued for; ``None`` when it never
+        was. A session that has work and no record is damaged, not new."""
+        data = read_object(self.path("projects", name), "projects")
+        if data is None:
+            if self.is_known(name) or any(self.path(kind, name).exists()
+                                          for kind in ("checkpoints", "undelivered")):
+                raise StateUnreadable("projects file unreadable")
+            return None
+        if not isinstance(data.get("project"), str):
+            raise StateUnreadable("projects file unreadable")
+        return data["project"]
+
+    def bind(self, name: str, project: str) -> None:
+        processor._atomic_write_json(self.path("projects", name), {"project": project})
 
     # --- checkpoint and prepared delivery ----------------------------------------------
     def checkpoint(self, name: str) -> Checkpoint | None:

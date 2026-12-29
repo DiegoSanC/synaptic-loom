@@ -26,9 +26,14 @@ returns a :class:`PassReport`; the same lines go to the ``log/`` of the source.
 Outcomes beyond those of the processor: ``paused_source``, ``paused_executor``,
 ``paused_quota``, ``paused_budget`` and ``withheld_*`` keep the marker and count no attempt.
 
+A session belongs to the project it was first queued for. If its root later gives another
+one, all its work waits (``withheld_project_changed``) until the root gives the first one
+again; consent for both projects does not move it.
+
 Not supported
 -------------
 - Resetting a checkpoint. A session with ``history_changed`` stays parked.
+- Moving a session to another project, or seeing a move from before it was first queued.
 - The extract of D22 and the plugins of D23: an entry is posted without ``extract`` and is
   handed to no plugin.
 - ``loom status``, ``loom doctor`` and ``loom push-quarantine`` do not see ``sources/``.
@@ -428,11 +433,17 @@ class _SourcePass:
             raise _Stop("keep", "withheld_not_registered")
         return project
 
-    def _since(self, marker: dict, project: str, consent: dict) -> datetime:
+    def _bound(self, *projects: str | None) -> str:
+        """The one project that all of ``projects`` name, or the work waits as it is."""
+        named = set(projects) - {None}
+        if len(named) != 1:
+            raise _Stop("keep", "withheld_project_changed")
+        return named.pop()
+
+    def _since(self, marker: dict, consent: dict) -> datetime:
         """Where capture starts for this marker, which can be older than the consent."""
         since = consent["since"]
-        if (marker["consent"] == consent["id"] or marker["project"] != project
-                or not consent.get("include_waiting")):
+        if marker["consent"] == consent["id"] or not consent.get("include_waiting"):
             return since
         starts = [marker["since"], consent.get("floor") or marker["since"]]
         return min(since, max(datetime.fromisoformat(start) for start in starts))
@@ -458,7 +469,7 @@ class _SourcePass:
             try:
                 self._queue_if_new(session)
             except _Stop as stop:
-                if stop.action == "withheld_ambiguous_project":
+                if stop.action in ("withheld_ambiguous_project", "withheld_project_changed"):
                     self.record(self._identity(session.id), stop.action, stop.detail)
             except StateUnreadable as exc:
                 self.record(self._identity(session.id), "error", str(exc))
@@ -477,6 +488,8 @@ class _SourcePass:
         if session.id in self.repeated:     # which of the two would be gated?
             self.record(self._identity(session.id), "error", "session id is not unique")
             return
+        owner = self.store.project(name)
+        self._bound(owner, project)
         try:
             turns = self._finished(session.id)
         except _Stop:
@@ -487,6 +500,8 @@ class _SourcePass:
             done = self.store.checkpoint(name) or _checkpoint([])
             if _covers(done, turns) and not _capturable(turns[done.turns:], consent["since"]):
                 return
+        if owner is None:       # before the marker: no work is ever without its project
+            self.store.bind(name, project)
         processor._atomic_write_json(self.store.path("queue", name), {
             "session": session.id, "project": project, "consent": consent["id"],
             "since": _iso(consent["since"]), "marked_at": _iso(now)})
@@ -533,12 +548,15 @@ class _SourcePass:
 
     def _capture(self, path: Path, marker: dict, who: str) -> None:
         name = path.name
-        self._consent(marker["project"])    # before the input: an absent consent keeps all
+        # Before the input: an absent consent keeps all.
+        consent = self._consent(marker["project"])
         session = self.sessions.get(marker["session"])
         if session is None:
             raise _Stop("park", "failed_parked", "input_absent")
-        project = self._project(session)
-        since = self._since(marker, project, self._consent(project))
+        prepared = self.store.prepared(name)
+        project = self._bound(self.store.project(name), marker["project"], self._project(session),
+                              prepared["project"] if prepared else None)
+        since = self._since(marker, consent)
         turns = self._finished(session.id)
         if turns is None:
             raise _Stop("park", "failed_parked", "input_absent")
@@ -549,11 +567,9 @@ class _SourcePass:
         # A delivery that an earlier pass prepared goes first and unchanged, also when the
         # session grew: the server may already have it, and knows it by its hash only.
         replayed = False
-        prepared = self.store.prepared(name)
         if prepared is not None:
             target = prepared["checkpoint"]
-            if (target.turns <= done.turns or prepared["project"] != project
-                    or prepared["first_at"] < since):
+            if target.turns <= done.turns or prepared["first_at"] < since:
                 self.store.discard_prepared(name)
             elif not _covers(target, turns):
                 raise _Stop("park", "failed_parked", "history_changed")

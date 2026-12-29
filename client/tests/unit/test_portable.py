@@ -1014,3 +1014,174 @@ def test_a_recovery_that_was_interrupted_ends_with_no_parked_copy(world):
     (world.dir(codex) / "failed" / marker.name).write_bytes(marker.read_bytes())
     assert world.run() == [("posted", "")]
     assert world.files(codex, "failed") == []
+
+
+# --- a session belongs to the project it was first queued for ----------------------------
+MOVED = ("withheld_project_changed", "")
+
+
+@pytest.fixture
+def both(world):
+    """One source with consent for both projects: the consent is never the reason to stop."""
+    codex = world.add()
+    world.allow(codex, OTHER)
+    return codex
+
+
+def session_files(world, source) -> dict:
+    return {path: path.read_bytes() for path in world.dir(source).rglob("*.json")}
+
+
+def assert_withheld(world, source, passes=4):
+    """No call, no post, no attempt, and every file as it was, for more than three passes."""
+    before = session_files(world, source), len(source.executor.inputs), len(world.server.posts)
+    for _ in range(passes):
+        assert world.run() == [MOVED]
+    assert (session_files(world, source), len(source.executor.inputs),
+            len(world.server.posts)) == before
+
+
+def test_pending_work_does_not_follow_the_session_to_another_project(world, both):
+    both.reader.put(turns(1, 2))
+    world.engine.sweep()
+    both.reader.put(turns(1, 3), roots=(OTHER_ROOT,))
+    assert outcomes(world.engine.process()) == [MOVED]
+    assert_withheld(world, both)
+
+    both.reader.put(turns(1, 3))
+    assert world.run() == [("posted", "")]
+    assert [p["project_remote"] for p in world.server.posts] == [PROJECT]
+
+
+@pytest.mark.parametrize("answer, settled", [(503, "posted"), (Died(), "duplicate")])
+def test_a_prepared_delivery_waits_for_its_own_project(world, both, answer, settled):
+    both.reader.put(turns(1, 2))
+    world.server.answer = answer
+    try:
+        world.engine.run_once()
+    except Died:
+        pass
+    world.server.answer = None
+    both.reader.put(turns(1, 3), roots=(OTHER_ROOT,))
+    assert_withheld(world, both)
+
+    both.reader.put(turns(1, 3))
+    assert world.run() == [(settled, ""), ("posted", "")]
+    assert world.server.posts[0] == world.server.posts[1]
+    assert {p["project_remote"] for p in world.server.posts} == {PROJECT}
+    assert len(both.executor.inputs) == 2
+
+
+@pytest.mark.parametrize("queued_before_the_move", [True, False])
+def test_settled_work_continues_only_in_its_own_project(world, both, queued_before_the_move):
+    both.reader.put(turns(1, 2))
+    world.run()
+    if queued_before_the_move:
+        both.reader.put(turns(1, 3))
+        assert world.engine.sweep().queued == 1
+    both.reader.put(turns(1, 4), roots=(OTHER_ROOT,))
+    assert_withheld(world, both)
+
+    both.reader.put(turns(1, 4))
+    assert world.run() == [("posted", "")]
+    assert [(p["project_remote"], p["covered_from"]) for p in world.server.posts] == [
+        (PROJECT, "codex:p1:s1:start"), (PROJECT, "codex:p1:s1:turn:t2")]
+
+
+@pytest.mark.parametrize("reply", ["NO_ENTRY", SUMMARY + "- [fact] **Key** — " + SECRET])
+def test_work_settled_without_a_post_is_bound_as_well(world, both, reply):
+    both.executor.reply = reply
+    both.reader.put(turns(1, 2))
+    world.run()
+    both.reader.put(turns(1, 3), roots=(OTHER_ROOT,))
+    assert_withheld(world, both)
+
+
+def test_a_root_that_is_registered_as_another_project_is_a_mismatch(world, both):
+    both.reader.put(turns(1, 2))
+    world.engine.sweep()
+    engine = world.engine
+    engine.projects = {ROOT: OTHER}
+    assert outcomes(engine.run_once()) == [MOVED]
+    assert both.executor.inputs == [] and len(world.files(both, "queue")) == 1
+
+
+def test_a_parked_session_that_is_recovered_stays_in_its_project(world, both):
+    both.executor.reply = ExecutorError("failed")
+    both.reader.put(turns(1, 2))
+    for _ in range(3):
+        world.run()
+    both.executor.reply = SUMMARY
+    both.reader.put(turns(1, 2), roots=(OTHER_ROOT,))
+    assert world.run() == []                    # parked: held, and not queued for the other
+    assert world.engine.recover(both.key, "s1")
+    assert_withheld(world, both)
+    both.reader.put(turns(1, 2))
+    assert world.run() == [("posted", "")]
+
+
+def test_a_refused_project_does_not_release_its_session_to_another(world, both):
+    both.reader.put(turns(1, 2))
+    world.engine.sweep()
+    world.engine.refuse(both.key, PROJECT)
+    assert world.run() == [("dropped_not_enabled", "")]
+    both.reader.put(turns(1, 2), roots=(OTHER_ROOT,))
+    assert_withheld(world, both)
+
+
+def test_a_new_consent_of_the_other_project_does_not_take_the_waiting_turns(world, both):
+    both.reader.put(turns(1, 2))
+    world.engine.sweep()
+    both.reader.put(turns(1, 2), roots=(OTHER_ROOT,))
+    world.allow(both, OTHER, include_waiting=True)
+    assert_withheld(world, both)
+
+
+def test_a_withheld_session_does_not_stop_a_session_of_the_other_project(world, both):
+    both.reader.put(turns(1, 2))
+    world.engine.sweep()
+    both.reader.put(turns(1, 2), roots=(OTHER_ROOT,))
+    both.reader.put(turns(1, 2), id="s2", roots=(OTHER_ROOT,))
+    assert sorted(world.run()) == [("posted", ""), MOVED]
+    assert [(p["session_id"], p["project_remote"]) for p in world.server.posts] == [
+        ("codex:p1:s2", OTHER)]
+
+
+@pytest.mark.parametrize("damage", [lambda p: p.unlink(), lambda p: p.write_text("{}")],
+                         ids=["lost", "damaged"])
+@pytest.mark.parametrize("queued", [True, False])
+def test_work_whose_project_record_is_lost_is_not_bound_again(world, both, damage, queued):
+    both.reader.put(turns(1, 1))
+    world.run()
+    both.reader.put(turns(1, 2))
+    if queued:
+        world.engine.sweep()
+    [record] = world.files(both, "projects")
+    damage(record)
+    before = session_files(world, both)
+    both.reader.put(turns(1, 2), roots=(OTHER_ROOT,))
+    for _ in range(4):
+        assert world.run() == [("error", "projects file unreadable")]
+    assert session_files(world, both) == before
+    assert len(world.server.posts) == len(both.executor.inputs) == 1
+
+
+def test_a_first_marker_without_its_project_record_is_not_sent(world, both):
+    both.reader.put(turns(1, 1))
+    world.engine.sweep()
+    [record] = world.files(both, "projects")
+    record.unlink()
+    assert world.run() == [("error", "projects file unreadable")]
+    assert both.executor.inputs == [] and len(world.files(both, "queue")) == 1
+
+
+@pytest.mark.parametrize("kind", ["queue", "undelivered"])
+def test_work_that_names_another_project_than_the_record_of_its_session_waits(
+        world, both, kind):
+    both.reader.put(turns(1, 1))
+    world.server.answer = 503
+    world.run()
+    world.server.answer = None
+    [path] = world.files(both, kind)
+    path.write_text(json.dumps({**json.loads(path.read_text()), "project": OTHER}))
+    assert_withheld(world, both)
