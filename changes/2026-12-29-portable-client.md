@@ -180,3 +180,28 @@ behavior remain outside this offline slice. An uncertain delivery followed by a
 new window cutting through the pending range can repeat part of a prior entry.
 A discarded waiting range can return if consent storage is lost and the person
 later explicitly includes waiting history. Resolve both before enabling native clients.
+
+## 2026-12-29 · Native qualification and recovery
+
+Status: agreed for independent qualification and offline recovery. One iteration.
+Use synthetic profiles and the installed CLI's own schema, help or isolated local
+protocol. Avoid inferred formats and personal history. For each client, test
+the R1 and R2 requirements separately and report versioned evidence. WHEN even
+one required capability lacks proof THEN keep all capture for that client disabled.
+Test: per-client qualification tests. A partial normalized reader can be exercised
+only on documented synthetic data. Connect a real reader and executor only after
+R1–R3 pass. Leave Claude Code unchanged. No uploads, migrations or live fallback.
+
+WHEN a person discarded a waiting range and later loses the consent file THEN
+including pending work must still respect that cutoff. Test: test_discard_survives_loss.
+WHEN a pending delivery may have reached the server and a later consent cuts
+through the range THEN hold it without submitting either overlapping version.
+Allow explicit reconciliation of a confirmed receipt or confirmed missing delivery.
+Test: test_uncertain_overlap. A complete exclusion of the old interval still discards
+it. A fully authorized retry retains the same hash. Keep decisions and state local.
+Do not infer success, disclose excluded text, or broaden an earlier permission.
+Rollback keeps the old client isolated. No ambiguous range is sent automatically.
+
+## Open decisions
+A version with incomplete proof remains unqualified. New transcript contracts
+and live activation require separate recorded evidence before release.
