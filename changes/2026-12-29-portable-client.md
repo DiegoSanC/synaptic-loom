@@ -1,6 +1,6 @@
 # Portable client: Claude Code, Codex and Antigravity CLI, alone or together
 
-Date: 2026-12-29 · Status: **proposed design; nothing here is built or approved**
+Date: 2026-12-29 · Status: agreed for the offline engine and conditional qualification
 
 Goal: all seven install combinations capture and summarize. Each assistant uses its own executor and needs no other.
 "Today" is commit `d5ba68f`. Out of scope: `loom curate` (it still calls `claude`), search, past history, prompts.
@@ -113,7 +113,7 @@ test. The target is complete when all seven rows pass with released clients; inv
 | A6 Codex + Antigravity | none, lookup only | each → its own | no `claude`; the same ids stay separate |
 | A7 all three | Claude Code only | each → its own | one is removed or paused; two continue |
 
-## Decisions pending owner approval
+## Original decision list (see decision log below)
 
 † changes a shared contract (AGENTS.md rule 13, DESIGN §12.1) and waits for approval.
 
@@ -126,3 +126,38 @@ test. The target is complete when all seven rows pass with released clients; inv
   quota and sign-in rows also for Claude Code. Recommended: yes.
 - **D-5 Limits:** the default numbers. This repository has no usage data, so this brief proposes none.
 - **D-6 † G3 in Claude Code:** a prefix check adds a field to `state.json`. Recommended: a separate change.
+
+## Decision log and implementation scope
+
+2026-12-29 · D-1 and D-4 approved for separate source consent, identities and queues.
+D-3 approved only after version-specific proof. D-2, D-5 and D-6 remain open for
+the owner before live use. Defaults are no real adapters, no implicit limits and
+no change at all to the original Claude Code profile. No new CLI, installer,
+scheduler or old checkpoint changes in the offline engine slice. Appetite one iteration.
+
+## Test seams and design clarifications
+
+Use a Python interface in loom.portable for E1–E12. Tests inject normalized sessions,
+a fake external model and delivery endpoint. No installed plugin or customer setting
+can select those fakes. A session supplies its id, roots, account marker, settled time,
+summarizer and own-directory exclusions and ordered turns (including copied and
+completed flags). Ignore non-turn records. Stop at an incomplete turn. Check the
+prefix over canonical ordered normalized turns including id, role, time, text and
+copied flag, never byte offsets. Hold parked sessions until explicit recovery.
+No automatic checkpoint reset.
+
+Use UTF-8 percent escaping of each identity component with no safe separators.
+Use ':turn:' before an escaped turn id and reserve ':start' for the initial boundary.
+Explicit test inputs supply profile ID, expected opaque account marker, since time,
+executor (client, profile and model), daily call and input limits as positive integers.
+Compare consent to the actual profile, account and executor on every pass including
+replay. A source must never inherit consent from another. All simulated state goes
+under a temporary home. Use a single writer per home. Data layouts here remain
+private to the offline engine pending native evidence.
+
+## Progress
+2026-12-29 · Native R1/R2 and live A1–A7 still outstanding.
+
+Use one resolved root with a registered canonical project supplied by the caller.
+Withhold two roots even for the same project. Simulate loss of consent in E12.
+Actual downgrade and real client registration remain open release checks.

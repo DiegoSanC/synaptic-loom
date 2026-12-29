@@ -1915,3 +1915,29 @@ project's own author, and whether it changes what the pilot's "did reviewers con
 | Q-3.3 | How a person signs in to the web UI | D14: `loom ui` trades the machine's bearer for a single-use login code; the browser holds a server-side session that dies with the device |
 | Q-3.4 | Who administers users and machines, and who reaches which project | D20: global roles, `admin` and `member`. Projects (D27): every user reaches every project, unless an installed plugin provides an access policy |
 | Q-3.5 | How a superseded decision is marked in an append-only logbook | RT.3: a link table; `status` is derived, never a mutable column |
+
+### Portable capture boundary (amendment to D5, D9 and §12.1)
+
+A source is an explicitly enabled client and profile for one project. The existing
+Claude Code profile keeps its paths, rules, checkpoints, wire identities and executor.
+It grants nothing to other sources, including in all-registered mode. No migration.
+An additional source needs its own local consent with a start time, the account and
+the executor. Losing that consent, changing accounts or changing executor suspends
+processing until reconfirmed. Never infer consent from discovery, or fall back to
+another model or account. A disabled source does not dispatch pending work.
+
+Additional sources use a separate queue and checkpoint namespace below
+`sources/<client>-<profile id>/`. The client, opaque stable profile ID and session,
+encoded as separate escaped components, qualify session and turn IDs. Use an
+unambiguous start boundary for the first delta. Keep the existing POST schema and
+hash algorithm. A recovered delivery must use the same prepared summary and hash.
+Classify incomplete turns, changed history, missing authentication, quota, explicit
+input limits and daily call limits as in the portable client brief. Limits must be
+explicit while there is no approved default. An unknown quota reset requires manual
+resumption. Count attempts against the budget before invoking a model.
+
+The new engine can be exercised on synthetic data. Enabling a real reader and
+executor requires separate versioned proof for that client of the R1–R3 conditions
+in [the portable client brief](changes/2026-12-29-portable-client.md). In particular,
+support for a flag is insufficient to demonstrate isolation. Until then do not read
+native profiles, start native models or enable new scheduled capture.
