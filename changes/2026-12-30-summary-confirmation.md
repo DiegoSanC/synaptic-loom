@@ -1,6 +1,6 @@
 # Scheduled capture and a confirmed summary
 
-Change: changes/2026-12-30-summary-confirmation.md · Status: agreed (offline study only) · Issue: none
+Change: changes/2026-12-30-summary-confirmation.md · Status: shipped 2026-12-30 (offline study only) · Issue: none
 
 ## Why
 Portable capture processes new turns after consent. The client qualification
@@ -60,12 +60,16 @@ A user study would need its own decision.
 Python harness with synthetic strings and injected external decisions only.
 
 ## Tasks
+- [x] Compare scheduled capture with an in-memory decision.
+- [x] Verify denial, revision binding, cancellation and one-time use.
 
 ## Progress
-2026-12-30 · Agreed for local comparison.
+2026-12-30 · [Comparison](../docs/qualification/summary-options.md) completed.
+The exercise is independent of every production path.
 
 ## Surprises
-None yet.
+Revocation followed by a grant must change the permission revision.
+The exercise cannot observe a change between checks if the revision is reused.
 
 ## Decision log
 2026-12-30 · Owner authorized comparison. Coordinator chose a disposable
