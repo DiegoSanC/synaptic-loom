@@ -70,3 +70,11 @@ None yet.
 ## Decision log
 2026-12-30 · Owner authorized comparison. Coordinator chose a disposable
 exercise that cannot send anything.
+
+## Deliverables
+Only B runs. Implement tools/confirmation.py with the tests in
+tools/qualification/test_confirmation.py. Document A as a descriptive
+baseline in docs/qualification/summary-options.md. Compare inputs, consent,
+timing, checkpoints, review, recovery, release blockers and exposure of
+transcripts. Treat project and destination as distinct fields. No live
+tests. Unknown, changed or absent permission is denial.
