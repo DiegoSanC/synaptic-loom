@@ -54,11 +54,35 @@ A portable engine gets the protected projects in `PortableCapture(protected=...)
 profile needs its own confirmation. A portable source named `claude:default` stays paused
 (`reason=reserved_identity`), because that confirmation is for the scheduled capture.
 
+## What `loom curate` does
+
+A curation pass uses the identity of the scheduled capture, `claude` and `default`: it is the same
+Claude profile. One confirmation is for both. A pass never confirms.
+
+| When | Then |
+|---|---|
+| the listing does not mark the project | no audience request, and the same digest as before |
+| the project is protected | the pass asks **before each model call** (verdicts, digest) and again **before it sends the digest** |
+| not confirmed, or the readers changed | the pass stops with `paused_audience`, `reason=not_confirmed` |
+| the digest gets a 412 | the pass stops with `paused_audience`, `reason=refused_by_server`, also if the listing did not mark the project |
+| the audience answer is not a 200, is unreadable or does not arrive | the pass stops and says so |
+
+In all these stops the exit code is 1, no attempt is counted, and the digest watermark does not move.
+The message says what to run.
+
+- **A digest that is written waits** in `curation_state.json` (`pending_digest`, mode 0600), with no
+  `audience`. The next pass after the confirmation scans it again and sends it with no second digest
+  call. It covers its first range only. Later entries wait for the next digest.
+- **If the send fails for another reason**, the attempt counts as before. The digest of a protected
+  project stays.
+- **`loom curate --redigest`** drops the digest that waits, and writes a new one.
+- **Links carry no `audience`.** If the readers change during the verdict call, the links still go to
+  the server, and the pass asks again before a digest. A replay of interrupted links calls no model
+  and does not ask.
+
 ## Not supported
 
-- **`loom curate` digests.** A digest has no client or profile, so it goes with no `audience`. The
-  server refuses it **after** the model call, and the digest step parks after 3 failures. The links are not
-  affected.
+- **`loom status` for a curation pass that waits.** Only the output of `loom curate` shows the pause.
 - **`loom push-quarantine` of a portable entry** to a protected project. The command refuses and keeps
   the file.
 - **Client plugins (D23).** They run after the server stored the entry. Their own model calls and
@@ -77,6 +101,11 @@ profile needs its own confirmation. A portable source named `claude:default` sta
   its entry can reach the server, which refuses it. The rest of the pass asks first. A portable
   engine has the same limit until its caller gives it a new listing.
 - **A change between the check and the send** is visible to the server only. The 412 covers it.
+- **`loom curate` with no project name** reads `GET /api/projects?remote=R`. If that answer does not
+  have `audience_protected`, the first digest is refused after the model call, and then waits.
+- **A digest step that an older client parked** (3 refusals) stays parked. Run `loom curate --reset`.
+- **A digest that waits can be old when it is sent.** An entry that it calls current can have a
+  replacement by then. The next digest corrects it.
 - **Any change of readers needs a new confirmation**, also when a reader leaves.
 - **A confirmation controls new entries.** The client does not know what a new reader can see of the
   entries that the server already has.
@@ -96,6 +125,7 @@ It does not prove:
 ```bash
 PYTHONPATH="$PWD/client:$PWD" python -m pytest \
   client/tests/integration/test_audience_capture.py \
+  client/tests/integration/test_audience_curate.py \
   client/tests/integration/test_cli_audience.py \
   client/tests/unit/test_portable_audience.py
 ```
