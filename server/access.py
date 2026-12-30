@@ -33,6 +33,10 @@ WRITE = "write"                # an entry; feedback
 CURATE = "curate"              # links, their revocation, and an entry that is a digest
 ACTIONS = frozenset({SEE, READ, READ_EXTRACT, WRITE, CURATE})
 
+# The version of the optional audience contract (:class:`AudiencePolicy`, DESIGN §6.2). A
+# plugin reads it to know that the server asks for confirmations.
+AUDIENCE_VERSION = 1
+
 # `where` puts its column in the SQL text, so it takes a column name and nothing else.
 _COLUMN_RE = re.compile(r"[a-z_]+(\.[a-z_]+)?")
 
@@ -126,6 +130,31 @@ class Policy(Protocol):
         fails."""
 
 
+class AudiencePolicy(Policy, Protocol):
+    """A policy that also says who reads a protected project (D27; DESIGN §6.2, "Audience of
+    a project"). A policy has all three methods or none; with none, no project is protected.
+
+    The core calls them with positional arguments and controls the transaction: a method
+    never commits or rolls back, and only :meth:`confirm_audience` writes.
+    """
+
+    def audience_protected(self, conn: storage.Connection, project_id: int) -> bool:
+        """Does an entry for this project need a confirmation?"""
+
+    def audience(self, conn: storage.Connection, project_id: int, user_id: int, client: str,
+                 profile: str) -> dict:
+        """``{"protected": True, "readers": ["name <email>", …], "revision": "opaque",
+        "confirmed": bool}`` of a protected project. The revision is a fresh one after every
+        change of the effective readers; ``confirmed`` is about this user, client, profile
+        and the current revision."""
+
+    def confirm_audience(self, conn: storage.Connection, project_id: int, user_id: int,
+                         client: str, profile: str, revision: str) -> bool:
+        """Record the confirmation, or answer ``False`` if ``revision`` is not current."""
+
+
+_AUDIENCE_METHODS = ("audience_protected", "audience", "confirm_audience")
+
 # The policy in use and the plugin that provided it; `None` on a server without one. It is the
 # process's, and nothing resets it: `refuse_another_load` keeps it to one application.
 _in_use: tuple[Policy, str] | None = None
@@ -143,6 +172,10 @@ def use(policy: Policy) -> None:
     if plugin is None:
         raise RuntimeError("access.use was called outside a plugin's register(app)")
     _check(policy.name, policy.version)
+    methods = [getattr(policy, name, None) for name in _AUDIENCE_METHODS]
+    if any(method is not None for method in methods) and not all(map(callable, methods)):
+        raise TypeError(f"access policy {policy.name!r} needs all of "
+                        f"{', '.join(_AUDIENCE_METHODS)} as methods, or none")
     if _in_use is not None:
         first, provider = _in_use
         raise RuntimeError(f"access policy {policy.name!r} of plugin {plugin!r} cannot be "
@@ -237,6 +270,96 @@ def _both(one: Scope, other: Scope) -> Scope:
     if one.everything:
         return other
     return one if other.everything else only(one.project_ids & other.project_ids)
+
+
+# --------------------------------------------------------------------------- #
+# The audience of a project (optional)                                         #
+# --------------------------------------------------------------------------- #
+def _audience_policy() -> AudiencePolicy | None:
+    policy = None if _in_use is None else _in_use[0]
+    return None if getattr(policy, "audience", None) is None else policy
+
+
+def audience_in_use() -> bool:
+    """Can a project of this server be protected?"""
+    return _audience_policy() is not None
+
+
+def _call(policy: AudiencePolicy, method: str, *args):
+    """The method's answer. Its exception never reaches a route as it is: an integrity error
+    would be read there as a duplicate."""
+    try:
+        return getattr(policy, method)(*args)
+    except Exception as exc:
+        raise RuntimeError(f"access policy {policy.name!r} failed in {method}") from exc
+
+
+def _malformed(policy: AudiencePolicy, method: str) -> TypeError:
+    # Without the answer: it holds names and addresses.
+    return TypeError(f"access policy {policy.name!r} gave a malformed answer to {method}")
+
+
+def _is_protected(policy: AudiencePolicy, conn: storage.Connection, project_id: int) -> bool:
+    answer = _call(policy, "audience_protected", conn, project_id)
+    if type(answer) is not bool:
+        raise _malformed(policy, "audience_protected")
+    return answer
+
+
+def protected(conn: storage.Connection, project_ids: Iterable[int]) -> frozenset[int]:
+    """Those of these projects whose entries need a confirmed audience."""
+    policy = _audience_policy()
+    if policy is None:
+        return frozenset()
+    with _one_state(conn, policy):
+        return frozenset(project_id for project_id in project_ids
+                         if _is_protected(policy, conn, project_id))
+
+
+def audience(conn: storage.Connection, project_id: int, user_id: int, client: str,
+             profile: str) -> dict:
+    """``{"protected": False}``, or the policy's answer once its shape has been checked."""
+    policy = _audience_policy()
+    if policy is None:
+        return {"protected": False}
+    with _one_state(conn, policy):
+        if not _is_protected(policy, conn, project_id):
+            return {"protected": False}
+        answer = _call(policy, "audience", conn, project_id, user_id, client, profile)
+    if (type(answer) is not dict
+            or set(answer) != {"protected", "readers", "revision", "confirmed"}
+            or answer["protected"] is not True
+            or type(answer["confirmed"]) is not bool
+            or type(answer["revision"]) is not str or not answer["revision"]
+            or type(answer["readers"]) is not list
+            or any(type(reader) is not str for reader in answer["readers"])):
+        raise _malformed(policy, "audience")
+    return answer
+
+
+def confirm_audience(conn: storage.Connection, project_id: int, user_id: int, client: str,
+                     profile: str, revision: str) -> bool:
+    """Record that the user confirms ``revision`` for this source, if it is the current one.
+
+    It belongs in the caller's :func:`storage.begin_write`, which the caller commits on
+    ``True`` and rolls back on anything else.
+    """
+    if not conn.in_transaction:
+        raise RuntimeError("access.confirm_audience belongs in the caller's write transaction")
+    if audience(conn, project_id, user_id, client, profile).get("revision") != revision:
+        return False
+    policy = _audience_policy()
+    conn.execute("SAVEPOINT audience_confirmation")
+    answer = _call(policy, "confirm_audience", conn, project_id, user_id, client, profile,
+                   revision)
+    try:    # as in `_one_state`: how the end of the transaction is noticed
+        conn.execute("RELEASE audience_confirmation")
+    except (sqlite3.OperationalError, storage.Error) as exc:
+        raise RuntimeError(f"access policy {policy.name!r} ended the transaction of "
+                           "the confirmation") from exc
+    if type(answer) is not bool:
+        raise _malformed(policy, "confirm_audience")
+    return answer
 
 
 # --------------------------------------------------------------------------- #

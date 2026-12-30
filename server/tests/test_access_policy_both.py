@@ -17,8 +17,8 @@ from itertools import count
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
-from test_access_policy import (ASK, BLUE, CORPUS, EXAMPLE, NONE, NOT_AVAILABLE, ONE_OF_EACH,
-                                RED, _entry, _hits, _policy)
+from test_access_policy import (ASK, BLUE, CONFIRMATION, CORPUS, EXAMPLE, NONE,
+                                NOT_AVAILABLE, ONE_OF_EACH, RED, _entry, _hits, _policy)
 from test_plugins import REPO_ROOT, _install
 
 from server import access, db, storage
@@ -143,7 +143,9 @@ def test_every_project_route_accepts_its_request_when_the_policy_gives_everythin
     store.install(_policy())
     store.write(CORPUS)
 
-    assert {status for status, _ in store.ask(*ONE_OF_EACH)} == {200, 201}
+    statuses = [status for status, _ in store.ask(*ONE_OF_EACH)]
+    assert statuses.pop(CONFIRMATION) == 412
+    assert set(statuses) == {200, 201}
 
 
 def test_a_policy_that_raises_is_a_500_on_every_project_route_and_writes_nothing(store):
@@ -152,7 +154,7 @@ def test_a_policy_that_raises_is_a_500_on_every_project_route_and_writes_nothing
 
     *failed, health = store.ask(*ONE_OF_EACH, ("dev1", "GET", "/api/health"))
 
-    assert failed == 16 * [FAULT]
+    assert failed == 18 * [FAULT]
     assert health[0] == 200
     assert [store.count(table) for table in ("projects", "entries", "item_links")] == [2, 4, 2]
 

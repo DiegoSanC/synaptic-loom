@@ -241,11 +241,15 @@ def _entry(remote: str, content_hash: str, content_md: str = "Work") -> dict:
 
 DIGEST = "---\ntype: digest\n---\n\n# Now\n"
 
-# One request to each `project:` route, about project 1, that a server with no policy accepts.
+# One request to each `project:` route, about project 1, that a server with no policy accepts,
+# except the confirmation of an audience: with no audience method there is none to confirm.
 ACCEPTED = {
     ("GET", "/api/projects"): ("/api/projects",),
     ("POST", "/api/projects"): ("/api/projects", {"remote_url": NONE}),
     ("POST", "/api/entries"): ("/api/entries", _entry(RED, "new")),
+    ("GET", "/api/audience"): (f"/api/audience?remote={RED}&client=claude&profile=default",),
+    ("POST", "/api/audience/confirm"): ("/api/audience/confirm", {
+        "remote": RED, "client": "claude", "profile": "default", "revision": "r1"}),
     ("GET", "/api/entries/{entry_id}/extract"): ("/api/entries/1/extract",),
     ("POST", "/api/links"): ("/api/links", {"from_entry": 2, "to_entry": 1,
                                             "kind": "duplicates"}),
@@ -265,6 +269,7 @@ ACCEPTED = {
     ("GET", "/ui/usage"): ("/ui/usage",),
 }
 ONE_OF_EACH = [("dev1", method, *request) for (method, _), request in ACCEPTED.items()]
+CONFIRMATION = list(ACCEPTED).index(("POST", "/api/audience/confirm"))
 
 
 def test_there_is_one_request_for_each_project_route_of_the_table():    # row 34
@@ -277,7 +282,9 @@ def test_with_a_policy_that_answers_everything_each_route_accepts_its_request(tm
     _install(_site(tmp_path), "example", _policy())
     _write(tmp_path, CORPUS)
 
-    assert {status for status, _, _ in _ask(tmp_path, *ONE_OF_EACH)} == {200, 201}
+    statuses = [status for status, _, _ in _ask(tmp_path, *ONE_OF_EACH)]
+    assert statuses.pop(CONFIRMATION) == 412
+    assert set(statuses) == {200, 201}
 
 
 @pytest.mark.parametrize("answer", ["None", "True", "{1}", "1 / 0", "refuse()",
@@ -290,7 +297,7 @@ def test_a_policy_that_fails_or_answers_no_scope_is_a_500_on_every_project_route
     *failed, health, me = _ask(tmp_path, *ONE_OF_EACH, ("dev1", "GET", "/api/health"),
                                ("dev1", "GET", "/api/me"))
 
-    assert [(status, body) for status, _, body in failed] == 16 * [
+    assert [(status, body) for status, _, body in failed] == 18 * [
         (500, {"error": "internal_error",
                "detail": "The server could not complete the request."})]
     assert (health[0], me[0]) == (200, 200)
@@ -824,7 +831,7 @@ def test_a_policy_that_ends_the_decisions_transaction_is_a_500(tmp_path, stateme
 
     *failed, health = _ask(tmp_path, *ONE_OF_EACH, ("dev1", "GET", "/api/health"))
 
-    assert [(status, body) for status, _, body in failed] == 16 * [
+    assert [(status, body) for status, _, body in failed] == 18 * [
         (500, {"error": "internal_error",
                "detail": "The server could not complete the request."})]
     assert health[0] == 200

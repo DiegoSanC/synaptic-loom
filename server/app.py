@@ -134,8 +134,8 @@ def _err(
     return JSONResponse(status_code=status, content=body, headers=response_headers)
 
 
-def _project_dict(row: storage.Row) -> dict:
-    return {
+def _project_dict(row: storage.Row, protected: frozenset[int]) -> dict:
+    project = {
         "id": row["id"],
         "canonical_remote": row["canonical_remote"],
         "name": row["name"],
@@ -145,6 +145,9 @@ def _project_dict(row: storage.Row) -> dict:
         # sends one only when this is true, so a server without the key gets none.
         "store_extracts": bool(row["store_extracts"]),
     }
+    if row["id"] in protected:    # D27; the key is on no other project
+        project["audience_protected"] = True
+    return project
 
 
 _PROJECT_SELECT = (
@@ -196,6 +199,38 @@ def _entry_action(content_md: str) -> str:
     """What storing this entry does: a digest states a whole project's current decisions,
     so it is curation; any other entry is a write."""
     return access.CURATE if ui_render.is_digest(content_md) else access.WRITE
+
+
+def _no_project(canonical: str) -> JSONResponse:
+    return _err(404, "project_not_found", f"No project registered for remote '{canonical}'")
+
+
+def _confirmation_required() -> JSONResponse:
+    return _err(412, "audience_confirmation_required",
+                "The current readers of this project are not confirmed for this source")
+
+
+def _audience_refusal(conn: storage.Connection, request: Request, payload: "EntryCreate",
+                      project_id: int) -> JSONResponse | None:
+    """Why this entry may not be stored now (D27), or ``None``.
+
+    The caller holds the write lock and inserts in the same transaction, so neither the
+    permissions nor the readers can change between this answer and the entry.
+    """
+    if not access.audience_in_use():
+        return None
+    scope = access.scope(conn, request, _entry_action(payload.content_md))
+    if not _project_exists(conn, scope, project_id):
+        return _no_project(normalize(payload.project_remote))
+    source = payload.audience
+    if source is None:
+        return _confirmation_required() if access.protected(conn, [project_id]) else None
+    current = access.audience(conn, project_id, request.state.user_id, source.client,
+                              source.profile)
+    if current["protected"] and not (current["confirmed"]
+                                     and current["revision"] == source.revision):
+        return _confirmation_required()
+    return None
 
 
 def _conflict(row: storage.Row) -> JSONResponse:
@@ -553,6 +588,27 @@ class ItemIn(BaseModel):
     text_md: str
 
 
+# The names of a source, as the portable client writes them (DESIGN §6.2, "Audience of a
+# project"). `$` is the end of the text here: pydantic's engine is not Python's `re`.
+CLIENT_PATTERN = "^[a-z][a-z0-9-]{0,31}$"
+PROFILE_PATTERN = "^[a-z0-9]{1,64}$"
+
+
+class AudienceIn(BaseModel):
+    """What the author of an entry confirmed: a revision of the readers, for one source."""
+
+    model_config = ConfigDict(extra="ignore")
+    client: str = Field(pattern=CLIENT_PATTERN)
+    profile: str = Field(pattern=PROFILE_PATTERN)
+    revision: str = Field(min_length=1)
+
+
+class AudienceConfirm(AudienceIn):
+    """``POST /api/audience/confirm`` body."""
+
+    remote: str = Field(min_length=1)
+
+
 class EntryCreate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     project_remote: str = Field(min_length=1)
@@ -575,6 +631,8 @@ class EntryCreate(BaseModel):
     # Optional and additive: the UTC time of the last transcript message the entry covers.
     # Absent → unknown. No part of `content_hash`, so it never makes a duplicate new (I6).
     occurred_at: str | None = None
+    # Optional and additive (D27): read only when the project is protected.
+    audience: AudienceIn | None = None
 
     @field_validator("occurred_at")
     @classmethod
@@ -957,16 +1015,64 @@ def create_project(payload: ProjectCreate, request: Request):
 def get_projects(request: Request, remote: str | None = None):
     conn = db.connect()
     try:
-        scope = access.scope(conn, request, access.SEE)
-        if remote is not None:
-            canonical = normalize(remote)
-            row = _project_by_remote(conn, scope, canonical)
-            if row is None:
-                return _err(404, "project_not_found", f"No project registered for remote '{canonical}'")
-            return {"project": _project_dict(row)}
-        return {"projects": [_project_dict(r) for r in _list_projects(conn, scope)]}
+        with storage.read_view(conn):
+            scope = access.scope(conn, request, access.SEE)
+            if remote is not None:
+                canonical = normalize(remote)
+                row = _project_by_remote(conn, scope, canonical)
+                if row is None:
+                    return _no_project(canonical)
+                return {"project": _project_dict(row, access.protected(conn, [row["id"]]))}
+            rows = _list_projects(conn, scope)
+            protected = access.protected(conn, [row["id"] for row in rows])
+            return {"projects": [_project_dict(row, protected) for row in rows]}
     finally:
         conn.close()
+
+
+@app.get("/api/audience")
+def get_audience(request: Request, remote: str,
+                 client: str = Query(pattern=CLIENT_PATTERN),
+                 profile: str = Query(pattern=PROFILE_PATTERN)):
+    """``GET /api/audience`` (D27) — 200 · 404 · 422. Who reads the entries of a project the
+    caller may write to, and whether the caller has confirmed them for this source."""
+    canonical = normalize(remote)
+    conn = db.connect()
+    try:
+        with storage.read_view(conn):
+            project = _project_by_remote(
+                conn, access.scope(conn, request, access.WRITE), canonical)
+            if project is None:
+                return _no_project(canonical)
+            return access.audience(conn, project["id"], request.state.user_id, client, profile)
+    finally:
+        conn.close()
+
+
+@app.post("/api/audience/confirm")
+def confirm_audience(payload: AudienceConfirm, request: Request):
+    """``POST /api/audience/confirm`` (D27) — 200 · 404 · 412 · 422.
+
+    It records that a request with this user's credential named this source and revision. It
+    is no proof of which device sent it, or that a person read the list.
+    """
+    canonical = normalize(payload.remote)
+    conn = db.connect()
+    try:
+        storage.begin_write(conn)
+        project = _project_by_remote(
+            conn, access.scope(conn, request, access.WRITE), canonical)
+        if project is None:
+            conn.rollback()
+            return _no_project(canonical)
+        if not access.confirm_audience(conn, project["id"], request.state.user_id,
+                                       payload.client, payload.profile, payload.revision):
+            conn.rollback()
+            return _confirmation_required()
+        conn.commit()
+        return {"confirmed": True}
+    finally:
+        conn.close()    # an exception above leaves the transaction open: this undoes it
 
 
 @app.post("/api/entries")
@@ -986,9 +1092,13 @@ def create_entry(payload: EntryCreate, request: Request):
         scope = access.scope(conn, request, _entry_action(payload.content_md))
         proj = _project_by_remote(conn, scope, canonical)
         if proj is None:
-            return _err(404, "project_not_found", f"No project registered for remote '{canonical}'")
+            return _no_project(canonical)
         storage.begin_write(conn)
         try:
+            refusal = _audience_refusal(conn, request, payload, proj["id"])
+            if refusal is not None:
+                conn.rollback()
+                return refusal
             # D22: a project switched off keeps the entry and drops the extract. Read under
             # the write lock: a purge has either committed, or will find this extract.
             store_extract = payload.extract is not None and bool(conn.execute(
