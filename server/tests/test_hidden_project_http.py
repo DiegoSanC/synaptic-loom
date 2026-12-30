@@ -131,6 +131,14 @@ CASES = {
         Ask(body=_entry("github.com/acme/hidden", "new", "---\ntype: digest\n---\n\n# Now\n")),
         Ask(body=_entry("github.com/acme/visible", "c3"), known="duplicate_entry"),
         Ask(body=_entry("github.com/acme/visible", "new"), known="created_id")],
+    ("GET", "/api/audience"): [
+        Ask(query={"remote": "github.com/acme/hidden", "client": "claude",
+                   "profile": "default"}),
+        Ask(query={"remote": "github.com/acme/visible", "client": "claude",
+                   "profile": "default"})],
+    ("POST", "/api/audience/confirm"): [
+        Ask(body={"remote": f"github.com/acme/{name}", "client": "claude",
+                  "profile": "default", "revision": "r1"}) for name in ("hidden", "visible")],
     ("GET", "/api/entries/{entry_id}/extract"): [
         Ask({"entry_id": 3}), Ask({"entry_id": 4})],
     ("POST", "/api/links"): [

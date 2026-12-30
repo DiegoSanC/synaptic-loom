@@ -36,6 +36,8 @@ ROUTES = {
     ("GET", "/api/projects"): "project:see",
     ("POST", "/api/projects"): "project:see",       # the conflict names a project
     ("POST", "/api/entries"): "project:write",      # `curate` when the entry is a digest
+    ("GET", "/api/audience"): "project:write",
+    ("POST", "/api/audience/confirm"): "project:write",
     ("GET", "/api/entries/{entry_id}/extract"): "project:read_extract",
     ("POST", "/api/links"): "project:curate",
     ("POST", "/api/item-links"): "project:curate",
