@@ -175,3 +175,73 @@ def test_a_link_revoked_as_contradictory_no_longer_blocks_the_other_kind(client,
 def test_a_link_id_out_of_range_is_404_not_500(client, pair, link_id):
     resp = _revoke(client, pair["ana"], link_id=link_id)
     assert resp.status_code == 404 and resp.json()["error"] == "link_not_found", resp.text
+
+
+# --------------------------------------------------------------------------- #
+# `origin`: who decided the link (DESIGN §6.2)                                  #
+# --------------------------------------------------------------------------- #
+def _served_links(client, auth) -> tuple[list[dict], list[dict]]:
+    """(links_in of 1.1, links_out of 2.1), as `GET …/items` serves them."""
+    resp = client.get("/api/projects/1/items", headers=auth, params={"entry_ids": "1,2"})
+    assert resp.status_code == 200, resp.text
+    by_id = {f"{i['entry_id']}.{i['ordinal']}": i for i in resp.json()["items"]}
+    return by_id["1.1"]["links_in"], by_id["2.1"]["links_out"]
+
+
+@pytest.mark.parametrize("origin", [
+    "manual",
+    "loom-curate:curate-v1:sonnet",
+    "loom-curate:curate-v1:claude-sonnet-4-5-20250929",
+    "loom-curate:curate-v1:opus[1m]",
+    "loom-curate:curate-v1:us.anthropic.claude-opus-4-1-20250805-v1:0",
+    "x:1:" + "m" * 128,
+])
+def test_a_link_is_served_with_who_decided_it_at_both_ends(client, pair, origin):
+    assert _link(client, pair["ana"], origin=origin).status_code == 201
+
+    [incoming], [outgoing] = _served_links(client, pair["ana"])
+    assert incoming["origin"] == outgoing["origin"] == origin
+    assert incoming["created_by"] == "ana"      # whose credential posted it: another fact
+
+
+@pytest.mark.parametrize("extra", [{}, {"origin": None}], ids=["absent", "null"])
+def test_a_client_that_does_not_state_an_origin_is_served_none(client, pair, extra):
+    assert _link(client, pair["ana"], **extra).status_code == 201
+
+    [incoming], [outgoing] = _served_links(client, pair["ana"])
+    assert incoming["origin"] is None and outgoing["origin"] is None
+
+
+@pytest.mark.parametrize("origin", [
+    "", "Manual", "manual ", "manual\n", "sonnet", "loom-curate", "loom-curate:curate-v1",
+    "loom-curate:curate-v1:", "loom-curate::sonnet", ":curate-v1:sonnet",
+    "manual:curate-v1:sonnet",                       # a person has no prompt and no model
+    "Loom:curate-v1:sonnet", "loom curate:v1:sonnet", "loom-curate:v 1:sonnet",
+    "loom-curate:curate-v1:son net", "loom-curate:curate-v1:<b>sonnet</b>",
+    "loom-curate:curate-v1:sonnét", "loom-curate:curate-v1:sonnet\n",
+    "a" * 33 + ":v1:sonnet", "loom-curate:" + "v" * 33 + ":sonnet",
+    "loom-curate:curate-v1:" + "m" * 129, 7, True, ["manual"],
+])
+def test_an_origin_of_any_other_shape_is_422_and_stores_nothing(client, pair, env, origin):
+    resp = _link(client, pair["ana"], origin=origin)
+    assert resp.status_code == 422, (origin, resp.text)
+    assert resp.json()["error"] == "validation_error" and "<b>" not in resp.text
+    assert _rows(env) == []
+
+
+def test_the_origin_is_no_part_of_a_links_identity(client, pair):
+    """The pair is linked or it is not: another decider does not make it a new link."""
+    assert _link(client, pair["ana"], origin="manual").status_code == 201
+    again = _link(client, pair["ben"], origin="loom-curate:curate-v1:sonnet")
+    assert (again.status_code, again.json()["error"]) == (409, "duplicate_link")
+
+    [incoming], _ = _served_links(client, pair["ana"])
+    assert incoming["origin"] == "manual"
+
+
+def test_a_revoked_link_keeps_its_origin(client, pair):
+    assert _link(client, pair["ana"], origin="loom-curate:curate-v1:sonnet").status_code == 201
+    assert _revoke(client, pair["ben"]).status_code == 200
+
+    [incoming], _ = _served_links(client, pair["ana"])
+    assert (incoming["origin"], incoming["revoked_by"]) == ("loom-curate:curate-v1:sonnet", "ben")

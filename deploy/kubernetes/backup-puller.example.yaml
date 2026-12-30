@@ -1,0 +1,39 @@
+# Copy to `backup-puller.yaml` in your own directory. No edit needed.
+#
+# The account another machine pulls the backups with (docs/SERVER-GUIDE.md Part 3 §8a). It
+# can run commands in the pod loom-0 and do nothing else in the cluster. Kubernetes cannot
+# narrow that to one command or to one container. So its token can read and change the whole
+# logbook, delete the backups that are in the cluster, and read the environment of the server's
+# container, with the credentials a plugin has there (`loom-secrets`): keep it as you keep
+# the database. It cannot reach the copies already pulled out.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: loom-pull
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: loom-pull
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [loom-0]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    resourceNames: [loom-0]
+    verbs: [create, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: loom-pull
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: loom-pull
+subjects:
+  - kind: ServiceAccount
+    name: loom-pull

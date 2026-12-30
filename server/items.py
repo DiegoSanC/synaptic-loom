@@ -28,7 +28,7 @@ from __future__ import annotations
 import re
 import sqlite3
 
-from server import links, search
+from server import access, links, search, storage
 
 # More than this in one entry is not a session summary. The bound is what keeps a
 # single POST from writing an unbounded number of rows and index documents.
@@ -37,6 +37,13 @@ MAX_ITEMS = 50
 MAX_ENTRY_IDS = search.MAX_LIMIT
 # `<entry id>.<ordinal>`, both positive, no sign, no padding, nothing around it.
 ITEM_ID_RE = re.compile(r"[1-9][0-9]{0,17}\.[1-9][0-9]{0,5}")
+# Who decided an item link (DESIGN §6.2): `manual` for a person, else
+# `<decider>:<prompt version>:<model>`. The model comes last because a model id may hold
+# colons itself; its brackets are the `[1m]` of a context-window alias.
+ORIGIN_MANUAL = "manual"
+ORIGIN_RE = re.compile(
+    rf"{ORIGIN_MANUAL}|(?!{ORIGIN_MANUAL}:)[a-z0-9][a-z0-9-]{{0,31}}"
+    r":[A-Za-z0-9][A-Za-z0-9._-]{0,31}:[A-Za-z0-9._:/@\[\]-]{1,128}")
 # Chunk for `IN (...)` lists that bind the id list TWICE (see links._ID_CHUNK).
 _ID_CHUNK = 300
 
@@ -55,10 +62,11 @@ _ITEMS_DDL = (
     "UNIQUE (entry_id, ordinal))"
 )
 # External content over `entry_items.text_md`, synchronised by an AFTER INSERT trigger
-# on `entry_items` — never on `entries`. Items are append-only like their entries.
+# on `entry_items` — never on `entries`. Items are append-only like their entries. Same
+# tokenizer as the entries index (`search.TOKENIZER`): one query must mean one thing.
 _FTS_DDL = (
     "CREATE VIRTUAL TABLE IF NOT EXISTS entry_items_fts USING fts5("
-    "text_md, content='entry_items', content_rowid='id')"
+    f"text_md, content='entry_items', content_rowid='id', tokenize='{search.TOKENIZER}')"
 )
 _TRIGGER_DDL = (
     "CREATE TRIGGER IF NOT EXISTS entry_items_ai_fts AFTER INSERT ON entry_items BEGIN "
@@ -66,7 +74,8 @@ _TRIGGER_DDL = (
     "END"
 )
 # Written by `create_link`. Unlike `entry_links`, an item link names its author and can be
-# revoked with a reason; a revoked link stays as history and stops counting.
+# revoked with a reason; a revoked link stays as history and stops counting. Its `origin`
+# column is not here: `ensure_items_schema` adds it to new and old databases alike.
 _LINKS_DDL = (
     "CREATE TABLE IF NOT EXISTS item_links ("
     "id INTEGER PRIMARY KEY, "
@@ -108,12 +117,20 @@ def ensure_items_schema(conn: sqlite3.Connection) -> None:
     Called after ``search.ensure_search_schema``, which has already proved the fts5
     module is loadable. A migrated database costs one read and takes no write lock.
     """
-    if _schema_is_complete(conn):
-        return
+    from server import db  # function-level: server.db imports this module
+
+    if not _schema_is_complete(conn):
+        _apply_schema(conn)
+    # NULL: a link from before the column, or from a client that does not state it.
+    db.ensure_column(conn, "item_links", "origin", "TEXT")
+
+
+def _apply_schema(conn: sqlite3.Connection) -> None:
     outermost = not conn.in_transaction
     if outermost:
         conn.execute("BEGIN IMMEDIATE")
     try:
+        search.drop_outdated_fts(conn, "entry_items_fts")
         for ddl in (_ITEMS_DDL, _FTS_DDL, _TRIGGER_DDL, _LINKS_DDL, _LINKS_ACTIVE_DDL,
                     _LINKS_TO_DDL):
             conn.execute(ddl)
@@ -129,7 +146,8 @@ def ensure_items_schema(conn: sqlite3.Connection) -> None:
 
 def _schema_is_complete(conn: sqlite3.Connection) -> bool:
     present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-    return set(_OBJECT_NAMES) <= present and not _needs_backfill(conn)
+    return (set(_OBJECT_NAMES) <= present and search.fts_is_current(conn, "entry_items_fts")
+            and not _needs_backfill(conn))
 
 
 def _needs_backfill(conn: sqlite3.Connection) -> bool:
@@ -165,18 +183,23 @@ def validate(content_md: str, items: list[dict],
     return derived
 
 
-def insert(conn: sqlite3.Connection, entry_id: int, items: list[dict]) -> None:
+def insert(conn: storage.Connection, entry_id: int, items: list[dict]) -> None:
     """Store ``items`` for a just-inserted entry, ordinals 1..n in payload order.
 
     Runs inside the caller's transaction: an entry is stored with all of its items or
     not at all.
     """
-    conn.executemany(
-        "INSERT INTO entry_items (entry_id, ordinal, item_type, labelled, text_md) "
-        "VALUES (?, ?, ?, ?, ?)",
-        [(entry_id, ordinal, item["item_type"], int(bool(item["labelled"])),
-          item["text_md"]) for ordinal, item in enumerate(items, 1)],
-    )
+    sql = ("INSERT INTO entry_items (entry_id, ordinal, item_type, labelled, text_md) "
+           "VALUES (?, ?, ?, ?, ?)")
+    rows = [(entry_id, ordinal, item["item_type"], int(bool(item["labelled"])),
+             item["text_md"]) for ordinal, item in enumerate(items, 1)]
+    if storage.is_postgres(conn):
+        from server import pg_search  # function-level: it imports the driver
+
+        for row in rows:
+            conn.call(pg_search.index_item, storage.insert(conn, sql, row), row[-1])
+    else:
+        conn.executemany(sql, rows)
 
 
 # --------------------------------------------------------------------------- #
@@ -198,19 +221,23 @@ class LinkRefused(Exception):
         self.status, self.code, self.detail = status, code, detail
 
 
-def create_link(conn: sqlite3.Connection, *, from_id: str, to_id: str, kind: str,
-                rationale: str | None, user_id: int, created_at: str) -> int:
+def create_link(conn: storage.Connection, scope: access.Scope, *, from_id: str, to_id: str,
+                kind: str, rationale: str | None, user_id: int, created_at: str,
+                origin: str | None = None) -> int:
     """Store ``from_id <kind> to_id``; the new link's id, or :class:`LinkRefused`.
 
-    Both items are resolved here: 404 when either is unknown (an un-itemized entry has
-    no items). 422 unless both are in the same project, and unless ``from`` belongs to
+    ``user_id`` is whose credential posted it, ``origin`` who decided it (`ORIGIN_RE`,
+    checked by the route's model); neither is part of what makes a link a duplicate.
+
+    Both items are resolved here, within ``scope``: 404 when either is unknown (an
+    un-itemized entry has no items) or outside it. 422 unless both are in the same project, and unless ``from`` belongs to
     a strictly NEWER entry than ``to`` — ids are monotonic and entries immutable (D7), so
     "newer" is a higher entry id, and requiring it rules out a link inside one entry and
     every cycle (the argument of ``POST /api/links``). 409 when an ACTIVE link already
     joins the pair, with this kind (``duplicate_link``) or the other one
     (``contradictory_link``); a revoked link is history and blocks nothing.
     """
-    found_from, found_to = find_item(conn, from_id), find_item(conn, to_id)
+    found_from, found_to = find_item(conn, scope, from_id), find_item(conn, scope, to_id)
     for public, found in ((from_id, found_from), (to_id, found_to)):
         if found is None:
             raise LinkRefused(404, "item_not_found",
@@ -228,7 +255,7 @@ def create_link(conn: sqlite3.Connection, *, from_id: str, to_id: str, kind: str
                           "than 'to')")
     # IMMEDIATE, so the check and the insert are one step: two machines posting the two
     # kinds at once would otherwise both read "no active link" and both insert.
-    conn.execute("BEGIN IMMEDIATE")
+    storage.begin_write(conn)
     try:
         active = conn.execute(
             "SELECT kind FROM item_links WHERE from_item = ? AND to_item = ? "
@@ -240,36 +267,42 @@ def create_link(conn: sqlite3.Connection, *, from_id: str, to_id: str, kind: str
             raise LinkRefused(409, "contradictory_link",
                               "These two items are already linked with a different kind; "
                               "one pair of items states one relation")
-        cur = conn.execute(
+        link_id = storage.insert(
+            conn,
             "INSERT INTO item_links (from_item, to_item, kind, rationale, created_by, "
-            "created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (found_from[0], found_to[0], kind, rationale, user_id, created_at))
+            "created_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (found_from[0], found_to[0], kind, rationale, user_id, created_at, origin))
         conn.commit()
-    except sqlite3.IntegrityError as exc:
+    except storage.INTEGRITY_ERRORS as exc:
         conn.rollback()
-        if getattr(exc, "sqlite_errorname", "") != "SQLITE_CONSTRAINT_UNIQUE":
+        if not storage.already_stored(conn, exc, "item_links", found_from[0], found_to[0], kind):
             # A CHECK, FK or trigger failure is a fault, never "already linked": the
             # curator counts a 409 as posted and moves its watermark on (rule F5).
             raise
         raise LinkRefused(409, "duplicate_link", "This link already exists") from exc
-    return cur.lastrowid
+    return link_id
 
 
-def revoke_link(conn: sqlite3.Connection, link_id: int, *, user_id: int, reason: str,
-                revoked_at: str) -> dict:
+def revoke_link(conn: storage.Connection, scope: access.Scope, link_id: int, *,
+                user_id: int, reason: str, revoked_at: str) -> dict:
     """Mark a link revoked by ``user_id`` with ``reason``; the revocation as served.
 
     The row stays: a revoked link is the record of a correction (#12), and it stops
-    counting towards any status. 404 ``link_not_found``; 409 ``already_revoked``.
+    counting towards any status. 404 ``link_not_found``, also for a link of a project
+    outside ``scope``, whatever its state; 409 ``already_revoked``.
     """
     from server import db  # function-level: server.db imports this module
 
     if not db.is_row_id(link_id):
         raise LinkRefused(404, "link_not_found", f"No item link {link_id}")
-    conn.execute("BEGIN IMMEDIATE")
+    storage.begin_write(conn)
     try:
-        row = conn.execute("SELECT revoked_at FROM item_links WHERE id = ?",
-                           (link_id,)).fetchone()
+        # Either end names the link's project: `create_link` joins one project's items.
+        in_scope, params = scope.where("e.project_id").on(conn)
+        row = conn.execute(
+            "SELECT l.revoked_at FROM item_links l "
+            "JOIN entry_items i ON i.id = l.from_item JOIN entries e ON e.id = i.entry_id "
+            f"WHERE l.id = ? AND {in_scope}", (link_id, *params)).fetchone()
         if row is None:
             raise LinkRefused(404, "link_not_found", f"No item link {link_id}")
         if row[0] is not None:
@@ -295,36 +328,62 @@ def public_id(entry_id: int, ordinal: int) -> str:
     return f"{entry_id}.{ordinal}"
 
 
-def find_item(conn: sqlite3.Connection, public_id: str) -> tuple[int, int] | None:
-    """``(item row id, its project id)`` for ``"<entry>.<ordinal>"``, or ``None``."""
+def find_item(conn: storage.Connection, scope: access.Scope,
+              public_id: str) -> tuple[int, int] | None:
+    """``(item row id, its project id)`` for ``"<entry>.<ordinal>"``, or ``None`` when no
+    project in ``scope`` has it."""
     entry_id, ordinal = (int(part) for part in public_id.split("."))
+    in_scope, params = scope.where("e.project_id").on(conn)
     row = conn.execute(
         "SELECT i.id, e.project_id FROM entry_items i JOIN entries e ON e.id = i.entry_id "
-        "WHERE i.entry_id = ? AND i.ordinal = ?", (entry_id, ordinal)).fetchone()
+        f"WHERE i.entry_id = ? AND i.ordinal = ? AND {in_scope}",
+        (entry_id, ordinal, *params)).fetchone()
     return (row[0], row[1]) if row is not None else None
 
 
 def items_for_entries(
-    conn: sqlite3.Connection,
+    conn: storage.Connection,
+    scope: access.Scope,
     project_id: int,
     entry_ids: list[int],
     *,
     item_type: str | None = None,
     q: str | None = None,
+    any_term: bool = False,
 ) -> list[dict]:
-    """Every item of ``entry_ids`` that belongs to ``project_id``, with ``match``.
+    """Every item of ``entry_ids`` that belongs to ``project_id``, with ``match``; none
+    when the project is outside ``scope``.
 
     ALL items come back, not only the matching ones: ``match`` is true when the item
     satisfies every filter given (``item_type`` = its label, ``q`` = an FTS match, which
     also yields a ``snippet``). That is what lets a reader tell an itemized entry with
     nothing matching apart from an entry that has no items at all.
 
+    ``any_term`` (RT.1.4, the route's ``fallback=any_term``): an entry none of whose items
+    passes every filter has its items of the requested type matched against ANY of the
+    words of ``q``, and those carry ``match_mode``. Off by default — the web UI calls
+    this over a whole project, where a loose match would be shown as an exact one.
+
     Raises :class:`search.InvalidQuery` for a malformed ``q``.
     """
-    rows = _item_rows(conn, project_id, entry_ids)
+    rows = _item_rows(conn, scope, project_id, entry_ids)
     if not rows:
         return []
-    snippets = _search(conn, [row["id"] for row in rows], q) if q is not None else None
+    snippets = loose = None
+    if q is not None:
+        # Both readings are mapped before any DB work, so a malformed q is a 422 either way.
+        expression = search._fts_expression(q)
+        loose_expression = search.any_term_expression(q) if any_term else None
+        snippets = _search(conn, [row["id"] for row in rows], expression)
+        if loose_expression is not None:
+            unanswered = _entries_without_match(rows, snippets, item_type)
+            # Only the items that could match: one of another type would gain a snippet
+            # (and the reader a reason to wonder) without ever matching.
+            loose = _search(conn, [row["id"] for row in rows
+                                   if row["entry_id"] in unanswered
+                                   and (item_type is None or row["item_type"] == item_type)],
+                            loose_expression)
+            snippets = {**snippets, **loose}
     by_item = _links_for_items(conn, [row["id"] for row in rows])
     out = []
     for row in rows:
@@ -341,39 +400,48 @@ def items_for_entries(
         }
         if snippets is not None and row["id"] in snippets:
             item["snippet"] = snippets[row["id"]]
+        if loose and row["id"] in loose:
+            item["match_mode"] = search.MATCH_ANY_TERM
         item.update(by_item.get(row["id"]) or {
             "status": links.STATUS_CURRENT, "links_in": [], "links_out": []})
         out.append(item)
     return out
 
 
-def _item_rows(conn: sqlite3.Connection, project_id: int,
-               entry_ids: list[int]) -> list[sqlite3.Row]:
-    rows: list[sqlite3.Row] = []
-    cur = conn.cursor()
-    cur.row_factory = sqlite3.Row
-    try:
-        for start in range(0, len(entry_ids), _ID_CHUNK):
-            chunk = entry_ids[start:start + _ID_CHUNK]
-            marks = ", ".join("?" for _ in chunk)
-            rows.extend(cur.execute(
-                "SELECT i.id, i.entry_id, i.ordinal, i.item_type, i.labelled, i.text_md "
-                "FROM entry_items i JOIN entries e ON e.id = i.entry_id "
-                f"WHERE e.project_id = ? AND i.entry_id IN ({marks})",
-                (project_id, *chunk),
-            ).fetchall())
-    finally:
-        cur.close()
+def _item_rows(conn: storage.Connection, scope: access.Scope, project_id: int,
+               entry_ids: list[int]) -> list[storage.Row]:
+    in_scope, params = scope.where("e.project_id").on(conn)
+    rows: list[storage.Row] = []
+    for start in range(0, len(entry_ids), _ID_CHUNK):
+        chunk = entry_ids[start:start + _ID_CHUNK]
+        marks = ", ".join("?" for _ in chunk)
+        rows.extend(storage.query(
+            conn,
+            "SELECT i.id, i.entry_id, i.ordinal, i.item_type, i.labelled, i.text_md "
+            "FROM entry_items i JOIN entries e ON e.id = i.entry_id "
+            f"WHERE e.project_id = ? AND i.entry_id IN ({marks}) AND {in_scope}",
+            (project_id, *chunk, *params)))
     return sorted(rows, key=lambda row: (row["entry_id"], row["ordinal"]))
 
 
-def _search(conn: sqlite3.Connection, item_ids: list[int], q: str) -> dict[int, str]:
-    """``{item id: snippet}`` for the items among ``item_ids`` that match ``q``.
+def _entries_without_match(rows: list[storage.Row], snippets: dict[int, str],
+                           item_type: str | None) -> set[int]:
+    """The entries among ``rows`` none of whose items passes every filter."""
+    answered = {row["entry_id"] for row in rows if row["id"] in snippets
+                and (item_type is None or row["item_type"] == item_type)}
+    return {row["entry_id"] for row in rows} - answered
 
-    ``q`` reaches SQLite only as the bound right-hand side of MATCH, mapped exactly as
-    the entries search maps it; a malformed expression is the caller's error.
+
+def _search(conn: storage.Connection, item_ids: list[int],
+            expression: str) -> dict[int, str]:
+    """``{item id: snippet}`` for the items among ``item_ids`` that match ``expression``.
+
+    ``expression`` is a MATCH value the entries search's mapping produced from a user
+    query, and reaches SQLite only as the bound right-hand side of MATCH; a malformed
+    one is the caller's error.
     """
-    expression = search._fts_expression(q)   # raises InvalidQuery before any DB work
+    if storage.is_postgres(conn):
+        return search.on_postgres(conn, "items", item_ids, expression) if item_ids else {}
     found: dict[int, str] = {}
     cur = conn.cursor()
     try:
@@ -400,7 +468,7 @@ def _search(conn: sqlite3.Connection, item_ids: list[int], q: str) -> dict[int, 
     return found
 
 
-def _links_for_items(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int, dict]:
+def _links_for_items(conn: storage.Connection, item_ids: list[int]) -> dict[int, dict]:
     """{item id: {"status", "links_in", "links_out"}} for items that have any link.
 
     Status is derived exactly as for entries (``links.derive_status``) from the ACTIVE
@@ -408,29 +476,25 @@ def _links_for_items(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int,
     and never counts.
     """
     wanted = set(item_ids)
-    rows: list[sqlite3.Row] = []
-    cur = conn.cursor()
-    cur.row_factory = sqlite3.Row
-    try:
-        for start in range(0, len(item_ids), _ID_CHUNK):
-            chunk = item_ids[start:start + _ID_CHUNK]
-            marks = ", ".join("?" for _ in chunk)
-            rows.extend(cur.execute(
-                "SELECT l.id, l.from_item, l.to_item, l.kind, l.rationale, l.created_at, "
-                "l.revoked_at, l.revoke_reason, cb.name AS created_by, "
-                "rb.name AS revoked_by, "
-                "fi.entry_id AS from_entry, fi.ordinal AS from_ordinal, "
-                "ti.entry_id AS to_entry, ti.ordinal AS to_ordinal "
-                "FROM item_links l "
-                "JOIN entry_items fi ON fi.id = l.from_item "
-                "JOIN entry_items ti ON ti.id = l.to_item "
-                "LEFT JOIN users cb ON cb.id = l.created_by "
-                "LEFT JOIN users rb ON rb.id = l.revoked_by "
-                f"WHERE l.from_item IN ({marks}) OR l.to_item IN ({marks}) ORDER BY l.id",
-                (*chunk, *chunk),
-            ).fetchall())
-    finally:
-        cur.close()
+    rows: list[storage.Row] = []
+    for start in range(0, len(item_ids), _ID_CHUNK):
+        chunk = item_ids[start:start + _ID_CHUNK]
+        marks = ", ".join("?" for _ in chunk)
+        rows.extend(storage.query(
+            conn,
+            "SELECT l.id, l.from_item, l.to_item, l.kind, l.rationale, l.origin, "
+            "l.created_at, "
+            "l.revoked_at, l.revoke_reason, cb.name AS created_by, "
+            "rb.name AS revoked_by, "
+            "fi.entry_id AS from_entry, fi.ordinal AS from_ordinal, "
+            "ti.entry_id AS to_entry, ti.ordinal AS to_ordinal "
+            "FROM item_links l "
+            "JOIN entry_items fi ON fi.id = l.from_item "
+            "JOIN entry_items ti ON ti.id = l.to_item "
+            "LEFT JOIN users cb ON cb.id = l.created_by "
+            "LEFT JOIN users rb ON rb.id = l.revoked_by "
+            f"WHERE l.from_item IN ({marks}) OR l.to_item IN ({marks}) ORDER BY l.id",
+            (*chunk, *chunk)))
     result: dict[int, dict] = {}
     seen: set[int] = set()
     for row in rows:
@@ -438,6 +502,7 @@ def _links_for_items(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int,
             continue
         seen.add(row["id"])
         common = {"id": row["id"], "kind": row["kind"], "rationale": row["rationale"],
+                  "origin": row["origin"],
                   "created_by": row["created_by"], "created_at": row["created_at"],
                   "revoked_at": row["revoked_at"], "revoked_by": row["revoked_by"],
                   "revoke_reason": row["revoke_reason"]}

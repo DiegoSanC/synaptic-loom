@@ -25,6 +25,11 @@ Subcommands and exit semantics:
   it; ``--no-digest`` restores the uncapped, digest-free rendering. Exit 0; **1** if the
   project can't be resolved or the server rejects the query (its error code, no
   traceback).
+- ``extract <entry_id> [--scan LITERAL] [--offset N] [--max-chars N]`` — prints one entry's
+  stored extract (D22), or the part around the first exact ``LITERAL``, after the same
+  framing and within the same kind of budget (never over 8000 characters). One GET; nothing
+  is kept. Exit 0, also when the literal is not there; **1** if no extract is available or
+  the answer cannot be used; **2** for arguments that make no sense or a missing config.
 - ``curate [<project>] [--from <entry_id>] [--reset]`` — one batch curation pass
   (T.F5): the entries above the project's watermark are compared against their FTS5
   neighbours by ONE tool-less LLM pass, and the verdicts become ``entry_links`` rows.
@@ -34,6 +39,11 @@ Subcommands and exit semantics:
   After ``curate.MAX_ATTEMPTS`` consecutive failures the project is PARKED and no
   pass runs for it at all: ``--reset`` clears the counter, ``--from`` also seeds the
   watermark forward (the way out of a backlog the listing cannot page down to).
+- ``audience [--confirm] [--client C] [--profile P]`` — who reads the cwd's project now, when
+  its audience is protected, and whether this client and profile (default: the scheduled
+  capture, ``claude``/``default``) confirmed it. ``--confirm`` asks for a typed ``yes`` on a
+  terminal and confirms only the revision it printed. Exit 0; **1** if nothing could be read
+  or confirmed; **2** for a wrong name or a missing config.
 - ``status`` — informational panel (markers, failed/, quarantine, errors, cache,
   version; first, a ``✗ CAPTURE PAUSED`` line when D16's scanner gate stops capture).
   Always exit 0; **2** only if the config is missing.
@@ -69,12 +79,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from loom import auth, curate, okf, processor, projects_local, scan_engine
+from loom import (audience, auth, curate, extract_view, okf, plugins, processor, projects_local,
+                  scan_engine, undelivered)
 from loom.api_client import ApiClient, ServerUnreachable
 from loom.config import (
     CAPTURE_MODE_ALL_REGISTERED,
     CAPTURE_MODE_OPT_IN,
+    CLAUDE_CONFIG_DIR_ENV,
     DEFAULT_CACHE_TTL_S,
+    DEFAULT_CLAUDE_CONFIG_DIR,
     DEFAULT_MODEL,
     DEFAULT_PROMPT_VERSION,
     DEFAULT_TIMEOUT_S,
@@ -112,6 +125,9 @@ SHORT_PAGE_NOTE = ("(fewer entries than --limit: this page filled up with digest
                    "raise --limit to reach further back)")
 # Opens the ranked-hit snippet line printed before each `--grep` hit.
 SNIPPET_PREFIX = "match: "
+# A snippet printed UNDER the note that its hit was replaced is indented, so that it is not
+# read as opening the item on the next line, which is what a snippet at the margin does.
+NOTED_SNIPPET_INDENT = "  "
 
 # --- The digest section and the character budget (T.F6, t-budgeted-log) -------------
 # A rule of its own, in a different character from the entry separator: the digest is
@@ -163,6 +179,21 @@ NO_ITEM_MATCH_NOTE = ("(no item of the entries found answers this search; "
 # The same, when other entries did print: the hidden ones are counted, never dropped silently.
 HIDDEN_BY_ITEMS_NOTE = ("({n} more entrie(s) matched outside their items; "
                         "--whole-entries prints them whole)")
+# RT.1.4: asked with `fallback=any_term` (every `--grep` asks), the server answers a search
+# whose words no entry (or no item of an entry) holds together with the entries or items
+# holding ANY of them, and marks each such hit `match_mode: any_term` — duplicated from
+# `server.search.MATCH_ANY_TERM` like the item vocabulary. A looser answer read as an
+# exact one would be trusted for the wrong reason, which is why the server never gives
+# one to a reader that did not ask (and so cannot say so).
+MATCH_ANY_TERM = "any_term"
+ANY_TERM_NOTE = ("(no entry holds every word of this search; "
+                 "these hold some of them, best first)")
+ANY_TERM_ITEMS = "each holding some of the words"
+# The one next step under a search that found nothing, or nothing but partial matches.
+# Fixed text: it can name no entry, so it cannot reveal one the reader is not shown.
+EMPTY_SEARCH_HINT = "(try again with fewer words, or with other words for the same thing)"
+PARTIAL_MATCH_HINT = ("(to narrow it, search again with words from a hit below, "
+                      "or with fewer words)")
 
 # Timeout for the git remote command (seconds): resolving the remote must not hang the CLI.
 GIT_TIMEOUT = 10
@@ -209,7 +240,7 @@ SHIPPED_UNIT_DIR_REL = ("client", "timer")
 def _read_json(path: Path) -> object | None:
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):       # ValueError: not JSON, or not even UTF-8
         return None
 
 
@@ -432,7 +463,7 @@ def cmd_register(args: argparse.Namespace) -> int:
             f"on {existing.get('created_at') or '?'}."
         )
         print(f"  {existing.get('canonical_remote')}  (id {existing.get('id')}, name {existing.get('name')})")
-        _enable_after_register(cfg, canonical)
+        _enable_after_register(cfg, canonical, existing.get("store_extracts") is True)
         return 0
 
     # Not there → register it. The server re-normalizes and is the identity authority.
@@ -449,7 +480,7 @@ def cmd_register(args: argparse.Namespace) -> int:
             f"(id {data.get('id')}, name {data.get('name')})"
         )
         print("Sessions in this repo will contribute to the team logbook.")
-        _enable_after_register(cfg, canonical)
+        _enable_after_register(cfg, canonical, data.get("store_extracts") is True)
         return 0
     if resp.status_code == 409:
         # Race between the GET and the POST: another dev registered it in between.
@@ -458,13 +489,14 @@ def cmd_register(args: argparse.Namespace) -> int:
             f"Already registered by {data.get('registered_by') or 'unknown'} "
             f"on {data.get('registered_at') or '?'}."
         )
-        _enable_after_register(cfg, canonical)
+        project = data.get("project") if isinstance(data.get("project"), dict) else {}
+        _enable_after_register(cfg, canonical, project.get("store_extracts") is True)
         return 0
     _print_http_error(resp)
     return 1
 
 
-def _enable_after_register(cfg: Config, canonical: str) -> None:
+def _enable_after_register(cfg: Config, canonical: str, keeps_extracts: bool) -> None:
     """Owner decision B (2026-09-22): whoever registers a project has decided, so in
     opt-in mode it is enabled on their machine too. In legacy mode every registered
     project is captured already; there is nothing to enable and nothing new to say."""
@@ -473,6 +505,8 @@ def _enable_after_register(cfg: Config, canonical: str) -> None:
     projects_local.set_state(cfg, canonical, projects_local.ENABLED)
     print(f"Capture enabled on this machine for {canonical} (loom disable to stop).")
     print(FROM_NOW_ON)
+    if keeps_extracts:
+        print(f"Note: {EXTRACTS_NOTICE}.")
 
 
 # --------------------------------------------------------------------------- #
@@ -481,6 +515,39 @@ def _enable_after_register(cfg: Config, canonical: str) -> None:
 # D9 amendment (2026-09-30): the processor drops the turns older than the enable.
 FROM_NOW_ON = ("Only what happens from now on is captured: this repo's earlier sessions "
                "stay on this machine.")
+# D22: said wherever a developer already looks — enable, register, status, doctor.
+EXTRACTS_NOTICE = ("the server keeps the redacted conversation of each session captured "
+                   "here next to its summary (secrets replaced by [REDACTED:<kind>]); a "
+                   "team admin can turn this off per project")
+
+
+def _extract_projects(cfg: Config, projects: list[dict]) -> list[str]:
+    """The projects this machine captures whose listing says ``store_extracts: true``."""
+    names = []
+    for project in projects:
+        remote = project.get("canonical_remote")
+        if not remote or not isinstance(remote, str) or project.get("store_extracts") is not True:
+            continue
+        if (cfg.capture_mode == CAPTURE_MODE_OPT_IN
+                and projects_local.state_of(cfg, remote) != projects_local.ENABLED):
+            continue
+        names.append(remote)
+    return sorted(names)
+
+
+def _extracts_check(cfg: Config, listed: object,
+                    source: str = "") -> tuple[str, str] | None:
+    """The ``⚠`` row naming the captured projects whose extracts the server keeps, from a
+    project listing (the server's or the cached one); ``None`` when there is none.
+    ``source`` is said in the row when the listing is not the one a reader would assume.
+
+    A warning and not an ``ok``: a project enabled before D22 got no notice then, and this
+    row is where its developer finds out. Never a ``✗``: nothing is broken.
+    """
+    kept = _extract_projects(cfg, [p for p in (listed if isinstance(listed, list) else [])
+                                   if isinstance(p, dict)])
+    return ("warn", f"session extracts{source}: {EXTRACTS_NOTICE}: {', '.join(kept)}"
+            ) if kept else None
 
 
 def _cwd_canonical() -> str | None:
@@ -534,8 +601,14 @@ def cmd_enable(args: argparse.Namespace) -> int:
     if projects_local.set_state(cfg, canonical, projects_local.ENABLED):
         print(f"Capture enabled on this machine for {canonical}.")
         print(FROM_NOW_ON)
+        if _extract_projects(cfg, [p for p in registry.projects
+                                   if p.get("canonical_remote") == canonical]):
+            print(f"Note: {EXTRACTS_NOTICE}.")
     else:
         print(f"{canonical} was already enabled on this machine.")
+    if audience.is_listed_protected(registry.projects, canonical):
+        print("Note: this project has a protected audience. Capture waits until you confirm "
+              "its readers: run 'loom audience'.")
     return 0
 
 
@@ -552,6 +625,133 @@ def cmd_disable(args: argparse.Namespace) -> int:
         print(f"Capture disabled on this machine for {canonical}.")
     else:
         print(f"{canonical} was already disabled on this machine.")
+    undelivered.discard_not_enabled(cfg)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# audience (docs/qualification/audience.md)                                    #
+# --------------------------------------------------------------------------- #
+AUDIENCE_PROMPT = "Type yes to confirm exactly these readers: "
+AUDIENCE_HINT = ("Run 'loom audience' inside that repo to see who reads the project, then "
+                 "'loom audience --confirm'.")
+
+
+def _shown(text: str) -> str:
+    """Server text for a decision on the screen: a character that a terminal hides or obeys
+    is written as its escape, so no name can hide another one."""
+    return "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in text)
+
+
+def cmd_audience(args: argparse.Namespace) -> int:
+    """Show who reads the cwd's project and, with ``--confirm``, confirm that revision.
+
+    The remote is compared with the listing first, as in ``loom enable``: a repo that is not
+    registered is never named to the server. There is no option that answers for the person.
+    """
+    client, profile = args.client, args.profile
+    if not audience.CLIENT_RE.fullmatch(client) or not audience.PROFILE_RE.fullmatch(profile):
+        print("loom audience: the client is 1 to 32 of a-z, 0-9 and '-', and starts with a "
+              "letter; the profile is 1 to 64 of a-z and 0-9.", file=sys.stderr)
+        return 2
+    cfg = _require_config()
+    if cfg is None:
+        return 2
+    canonical = _cwd_canonical()
+    if canonical is None:
+        return 1
+    api = ApiClient(cfg.server_url, cfg.token)
+    registry = processor._load_registry(cfg, api, force=True)
+    if not registry.available:
+        print(f"Could not read the project listing from {cfg.server_url}.", file=sys.stderr)
+        if registry.auth_status is not None:
+            print(f"Hint: {auth.REJECTED_HINT}", file=sys.stderr)
+        return 1
+    if canonical not in registry.remotes:
+        print(f"{canonical} is not registered on the server, or you cannot see it.",
+              file=sys.stderr)
+        return 1
+    found = _fetch_audience(api, canonical, client, profile)
+    if found is None:
+        return 1
+    print(f"Project: {canonical}  (client {client}, profile {profile})")
+    if not found.protected:
+        print("This project has no protected audience: no confirmation is needed.")
+        return 0
+    print(f"Readers ({len(found.readers)}):")
+    for reader in found.readers:
+        print(f"  - {_shown(reader)}")
+    print(f"Revision: {_shown(found.revision)}")
+    if found.confirmed:
+        print("Confirmed for your user, this client and this profile. A change of readers "
+              "ends it.")
+        return 0
+    print("NOT confirmed: captured work for this client and profile waits on this machine.")
+    if not args.confirm:
+        print("If these readers may read your session summaries, run "
+              "'loom audience --confirm' with the same options.")
+        return 0
+    return _confirm_audience(api, canonical, client, profile, found.revision)
+
+
+def _fetch_audience(api: ApiClient, canonical: str, client: str,
+                    profile: str) -> audience.Audience | None:
+    """The audience now, or ``None`` after saying why it could not be read."""
+    try:
+        return audience.fetch(api, canonical, client, profile)
+    except ServerUnreachable as exc:
+        print(f"Could not reach the server: {exc}", file=sys.stderr)
+    except audience.AudienceUnreadable as exc:
+        print(f"Server error: {exc}", file=sys.stderr)
+    except audience.AudienceRefused as exc:
+        print(f"Server error: HTTP {exc.status} for the audience of {canonical}",
+              file=sys.stderr)
+        if exc.status in (401, 403):
+            print(f"Hint: {auth.REJECTED_HINT}", file=sys.stderr)
+        elif exc.status == 404:
+            print("Hint: you cannot see or write to this project, or the server is older "
+                  "than this command.", file=sys.stderr)
+    return None
+
+
+def _confirm_audience(api: ApiClient, canonical: str, client: str, profile: str,
+                      revision: str) -> int:
+    """Ask, and send the revision that is on the screen. One attempt: a refusal is never
+    followed by another revision, because nobody saw its readers."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("loom audience --confirm needs a terminal. Nothing was confirmed.",
+              file=sys.stderr)
+        return 1
+    try:
+        answer = input(AUDIENCE_PROMPT)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        answer = ""
+    if answer.strip() != "yes":
+        print("Nothing was confirmed.")
+        return 1
+    try:
+        resp = api.confirm_audience(canonical, client, profile, revision)
+    except ServerUnreachable as exc:
+        print(f"No answer from the server: {exc}", file=sys.stderr)
+        print("Run 'loom audience' to see if the confirmation is there.", file=sys.stderr)
+        return 1
+    if resp.status_code == audience.CONFIRMATION_REQUIRED:
+        print("The readers changed after they were printed. Nothing was confirmed. Run "
+              "'loom audience --confirm' again to see them.", file=sys.stderr)
+        return 1
+    if resp.status_code != 200:
+        _print_http_error(resp)
+        return 1
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or body.get("confirmed") is not True:
+        print("The server did not say that it recorded the confirmation. Run 'loom audience' "
+              "to see it.", file=sys.stderr)
+        return 1
+    print("Confirmed. The next capture pass goes on with the work that waits.")
     return 0
 
 
@@ -857,6 +1057,31 @@ def _item_text(item: dict, *, show_all: bool) -> str:
     return note if note is not None else f"{_item_id(item)}  {item['text_md']}"
 
 
+def _item_hit(item: dict, *, show_all: bool) -> str:
+    """A matching item under ``--type``/``--grep``: its snippet, then its text.
+
+    An item printed as a note opens with the note, and what matched goes under it: a
+    reader who stops at the first line must not leave with the replaced wording.
+    """
+    snippet = _snippet_line(item) or ""
+    text = f"{_item_text(item, show_all=show_all)}\n"
+    if show_all or _item_note(item) is None:
+        return snippet + text
+    return text + (NOTED_SNIPPET_INDENT + snippet if snippet else "")
+
+
+def _replaced_title_item(title: str, items: list[dict]) -> dict | None:
+    """The replaced item ``title`` quotes, or ``None`` when the title still holds.
+
+    An entry's title is its first bold decision (`okf.extract_title`), so the first item
+    with that title is the one it was cut from. A duplicate is not a replaced decision.
+    """
+    item = next((i for i in items if okf.extract_title(i["text_md"]) == title), None)
+    if item is None or item.get("status") != "superseded" or _item_note(item) is None:
+        return None
+    return item
+
+
 def _with_item_ids(content: str, items: list[dict], *, show_all: bool) -> str:
     """``content`` with every item's text located in place and replaced by `_item_text`.
 
@@ -939,24 +1164,35 @@ def _entry_block(entry: dict, page: dict[int, dict], *, show_all: bool,
         matching = [item for item in items if item.get("match")]
         if not matching:
             return ""
-        lines = [rule, _entry_header(entry) + "\n",
-                 f"{json.dumps(_entry_title(entry.get('content_md') or ''), ensure_ascii=False)}"
-                 f"  ·  {len(matching)} of {len(items)} items\n", "\n"]
-        for item in matching:
-            snippet = _snippet_line(item)
-            if snippet is not None:
-                lines.append(snippet)
-            lines.append(_item_text(item, show_all=show_all) + "\n")
+        loose = any(item.get("match_mode") == MATCH_ANY_TERM for item in matching)
+        title = _entry_title(entry.get("content_md") or "")
+        quoted = None if show_all else _replaced_title_item(title, items)
+        lines = [rule, _entry_header(entry) + "\n"]
+        if quoted is not None:
+            lines.append(f"{_item_note(quoted)}\n")
+        lines.append(f"{json.dumps(title, ensure_ascii=False)}"
+                     f"  ·  {len(matching)} of {len(items)} items"
+                     f"{', ' + ANY_TERM_ITEMS if loose else ''}\n")
+        if any(item is quoted for item in matching):
+            # Its note is above the title, so all it has left to print is what matched.
+            matching = [item for item in matching if item is not quoted]
+            snippet = _snippet_line(quoted)
+            lines += [NOTED_SNIPPET_INDENT + snippet] if snippet is not None else []
+        if matching:
+            lines.append("\n")
+        lines += [_item_hit(item, show_all=show_all) for item in matching]
         lines.append("\n")
         return "".join(lines)
-    lines = [rule]
-    snippet = _snippet_line(entry)
-    if snippet is not None:
-        lines.append(snippet)
-    lines.append(_entry_header(entry) + "\n")
+    header = _entry_header(entry) + "\n"
+    snippet = _snippet_line(entry) or ""
+    if collapse is None:
+        lines = [rule, snippet, header]
+    elif snippet and served_status:
+        lines = [rule, header, collapse + "\n", NOTED_SNIPPET_INDENT + snippet]
+    else:       # `--whole-entries` (no `served_status`) keeps the order it has always had
+        lines = [rule, snippet, header, collapse + "\n"]
     if collapse is not None:
-        lines.append(collapse + "\n\n")
-        return "".join(lines)
+        return "".join(lines) + "\n"
     if items and not show_all:
         notes = [_item_note(item) for item in items]
         if all(note is not None for note in notes):
@@ -1044,11 +1280,19 @@ def _fit_to_budget(head: str, framing_len: int, blocks: list[str],
     return "".join(out)
 
 
+def _only_partly_matched(entry: dict, items: list[dict]) -> bool:
+    """No text of this hit holds every word: the page is loose, or each matching item is."""
+    matching = [item for item in items if item.get("match")]
+    return entry.get("match_mode") == MATCH_ANY_TERM or (
+        bool(matching) and all(i.get("match_mode") == MATCH_ANY_TERM for i in matching))
+
+
 def _render_log(entries: list[dict], *, empty_note: str, show_all: bool,
                 digest: dict | None, budget: int | None,
                 short_page: bool = False,
                 items: dict[int, list[dict]] | None = None,
-                filtered: bool = False, served_status: bool = False) -> str:
+                filtered: bool = False, served_status: bool = False,
+                hints: bool = False) -> str:
     # I5: the framing is ALWAYS first, even with no entries — and before any curation or
     # budget decision, so a collapsed or truncated view is still framed as unverified
     # data. It is also the one block that is never cut.
@@ -1069,6 +1313,17 @@ def _render_log(entries: list[dict], *, empty_note: str, show_all: bool,
                 for entry in entries]
     blocks = [block for block in rendered if block]
     hidden = rendered.count("")
+    # `blocks[0]` with the search's next step in it, when there is one to give.
+    hinted = None
+    all_partial = all(_only_partly_matched(entry, items.get(entry.get("id")) or [])
+                      for entry, block in zip(entries, rendered) if block)
+    if blocks and all_partial:
+        hinted = PARTIAL_MATCH_HINT + "\n\n" + blocks[0]
+    if blocks and any(entry.get("match_mode") == MATCH_ANY_TERM for entry in page.values()):
+        # Part of the first entry's block, not a block of its own: it is shown exactly
+        # when an entry is, and the budget's "k of n entries" never counts it.
+        blocks[0] = ANY_TERM_NOTE + "\n\n" + blocks[0]
+        hinted = f"{ANY_TERM_NOTE}\n{hinted}" if hinted is not None else None
     if not blocks:
         if short_page:
             # The page came back with fewer entries than asked for while the server said
@@ -1092,6 +1347,8 @@ def _render_log(entries: list[dict], *, empty_note: str, show_all: bool,
         # The note goes through the budget as a block of its own: a digest big enough to
         # overflow on its own must not escape the cap just because nothing follows it.
         blocks = [note + "\n"]
+        if not (short_page or entries):     # the other notes are not about the words
+            hinted = f"{note}\n{EMPTY_SEARCH_HINT}\n"
     else:
         if hidden:
             blocks.append(HIDDEN_BY_ITEMS_NOTE.format(n=hidden) + "\n")
@@ -1099,6 +1356,12 @@ def _render_log(entries: list[dict], *, empty_note: str, show_all: bool,
             blocks.append(SHORT_PAGE_NOTE + "\n")
     if budget is None:
         return head + "".join(blocks)
+    if hints and hinted is not None:
+        # The hint may cost the last, weakest entry its place, never the first one: when
+        # the budget cannot hold it beside the answer, the answer goes out without it.
+        text = _fit_to_budget(head, len(framing), [hinted, *blocks[1:]], budget)
+        if hinted in text:
+            return text
     return _fit_to_budget(head, len(framing), blocks, budget)
 
 
@@ -1106,7 +1369,8 @@ def _print_log(entries: list[dict], *, empty_note: str = EMPTY_LOG_NOTE,
                show_all: bool = False, digest: dict | None = None,
                budget: int | None = None, short_page: bool = False,
                items: dict[int, list[dict]] | None = None,
-               filtered: bool = False, served_status: bool = False) -> None:
+               filtered: bool = False, served_status: bool = False,
+               hints: bool = False) -> None:
     """Prints the logbook, digest first, capped at ``budget`` when one is given.
 
     ``digest``/``budget`` default OFF, which is the rendering ``--no-digest`` reaches:
@@ -1119,12 +1383,14 @@ def _print_log(entries: list[dict], *, empty_note: str = EMPTY_LOG_NOTE,
     digests.
 
     ``items``/``filtered``/``served_status`` (D13, slice D) default OFF too, which is
-    the rendering ``--whole-entries`` reaches: see `_entry_block`.
+    the rendering ``--whole-entries`` reaches: see `_entry_block`. ``hints`` (a word
+    search) adds its one next step, and only under a ``budget``: ``--no-digest`` keeps the
+    older rendering reachable (RT.4.2), as ``--all`` and ``--whole-entries`` do.
     """
     sys.stdout.write(_render_log(entries, empty_note=empty_note, show_all=show_all,
                                  digest=digest, budget=budget, short_page=short_page,
                                  items=items, filtered=filtered,
-                                 served_status=served_status))
+                                 served_status=served_status, hints=hints))
 
 
 def _get_entries(api: ApiClient, project_id: int, params: dict,
@@ -1319,6 +1585,8 @@ def cmd_log(args: argparse.Namespace) -> int:
     filtered = False
     if args.grep:
         params["q"] = args.grep
+        # RT.1.4: asked for, since this reader is the one that says so when it answered.
+        params["fallback"] = MATCH_ANY_TERM
         filtered = True
     if args.type:
         params["type"] = args.type
@@ -1350,7 +1618,75 @@ def cmd_log(args: argparse.Namespace) -> int:
         items=items,
         filtered=filtered,
         served_status=not whole,
+        hints=bool(args.grep) and not whole and not getattr(args, "all", False),
     )
+    return 0
+
+
+def _whole_number(what: str, low: int, high: int | None = None):
+    """An argparse type: a whole number in range, else ``what`` as the usage error."""
+    def parse(raw: str) -> int:
+        # 18 digits: past any row id, and never the ValueError of a very long int().
+        if raw.isascii() and raw.isdigit() and len(raw) <= 18:
+            if low <= int(raw) and (high is None or int(raw) <= high):
+                return int(raw)
+        raise argparse.ArgumentTypeError(what)
+    return parse
+
+
+def _scan_literal(raw: str) -> str:
+    if not raw:
+        raise argparse.ArgumentTypeError("the text to find cannot be empty")
+    return raw
+
+
+def cmd_extract(args: argparse.Namespace) -> int:
+    """One stored extract (D22), or the part of it around a literal, from one GET.
+
+    The literal is looked for here, in the redacted text the server returned, and never
+    sent: no search of the server reads an extract. No message shows any part of an answer
+    that is not the extract asked for: it could hold text of a session, without the framing.
+    """
+    cfg = _require_config()
+    if cfg is None:
+        return 2
+    entry_id = args.entry_id
+    try:
+        resp = ApiClient(cfg.server_url, cfg.token)._request(
+            "GET", f"/api/entries/{entry_id}/extract")
+    except ServerUnreachable as exc:
+        # The kind of failure only: the text of some of them quotes what was received.
+        print(f"Could not reach the server at {cfg.server_url} "
+              f"({type(exc.__cause__).__name__}).", file=sys.stderr)
+        return 1
+    if resp.status_code == 404:
+        # One message, whatever the cause or the body: which case it is tells a reader that
+        # an entry outside their scope exists (D25).
+        print("No extract is available for that entry: it may not exist, have no stored "
+              "extract or be one that you cannot read.", file=sys.stderr)
+        return 1
+    if resp.status_code != 200:
+        print(f"Server error: HTTP {resp.status_code}", file=sys.stderr)
+        if resp.status_code in (401, 403):
+            print(f"Hint: {auth.REJECTED_HINT}", file=sys.stderr)
+        return 1
+    try:
+        text = extract_view.text_of(resp.json(), entry_id)
+    except (ValueError, RecursionError):
+        text = None
+    if text is None:
+        print(f"The server's answer for entry {entry_id} is not a valid extract, so nothing "
+              "of it is shown.", file=sys.stderr)
+        return 1
+    if args.offset >= len(text):
+        print(f"--offset {args.offset} is past the end: the stored extract of entry "
+              f"{entry_id} has {len(text)} characters, so the last offset is "
+              f"{len(text) - 1}.", file=sys.stderr)
+        return 2
+    sys.stdout.write(extract_view.render(
+        entry_id, text, framing=REFERENCE_FRAMING, offset=args.offset, literal=args.scan,
+        budget=args.max_chars or min(cfg.log_char_budget, extract_view.MAX_CHARS),
+        page_size=args.max_chars))
     return 0
 
 
@@ -1512,7 +1848,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
     except (ValueError, KeyError, TypeError):
         print("Server error: /api/stats did not return the expected totals.", file=sys.stderr)
         return 1
-    lines = [f"Team totals, all projects, since {body.get('since') or 'the start'} "
+    lines = [f"Team totals, the projects you can read, since {body.get('since') or 'the start'} "
              "(never per person)",
              "Recalls:   " + " · ".join(f"{k} {v}" for k, v in recalls.items()),
              "Feedback:  " + " · ".join(f"{k} {v}" for k, v in verdicts.items())]
@@ -1809,6 +2145,15 @@ def _print_scanner_pause(cfg: Config) -> None:
     print(f"  {SCANNER_PAUSE_HINT}\n")
 
 
+def _print_audience_pause(cfg: Config) -> None:
+    """The projects whose captured work the last pass left waiting for a confirmation."""
+    for remote, row in sorted(audience.read_paused(cfg).items()):
+        print(f"\u2717 CAPTURE WAITS FOR YOU since {processor._flatten(row.get('since', '?'))}: "
+              f"{processor._flatten(remote)}: {_positive_int(row.get('sessions'))} session(s)")
+        print("  The readers of this project are not confirmed, or they changed. Nothing is "
+              f"lost or sent. {AUDIENCE_HINT}\n")
+
+
 # The account rows (D20, §6.4) cost status and doctor one `GET /api/me`, bounded like the
 # one refresh `loom check` may attempt: a server that does not answer is a line, not a wait.
 ACCOUNT_TIMEOUT = CHECK_REFRESH_TIMEOUT
@@ -1898,6 +2243,18 @@ def cmd_status(args: argparse.Namespace) -> int:
     # NEXT pass would pause.
     _print_scanner_pause(cfg)
 
+    # A protected project whose readers this person has not confirmed (audience.md).
+    _print_audience_pause(cfg)
+
+    # D22: the captured projects whose extracts the server keeps. Up here with the rows
+    # that ask for attention, not among the routine sections below.
+    cache = _read_json(cfg.cache_path)
+    cached = isinstance(cache, dict) and cache.get("fetched_at")
+    extracts = _extracts_check(cfg, cache.get("projects") if cached else None)
+    if extracts:
+        level, msg = extracts
+        print(f"{_SYMBOL[level]} {msg}\n")
+
     # Who this machine's token is, and what changed on the account lately (D20).
     _print_account(cfg)
 
@@ -1960,9 +2317,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                   f"(run 'loom enable' inside that repo, or 'loom disable' to silence this)")
 
     # Age of the registry cache.
-    cache = _read_json(cfg.cache_path)
     print("\nRegistry cache (projects_cache.json):")
-    if isinstance(cache, dict) and cache.get("fetched_at"):
+    if cached:
         n = len(cache.get("projects", []))
         print(f"  {n} project(s), refreshed {_human_age(cache['fetched_at'])} ago")
     else:
@@ -2025,6 +2381,31 @@ def _with_rederived_items(entry: dict) -> dict:
     if posted_items is not None:
         payload["items"] = posted_items
     return payload
+
+
+def _quarantine_audience(cfg: Config, api: ApiClient, entry: dict) -> tuple[bool, dict | None]:
+    """``(may be sent, its audience field)``: the gate of the processor for one entry that
+    the person releases by hand. With no listing to read, the server decides (412)."""
+    remote = entry.get("project_remote")
+    registry = processor._load_registry(cfg, api, stale_ok=True)
+    if not isinstance(remote, str) or not audience.is_listed_protected(
+            registry.projects, remote):
+        return True, None
+    if ":" in str(entry.get("session_id")):     # `<client>:<profile>:<session>`: portable
+        print("This entry is from another capture client. Its upload to a project with a "
+              "protected audience is not supported here; NOT uploading.", file=sys.stderr)
+        return False, None
+    who = (audience.CLAUDE_CLIENT, audience.CLAUDE_PROFILE)
+    found = _fetch_audience(api, remote, *who)
+    if found is None:
+        return False, None
+    if not found.protected:
+        return True, None
+    if not found.confirmed:
+        print(f"The readers of {remote} are not confirmed; NOT uploading. {AUDIENCE_HINT}",
+              file=sys.stderr)
+        return False, None
+    return True, audience.entry_field(*who, found.revision)
 
 
 def cmd_push_quarantine(args: argparse.Namespace) -> int:
@@ -2091,8 +2472,14 @@ def cmd_push_quarantine(args: argparse.Namespace) -> int:
         return 1
 
     api = ApiClient(cfg.server_url, cfg.token)
+    allowed, entry_audience = _quarantine_audience(cfg, api, entry)
+    if not allowed:
+        return 1
+    payload = _with_rederived_items(entry)
+    if entry_audience is not None:
+        payload["audience"] = entry_audience
     try:
-        resp = api.post_entry(_with_rederived_items(entry))
+        resp = api.post_entry(payload)
     except ServerUnreachable as exc:
         print(f"Could not reach the server: {exc}", file=sys.stderr)
         return 1
@@ -2105,6 +2492,9 @@ def cmd_push_quarantine(args: argparse.Namespace) -> int:
             print(f"The entry already existed on the server (409); quarantine file deleted: {path.name}")
         return 0
     _print_http_error(resp)
+    if resp.status_code == audience.CONFIRMATION_REQUIRED:
+        processor._expire_registry(cfg)     # the listing did not say, or the readers changed
+        print(f"The file stays in quarantine. {AUDIENCE_HINT}", file=sys.stderr)
     return 1
 
 
@@ -2115,6 +2505,21 @@ def cmd_push_quarantine(args: argparse.Namespace) -> int:
 # install.sh downloads and checksum-verifies.
 _MANDATORY_SCANNER = {"engine": scan_engine.ENGINE_GITLEAKS,
                       "gitleaks_version": scan_engine.GITLEAKS_PINNED_VERSION}
+
+
+def _claude_config_dir_to_record(loom_home: Path, existing) -> str | None:
+    """The ``claude_config_dir`` a config written now carries: the one it already holds
+    (install.sh records it when a config exists), else the detected one."""
+    if isinstance(existing, dict):
+        kept = existing.get("claude_config_dir")
+        if isinstance(kept, str) and kept:
+            return kept
+    return _detected_claude_config_dir(loom_home)
+
+
+def _claude_config_dir_entry(loom_home: Path, existing) -> dict:
+    claude_dir = _claude_config_dir_to_record(loom_home, existing)
+    return {"claude_config_dir": claude_dir} if claude_dir else {}
 
 
 def _write_config_600(path: Path, config: dict) -> None:
@@ -2171,6 +2576,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         "scanner": _MANDATORY_SCANNER,
     }
     config_path = loom_home / "config.json"
+    claude_dir = _claude_config_dir_to_record(loom_home, _read_json(config_path))
+    if claude_dir:
+        config["claude_config_dir"] = claude_dir
     _write_config_600(config_path, config)
     for sub in WORK_DIRS:
         (loom_home / sub).mkdir(parents=True, exist_ok=True)
@@ -2402,6 +2810,8 @@ def cmd_enroll(args: argparse.Namespace) -> int:
         "scanner": {**(existing.get("scanner") if isinstance(existing.get("scanner"), dict)
                        else {}), **_MANDATORY_SCANNER},
     }
+    config.pop("claude_config_dir", None)   # an empty or non-string value is dropped
+    config.update(_claude_config_dir_entry(loom_home, existing))
     config_path = loom_home / "config.json"
     _write_config_600(config_path, config)
     for sub in WORK_DIRS:
@@ -2422,6 +2832,57 @@ def cmd_enroll(args: argparse.Namespace) -> int:
 # doctor                                                                       #
 # --------------------------------------------------------------------------- #
 _SYMBOL = {"ok": "✓", "warn": "⚠", "fail": "✗"}
+
+
+def _detected_claude_config_dir(loom_home: Path) -> str | None:
+    """This shell's ``CLAUDE_CONFIG_DIR``, when install.sh registered this install's hook
+    in it; ``None`` otherwise, which means Claude Code's default ``~/.claude``.
+
+    What `loom enroll` and `loom init` record as ``claude_config_dir`` when the config
+    holds none yet. Asking for the hook keeps a wrapper's variable from re-pointing an
+    install made for another directory: an enrolment run inside ``claudew`` after an
+    install for ``~/.claude`` must not move the summarizer onto the work account.
+    """
+    raw = os.environ.get(CLAUDE_CONFIG_DIR_ENV)
+    if not raw:
+        return None
+    path = Path(raw).expanduser().absolute()
+    if path == Path(DEFAULT_CLAUDE_CONFIG_DIR).expanduser():
+        return None
+    hook_dst = str(loom_home / "hooks" / "sessionend.sh")
+    return str(path) if _hook_in_settings(path / "settings.json", hook_dst) else None
+
+
+def _resolved(path: Path) -> Path:
+    """``path`` with ``~`` expanded and symlinks followed; as given when it cannot be."""
+    path = path.expanduser()
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path.absolute()
+
+
+def _shell_claude_dir_check(claude_home: Path) -> tuple[str, str] | None:
+    """A ``⚠`` when this shell's ``CLAUDE_CONFIG_DIR`` is another directory than
+    ``claude_home``, the one this install serves; ``None`` (no row) when the variable is
+    unset or names the same directory, however it is spelled or symlinked.
+
+    The case it is for: an install made before ``claude_config_dir`` existed, on a machine
+    whose Claude Code runs with the variable. install.sh keeps the hook in ``~/.claude``,
+    every other row is green, and no session of the profile in use is ever captured.
+    Deliberately a ``⚠``, never a ``✗``: a machine can run a second profile it does not
+    want captured, and doctor cannot tell that from the shell alone.
+    """
+    raw = os.environ.get(CLAUDE_CONFIG_DIR_ENV)
+    if not raw:
+        return None
+    shell_dir = Path(raw).expanduser()
+    if _resolved(shell_dir) == _resolved(claude_home):
+        return None
+    return ("warn", f"this shell's {CLAUDE_CONFIG_DIR_ENV} is {shell_dir}, but this install "
+                    f"serves {claude_home}: Claude Code sessions run with {shell_dir} are not "
+                    f"captured. To move the install: docs/USER-GUIDE.md, '2. Run the "
+                    f"installer'")
 
 
 def _hook_in_settings(settings_path: Path, hook_dst: str) -> bool:
@@ -3058,8 +3519,27 @@ def _capture_mode_check(cfg: Config) -> tuple[str, str]:
                   f"({cfg.projects_local_path})")
 
 
+def _client_plugins_check() -> tuple[str, str]:
+    """The installed client plugins (D23), by entry-point name, or that there are none."""
+    try:
+        found = plugins.installed()
+    except Exception as exc:  # noqa: BLE001 — a broken metadata dir is a warning, not a crash.
+        return ("warn", f"client plugins: could not list them ({type(exc).__name__})")
+    if not found:
+        return ("ok", "client plugins: none installed")
+    listed = ", ".join(f"{name} ({target})" for name, target in found)
+    twice = plugins.declared_twice()
+    if twice:
+        return ("warn", f"client plugins: {listed}; "
+                        + ", ".join(f"'{name}'" for name in twice)
+                        + " is declared by more than one distribution, and only the first "
+                          "found runs")
+    return ("ok", f"client plugins: {listed}")
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     checks: list[tuple[str, str]] = []
+    listed: object = None       # the server's project listing, once it has given one
 
     # jq (used by the hook and the installer).
     if shutil.which("jq"):
@@ -3141,6 +3621,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 resp = api._request("GET", "/api/projects")
                 if resp.status_code == 200:
                     checks.append(("ok", "token valid (GET /api/projects → 200)"))
+                    try:
+                        listed = resp.json().get("projects")
+                    except (ValueError, AttributeError):
+                        listed = None
                     account = _account_check(cfg)
                     if account:
                         checks.append(account)
@@ -3165,13 +3649,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             checks.append(("fail", f"server rejected the token at {rejected.get('at', '?')} "
                                    f"({rejected.get('detail', '?')}); run 'loom enroll'"))
 
-    # SessionEnd hook in ~/.claude/settings.json (READ-ONLY on the real file).
-    settings_path = Path(os.path.expanduser("~/.claude/settings.json"))
+    # SessionEnd hook in <Claude Code config dir>/settings.json (READ-ONLY on the real file).
+    claude_home = cfg.claude_home if cfg else Path(
+        _detected_claude_config_dir(loom_home) or DEFAULT_CLAUDE_CONFIG_DIR).expanduser()
+    settings_path = claude_home / "settings.json"
     hook_dst = str(loom_home / "hooks" / "sessionend.sh")
-    if _hook_in_settings(settings_path, hook_dst):
+    hooked = _hook_in_settings(settings_path, hook_dst)
+    if hooked:
         checks.append(("ok", f"SessionEnd hook registered in {settings_path}"))
     else:
-        checks.append(("fail", f"SessionEnd hook is NOT in {settings_path} (run install.sh)"))
+        checks.append(("fail", f"SessionEnd hook is NOT in {settings_path} (run install.sh, "
+                               f"with CLAUDE_CONFIG_DIR set if your Claude Code uses another "
+                               f"configuration directory)"))
+    # Only an install that exists serves a directory: with neither a config nor a hook,
+    # the row above already says where install.sh would put it.
+    shell_dir = _shell_claude_dir_check(claude_home) if cfg or hooked else None
+    if shell_dir:
+        checks.append(shell_dir)
+
+    # D23: what extends the client, named from the installed metadata. Nothing is
+    # imported: doctor never runs a plugin's code.
+    checks.append(_client_plugins_check())
 
     # Phase-2 rows (R2.4.2 / AC-2.4c): what loom is actually RUNNING WITH — the scanner
     # engine in force, whether the periodic trigger is armed, how fresh the last sweep is.
@@ -3193,6 +3691,30 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         _unit_integrity_check(loom_home),
     ] + checks
 
+    # D22, the last row on purpose: `install.sh --update` ends with this output, and that is
+    # where an install that captured before D22 learns of it. Ordered here and not in
+    # install.sh, which on that first update still runs as it was before the pull. A server
+    # that gives no listing must not hide it: the cached one answers then, and the row says so.
+    # A listing it does give becomes the cached one, so that the next run, with the server
+    # down, does not say the opposite of this one.
+    if cfg:
+        source = ""
+        if isinstance(listed, list) and all(isinstance(p, dict) for p in listed):
+            try:
+                processor._atomic_write_json(
+                    cfg.cache_path, {"fetched_at": processor._now_iso(), "projects": listed})
+            except OSError:
+                pass        # a full disk is no reason to hide the other rows
+        elif not isinstance(listed, list):
+            cache = _read_json(cfg.cache_path)
+            if isinstance(cache, dict) and cache.get("fetched_at"):
+                listed = cache.get("projects")
+                source = (" (from the cached listing, "
+                          f"{_human_age(cache['fetched_at'])} old: the server gave none)")
+        extracts = _extracts_check(cfg, listed, source)
+        if extracts:
+            checks.append(extracts)
+
     for level, msg in checks:
         print(f"{_SYMBOL[level]} {msg}")
 
@@ -3209,7 +3731,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 # Parser / dispatch                                                            #
 # --------------------------------------------------------------------------- #
 _STRING_VALUE_OPTIONS = frozenset({"--token", "--server-url", "--grep", "--type", "--device-name",
-                                   "--item", "--note", "--since", "--reason"})
+                                   "--item", "--note", "--since", "--reason", "--scan"})
 
 
 def _bind_option_values(argv: list[str]) -> list[str]:
@@ -3254,6 +3776,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "disable", help="Stop capturing the cwd's repo on THIS machine; remembered.")
     p_disable.set_defaults(func=cmd_disable)
 
+    p_audience = sub.add_parser(
+        "audience", help="Show who reads the cwd's project, when its audience is protected.")
+    p_audience.add_argument("--confirm", action="store_true",
+                            help="Ask for a typed yes, on a terminal, and confirm exactly the "
+                                 "readers printed. A change of readers ends the confirmation.")
+    p_audience.add_argument("--client", default=audience.CLAUDE_CLIENT, metavar="NAME",
+                            help="The capture client (default: claude, the scheduled one).")
+    p_audience.add_argument("--profile", default=audience.CLAUDE_PROFILE, metavar="ID",
+                            help="The profile id of that client (default: default).")
+    p_audience.set_defaults(func=cmd_audience)
+
     p_check = sub.add_parser(
         "check", help="Local task-start check: not_registered | registered_undecided | "
                       "enabled | disabled | unknown (D10).")
@@ -3285,6 +3818,31 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="Who is consulting: 'skill' (the agent, via /loom) or 'cli' "
                             "(a person; the default). Recorded server-side per read.")
     p_log.set_defaults(func=cmd_log)
+
+    p_extract = sub.add_parser(
+        "extract", help="Read one entry's stored extract, or find an exact text in it.")
+    p_extract.add_argument(
+        "entry_id", metavar="ENTRY_ID",
+        type=_whole_number("an entry id is a positive integer (for item 17.2 it is 17)", 1),
+        help="The entry's id, the number before the dot of an item id (17 for 17.2).")
+    p_extract.add_argument(
+        "--scan", metavar="LITERAL", type=_scan_literal,
+        help="Show the first place that holds exactly this text (case-sensitive), with "
+             "some context. Write --scan=--flag for a text that starts with dashes. This "
+             "machine looks for it in the redacted extract; it is never sent.")
+    p_extract.add_argument(
+        "--offset", metavar="N", default=0,
+        type=_whole_number("an offset is a whole number, 0 or more", 0),
+        help="Start at this character of the stored text, counted from 0 (default 0).")
+    p_extract.add_argument(
+        "--max-chars", dest="max_chars", metavar="N",
+        type=_whole_number("a size is a whole number of characters from "
+                           f"{extract_view.MIN_CHARS} to {extract_view.MAX_CHARS}",
+                           extract_view.MIN_CHARS, extract_view.MAX_CHARS),
+        help=f"Longest output, notes included: {extract_view.MIN_CHARS} to "
+             f"{extract_view.MAX_CHARS} (default: log.char_budget, at most "
+             f"{extract_view.MAX_CHARS}).")
+    p_extract.set_defaults(func=cmd_extract)
 
     p_feedback = sub.add_parser(
         "feedback", help="Say whether one logbook item helped (useful, not_applicable, stale).")

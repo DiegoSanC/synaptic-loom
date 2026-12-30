@@ -3,8 +3,11 @@
 Additive-only schema extension per the frozen ``phase1-db-schema`` seam:
 ``ensure_search_schema(conn)`` is idempotent DDL (CREATE ... IF NOT EXISTS + a
 one-shot, rerunnable backfill) called from ``db.init_db`` — ``schema.sql`` stays
-untouched. FTS5 must be compiled into the stdlib sqlite3 build; if it is not,
-``ensure_search_schema`` raises loudly (spec §1: RT.1 blocks, never degrades).
+untouched. Since the RT.1.1 amendment of 2026-10-24 it also drops and rebuilds an
+index built with an older tokenizer (:func:`drop_outdated_fts`); an external-content
+index holds no text, so that loses nothing. FTS5 must be compiled into the stdlib
+sqlite3 build; if it is not, ``ensure_search_schema`` raises loudly (spec §1: RT.1
+blocks, never degrades).
 
 Frozen interface (t-entries-fts / t-entry-item-types): see ``DESIGN.md`` §12.3, RT.1 and
 RT.2.3.
@@ -21,6 +24,8 @@ message — which quotes the offending query back — never leaves the server.
 from __future__ import annotations
 
 import sqlite3
+
+from server import access, storage
 
 # Closed label vocabulary (t-entry-item-types). Duplicated client-side in the
 # processor by design: server and client are separate packages and the vocabulary
@@ -53,6 +58,15 @@ _SNIPPET_CLOSE = "**"
 _SNIPPET_ELLIPSIS = "…"
 _SNIPPET_TOKENS = 12
 
+# The `match_mode` of an answer the any-term fallback gave (RT.1.4): no entry (or no item
+# of an entry) held every word of the query, so these hold at least one of them. An
+# answer to the query as written carries no `match_mode`, exactly as before RT.1.4.
+MATCH_ANY_TERM = "any_term"
+# What a request may ask for with `fallback=` (RT.1.4). Asked for, never imposed: a
+# request without it is answered exactly as before, which is what keeps the web UI, an
+# older client (which would print a loose answer as an exact one) and curation strict.
+FALLBACKS = (MATCH_ANY_TERM,)
+
 # Which sqlite result codes mean "the caller's expression was bad" rather than "this
 # server is broken". SQLITE_ERROR (1) is what FTS5 returns for EVERY malformed MATCH
 # expression; every other code — BUSY/LOCKED (contention), FULL (no disk space, and
@@ -74,13 +88,25 @@ class InvalidQuery(ValueError):
 # --------------------------------------------------------------------------- #
 # Schema (idempotent, additive)                                                #
 # --------------------------------------------------------------------------- #
+# The tokenizer of BOTH search indexes (this one and `items.entry_items_fts`), RT.1 as
+# amended on 2026-10-24: Porter stemming over unicode61, so `migration` finds
+# "migrations" and `retries` finds "retry". Entries are English since D15, which is the
+# language Porter stems; `remove_diacritics 2` folds accents as unicode61 always did, and
+# also on letters that carry more than one. An index built before the amendment has no
+# tokenize clause and is rebuilt on start (`drop_outdated_fts`).
+TOKENIZER = "porter unicode61 remove_diacritics 2"
+_TOKENIZE_CLAUSE = f"tokenize='{TOKENIZER}'"
+# The indexes `drop_outdated_fts` may drop: a table name is SQL text, so it comes from
+# this literal set and never from a caller.
+_FTS_TABLES = frozenset({"entries_fts", "entry_items_fts"})
+
 # External content: the index stores no copy of the text, it points at
 # entries.content_md by rowid. Entries are append-only (D7 — they are never
 # updated nor deleted), so an AFTER INSERT trigger is the whole synchronisation
 # story; there is no UPDATE/DELETE drift to keep up with in v1.
 _FTS_DDL = (
     "CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5("
-    "content_md, content='entries', content_rowid='id')"
+    f"content_md, content='entries', content_rowid='id', {_TOKENIZE_CLAUSE})"
 )
 _TRIGGER_DDL = (
     "CREATE TRIGGER IF NOT EXISTS entries_ai_fts AFTER INSERT ON entries BEGIN "
@@ -164,11 +190,44 @@ def _require_fts5(conn: sqlite3.Connection) -> None:
 
 
 def _schema_is_complete(conn: sqlite3.Connection) -> bool:
-    """Are all the objects present AND the index in step with `entries`?"""
+    """Are all the objects present, the index built with the current tokenizer, AND the
+    index in step with `entries`?"""
     present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-    if not set(_OBJECT_NAMES) <= present:
+    if not set(_OBJECT_NAMES) <= present or not fts_is_current(conn, "entries_fts"):
         return False
     return not _needs_backfill(conn)
+
+
+def _fts_sql(conn: sqlite3.Connection, table: str) -> str | None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def fts_is_current(conn: sqlite3.Connection, table: str) -> bool:
+    """Was ``table`` built with :data:`TOKENIZER`? (``sqlite_master`` keeps its DDL as
+    written, and this module wrote it.) ``False`` when it does not exist."""
+    sql = _fts_sql(conn, table)
+    return sql is not None and _TOKENIZE_CLAUSE in sql
+
+
+def drop_outdated_fts(conn: sqlite3.Connection, table: str) -> None:
+    """Drop ``table`` when it exists with another tokenizer — inside the caller's write
+    transaction, whose ``CREATE … IF NOT EXISTS`` then builds the current index and whose
+    backfill re-indexes every row from the content table.
+
+    The tokenizer is re-read here, under the lock, rather than trusted from the check
+    that sent the caller here: the server and an ``admin.py`` run can start together
+    (§6.4's migration rule), and the second one must find the index already rebuilt and
+    leave it alone. An external-content index holds no text of its own, so dropping it
+    loses nothing; the insert trigger is on the content table and survives the drop.
+    """
+    if table not in _FTS_TABLES:
+        raise ValueError(f"not a search index: {table!r}")
+    sql = _fts_sql(conn, table)
+    if sql is not None and _TOKENIZE_CLAUSE not in sql:
+        conn.execute(f"DROP TABLE {table}")
 
 
 def _apply_schema(conn: sqlite3.Connection) -> None:
@@ -179,6 +238,7 @@ def _apply_schema(conn: sqlite3.Connection) -> None:
     if outermost:
         conn.execute("BEGIN IMMEDIATE")
     try:
+        drop_outdated_fts(conn, "entries_fts")
         conn.execute(_FTS_DDL)
         conn.execute(_TRIGGER_DDL)
         conn.execute(_ITEM_TYPES_DDL)
@@ -219,7 +279,8 @@ def _needs_backfill(conn: sqlite3.Connection) -> bool:
 # Search                                                                       #
 # --------------------------------------------------------------------------- #
 # The seven frozen response fields (phase1-api-contracts) + the two additive
-# ranking fields. `rank` is bm25: negative, ascending = best first.
+# ranking fields. `rank` is bm25: negative, ascending = best first. `search_entries`
+# replaces it under a scope that is not everything.
 _SELECT = (
     "SELECT e.id, u.name AS author, e.session_id, e.created_at, e.covered_from, "
     "e.covered_to, e.content_md, "
@@ -230,16 +291,23 @@ _SELECT = (
     "LEFT JOIN users u ON u.id = e.user_id "
     "WHERE entries_fts MATCH ? AND e.project_id = ?"
 )
-# The label filter, in one place: the ranked branch here and the unranked listing in
-# app.py must agree on what `?type=` MEANS, so they share the fragment instead of
-# each carrying a copy. It appends to a WHERE whose entries table is aliased `e`, and
-# binds one parameter (the label).
+# The label filter, in one place: the ranked and the unranked listing must agree on what
+# `?type=` MEANS, so they share the fragment instead of each carrying a copy. It appends
+# to a WHERE whose entries table is aliased `e`, and binds one parameter (the label).
 ITEM_TYPE_FILTER_SQL = (
     " AND EXISTS (SELECT 1 FROM entry_item_types t "
     "WHERE t.entry_id = e.id AND t.item_type = ?)"
 )
 _SINCE_CLAUSE = " AND e.created_at > ?"
 _ORDER = " ORDER BY rank ASC, e.created_at DESC, e.id DESC LIMIT ?"
+# The unranked listing: the same seven fields, newest first.
+_LIST_SELECT = (
+    "SELECT e.id, e.session_id, e.created_at, e.covered_from, e.covered_to, "
+    "e.content_md, u.name AS author "
+    "FROM entries e LEFT JOIN users u ON u.id = e.user_id "
+    "WHERE e.project_id = ?"
+)
+_LIST_ORDER = " ORDER BY e.created_at DESC, e.id DESC LIMIT ?"
 
 
 def _is_expression(q: str) -> bool:
@@ -285,20 +353,94 @@ def _fts_expression(q: str) -> str:
     return " ".join('"' + word.replace('"', '""') + '"' for word in words)
 
 
+def any_term_expression(q: str) -> str | None:
+    """The MATCH value that finds ANY of the query's words, or ``None`` when there is no
+    such looser reading: the query is an expression (its operators already say how its
+    terms combine) or a single word (any of one word is all of it).
+
+    The words are quoted exactly as `_fts_expression` quotes them and joined by ``OR``,
+    so the any-term reading is the same words, only combined the other way.
+    """
+    expression = _fts_expression(q)    # validates; raises InvalidQuery like a search
+    if _is_expression(q.strip()):
+        return None
+    words = expression.split(" ")
+    return " OR ".join(words) if len(words) > 1 else None
+
+
+def _narrow(conn: storage.Connection, sql: str, params: list, scope: access.Scope,
+            item_type: str | None, since: str | None) -> str:
+    """``sql`` (entries aliased ``e``) with the scope and the optional filters added to
+    its WHERE; ``params`` gains what they bind."""
+    in_scope, scope_params = scope.where("e.project_id").on(conn)
+    sql += f" AND {in_scope}"
+    params.extend(scope_params)
+    if item_type is not None:
+        # Server-side filter (never a post-filter of a page): entries with no label
+        # rows — everything written before Block T — simply do not match.
+        sql += ITEM_TYPE_FILTER_SQL
+        params.append(item_type)
+    if since:
+        sql += _SINCE_CLAUSE
+        params.append(since)
+    return sql
+
+
+def list_entries(
+    conn: storage.Connection,
+    scope: access.Scope,
+    project_id: int,
+    *,
+    item_type: str | None = None,
+    since: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+) -> tuple[list[storage.Row], bool]:
+    """The unranked listing: ``(rows, has_more)``, newest first; no row when the project
+    is outside ``scope``. The filters and the limit are those of :func:`search_entries`."""
+    if item_type is not None and item_type not in ITEM_TYPES:
+        raise ValueError("item_type must be one of ITEM_TYPES")
+    limit = max(1, min(int(limit), MAX_LIMIT))
+    params: list = [project_id]
+    sql = _narrow(conn, _LIST_SELECT, params, scope, item_type, since) + _LIST_ORDER
+    params.append(limit + 1)
+    rows = storage.query(conn, sql, params)
+    return rows[:limit], len(rows) > limit
+
+
+def index_entry(conn: storage.Connection, entry_id: int, content_md: str) -> None:
+    """Index a just-inserted entry, in the caller's transaction (a trigger on SQLite)."""
+    if storage.is_postgres(conn):
+        from server import pg_search  # function-level: it imports the driver and this module
+
+        conn.call(pg_search.index_entry, entry_id, content_md)
+
+
+def on_postgres(conn: storage.PostgresConnection, operation: str, among, expression: str,
+                **filters):
+    """``pg_search.entries`` or ``pg_search.items``, all of it reading one committed state."""
+    from server import pg_search
+
+    return conn.snapshot(getattr(pg_search, operation), among, expression, **filters)
+
+
 def search_entries(
-    conn: sqlite3.Connection,
+    conn: storage.Connection,
+    scope: access.Scope,
     project_id: int,
     q: str,
     *,
     item_type: str | None = None,
     since: str | None = None,
     limit: int = DEFAULT_LIMIT,
-) -> tuple[list[sqlite3.Row], bool]:
-    """BM25-ranked hits with snippet/rank. Raises InvalidQuery on FTS5 syntax errors.
+    any_term: bool = False,
+) -> tuple[list[storage.Row] | list[dict], bool]:
+    """BM25-ranked hits with snippet/rank, none when the project is outside ``scope``.
+    Raises InvalidQuery on FTS5 syntax errors.
 
     ``q`` is a user query, mapped to a MATCH expression by `_fts_expression`; it is
     always bound, never concatenated. Rows carry the seven frozen entry fields plus
-    ``snippet`` and ``rank`` (bm25: negative, ascending = best first). ``item_type``
+    ``snippet`` and ``rank`` (negative, ascending = best first: bm25 when ``scope`` is
+    everything, else ``-1/position``). ``item_type``
     must belong to `ITEM_TYPES`; ``since`` and ``limit`` behave as in the unranked
     listing, and ``has_more`` is decided by reading one row past ``limit``.
     """
@@ -308,21 +450,30 @@ def search_entries(
         # in the closed vocabulary can only be a bug or an injection attempt.
         raise ValueError("item_type must be one of ITEM_TYPES")
     limit = max(1, min(int(limit), MAX_LIMIT))
+    # Before any return: a value that is not a Scope is an error whatever `q` is (D25).
+    narrowed: list = []
+    sql = _narrow(conn, _SELECT, narrowed, scope, item_type, since) + _ORDER
     match_expression = _fts_expression(q)  # raises InvalidQuery before any DB work
+    if any_term:
+        loose = any_term_expression(q)
+        if loose is None:
+            return [], False
+        match_expression = loose
+    if storage.is_postgres(conn):
+        if project_id not in scope:
+            from server import pg_search_query
 
-    sql = _SELECT
-    params: list = [_SNIPPET_OPEN, _SNIPPET_CLOSE, _SNIPPET_ELLIPSIS, _SNIPPET_TOKENS,
-                    match_expression, project_id]
-    if item_type is not None:
-        sql += ITEM_TYPE_FILTER_SQL
-        params.append(item_type)
-    if since:
-        sql += _SINCE_CLAUSE
-        params.append(since)
-    sql += _ORDER
+            # No statement runs, and a malformed expression is refused as inside the scope.
+            pg_search_query.parse(match_expression, "content_md")
+            return [], False
+        rows, has_more = on_postgres(conn, "entries", project_id, match_expression,
+                                     item_type=item_type, since=since, limit=limit)
+        return _positions(scope, rows), has_more
+
     # One row over the limit: the cheapest honest `has_more` (same trick as the
     # unranked listing).
-    params.append(limit + 1)
+    params = [_SNIPPET_OPEN, _SNIPPET_CLOSE, _SNIPPET_ELLIPSIS, _SNIPPET_TOKENS,
+              match_expression, project_id, *narrowed, limit + 1]
 
     # A cursor-level row_factory keeps the caller's connection untouched: callers
     # that opened their own plain connection still get mapping-style rows.
@@ -339,7 +490,16 @@ def search_entries(
         cur.close()
 
     has_more = len(rows) > limit
-    return rows[:limit], has_more
+    return _positions(scope, rows[:limit]), has_more
+
+
+def _positions(scope: access.Scope, rows: list) -> list:
+    """``rows``, best first, with the position in place of ``rank`` unless ``scope`` is
+    everything. bm25 on SQLite weighs a word by its frequency in the index of every project,
+    so the number would tell how often the entries outside the scope hold it (D27)."""
+    if scope.everything:
+        return rows
+    return [{**dict(row), "rank": -1 / position} for position, row in enumerate(rows, start=1)]
 
 
 def _is_infrastructure_error(exc: sqlite3.OperationalError) -> bool:

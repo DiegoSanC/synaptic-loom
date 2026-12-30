@@ -5,11 +5,15 @@ Oracle properties: the REAL boundary (AGENTS.md §10). The stack under test is t
 own ``deploy/compose/docker-compose.yml`` and ``Caddyfile``, brought up with a real
 ``docker compose up --build`` of the repo's own ``Dockerfile``, a real Caddy and a real
 named volume. The ONLY layer on top is ``compose.goal.yml`` next to this file, and it
-changes exactly two things, both because a test host cannot do otherwise:
+changes exactly three things, because a test host cannot do otherwise:
 
 * Caddy publishes on a free LOOPBACK port instead of the host's 80/443.
 * The ``edge`` network gets a fixed subnet, so each client container gets a literal
   address (``docker run --ip``) and the audit line is checked against that literal.
+* The ``backend`` network, with Caddy's address on it and ``FORWARDED_ALLOW_IPS``, moves
+  from the production ``10.217.17.0/24`` into ``172.16.0.0/12``: a test host can route
+  ``10.0.0.0/8`` to a VPN. The production addresses are graded on the rendered
+  file, and one test proves that the move changes nothing but the prefix.
 
 TLS is not stubbed. ``LOOM_DOMAIN=loom.localhost`` is a name Caddy's automatic HTTPS
 issues from its own internal CA (a public ACME CA can neither be reached nor validate a
@@ -74,15 +78,17 @@ SERVER = "loom"                      # docker-compose.yml service names
 PROXY = "caddy"
 BACKUP = "backup"                    # D18 (wave s grades it)
 INTERNAL_PORT = 8080                 # Dockerfile CMD --port / EXPOSE
-DB_PATH = "/data/loom.db"            # Dockerfile ENV LOOM_DB, fly.toml [env]
+DB_PATH = "/data/loom.db"            # docker-compose.yml services.loom.environment.LOOM_DB
 BACKEND_SUBNET = "10.217.17.0/24"    # docker-compose.yml networks.backend
 CADDY_BACKEND_IP = "10.217.17.2"     # caddy's ipv4_address == FORWARDED_ALLOW_IPS
-EDGE_SUBNET = "10.217.18.0/24"       # compose.goal.yml networks.edge
-CADDY_EDGE_IP = "10.217.18.2"
+# What the live stack uses: compose.goal.yml (test/waves/README.md says why these).
+GOAL_BACKEND_SUBNET = "172.16.217.0/24"
+GOAL_CADDY_BACKEND_IP = "172.16.217.2"
+CADDY_EDGE_IP = "172.16.218.2"
 CLIENT_A, CLIENT_B, CLIENT_SPOOF, CLIENT_BLOCKED, CLIENT_DIRECT = (
-    "10.217.18.11", "10.217.18.12", "10.217.18.13", "10.217.18.14", "10.217.18.15")
+    "172.16.218.11", "172.16.218.12", "172.16.218.13", "172.16.218.14", "172.16.218.15")
 # A container on `backend` that is NOT Caddy (outside the backend ip_range, like Caddy's).
-BACKEND_INTRUDER = "10.217.17.20"
+BACKEND_INTRUDER = "172.16.217.20"
 DOMAIN = "loom.localhost"
 GRACE_S = 30                         # docker-compose.yml stop_grace_period
 MIN_SHUTDOWN_HEADROOM_S = 5          # over the CMD's --timeout-graceful-shutdown (wave m)
@@ -119,15 +125,20 @@ def _no_env_file(tmp_path_factory) -> Path:
 # --------------------------------------------------------------------------- #
 # The production file as Compose renders it — no override                      #
 # --------------------------------------------------------------------------- #
-@pytest.fixture(scope="session")
-def rendered(tmp_path_factory) -> dict:
+def _render(tmp_path_factory, *layers: Path) -> dict:
     _require_tool("docker", "`docker compose config` renders the file this wave grades")
     env = {k: v for k, v in os.environ.items() if not k.startswith("LOOM_")}
-    env["LOOM_DOMAIN"] = "loom.example.com"
+    env.update(LOOM_DOMAIN="loom.example.com", GOAL_R_HTTPS_PORT="8443")
+    files = [arg for layer in (COMPOSE_FILE, *layers) for arg in ("-f", str(layer))]
     done = _run(["docker", "compose", "--env-file", str(_no_env_file(tmp_path_factory)),
-                 "-f", str(COMPOSE_FILE), "config", "--format", "json"], env=env)
+                 *files, "config", "--format", "json"], env=env)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
+
+
+@pytest.fixture(scope="session")
+def rendered(tmp_path_factory) -> dict:
+    return _render(tmp_path_factory)
 
 
 def test_only_caddy_is_published_and_the_server_has_no_host_port(rendered):
@@ -164,6 +175,17 @@ def test_the_server_trusts_forwarded_headers_from_caddy_alone(rendered):
     caddy = ipaddress.ip_address(CADDY_BACKEND_IP)
     assert caddy in ipaddress.ip_network(config["subnet"])
     assert caddy not in ipaddress.ip_network(config["ip_range"]), config
+
+
+def test_the_live_stack_is_the_production_one_with_another_prefix(rendered, tmp_path_factory):
+    """What the live tests prove of the trusted address holds for the production file only if
+    the layer moves the addresses and nothing else."""
+    live = json.loads(json.dumps(_render(tmp_path_factory, GOAL_OVERRIDE))
+                      .replace("172.16.217.", "10.217.17."))
+    live["networks"]["edge"]["ipam"] = rendered["networks"]["edge"]["ipam"]
+    live["services"][PROXY]["ports"] = rendered["services"][PROXY]["ports"]
+    live["services"][PROXY]["networks"]["edge"] = rendered["services"][PROXY]["networks"]["edge"]
+    assert live == rendered
 
 
 def test_the_database_lives_on_a_named_volume_at_data(rendered):
@@ -317,6 +339,24 @@ def stack(tmp_path_factory):
         live.compose("down", "-v", "--rmi", "local", "--remove-orphans", timeout=600)
 
 
+def _networks_of(project: str) -> dict[str, list[str]]:
+    listed = _docker("network", "ls", "--filter", f"label=com.docker.compose.project={project}",
+                     "--format", "{{.Name}}")
+    assert listed.returncode == 0, listed.stderr
+    return {name: _docker("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}",
+                          name).stdout.split() for name in listed.stdout.split()}
+
+
+def test_every_network_of_the_stack_is_inside_172_16(stack):
+    """A test host can route 10.0.0.0/8 and 192.168.0.0/16 to a VPN, and a Docker
+    network on top of one cuts that host's containers off from it."""
+    networks = _networks_of(stack.project)
+    assert set(networks) == {f"{stack.project}_edge", f"{stack.project}_backend"}, networks
+    for name, subnets in networks.items():
+        assert subnets and all(ipaddress.ip_network(s).subnet_of(ipaddress.ip_network(
+            "172.16.0.0/12")) for s in subnets), (name, subnets)
+
+
 def test_health_is_served_through_caddy_over_verified_tls(stack):
     health, redirect = stack.client(CLIENT_A, [
         {"url": _url("/api/health")},
@@ -339,8 +379,8 @@ def test_the_server_cannot_be_reached_except_through_caddy(stack):
                         "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
                         stack.container(SERVER))
     server_ips = inspected.stdout.split()
-    assert server_ips and all(ipaddress.ip_address(ip) in ipaddress.ip_network(BACKEND_SUBNET)
-                              for ip in server_ips), server_ips
+    backend = ipaddress.ip_network(GOAL_BACKEND_SUBNET)
+    assert server_ips and all(ipaddress.ip_address(ip) in backend for ip in server_ips), server_ips
     attempts = [{"url": f"http://{SERVER}:{INTERNAL_PORT}/api/health", "timeout": 3}]
     attempts += [{"url": f"http://{ip}:{INTERNAL_PORT}/api/health", "timeout": 3}
                  for ip in server_ips]
@@ -357,7 +397,7 @@ def test_two_clients_get_separate_failure_windows(stack):
     ips = _audit_ips(stack.server_log())
     assert ips.count(CLIENT_A) == AUTH_FAILURE_LIMIT + 1, ips
     assert ips.count(CLIENT_B) == 1, ips
-    assert CADDY_BACKEND_IP not in ips, "the proxy's address must never key the window"
+    assert GOAL_CADDY_BACKEND_IP not in ips, "the proxy's address must never key the window"
 
 
 def test_spoofed_forwarding_headers_neither_reset_the_window_nor_reach_the_log(stack):
@@ -401,8 +441,8 @@ def test_a_valid_token_from_a_blocked_address_still_works(stack):
 def test_an_unknown_client_ip_source_refuses_to_start(stack):
     name = f"loom-goal-r-bogus-{uuid.uuid4().hex[:8]}"
     try:
-        done = _docker("run", "--rm", "--name", name, "-e", "LOOM_CLIENT_IP_SOURCE=bogus",
-                       stack.image, timeout=120)
+        done = _docker("run", "--rm", "--name", name, "-e", f"LOOM_DB={DB_PATH}",
+                       "-e", "LOOM_CLIENT_IP_SOURCE=bogus", stack.image, timeout=120)
     finally:
         _docker("rm", "-f", name, timeout=120)
     assert done.returncode != 0, "the server must not start on an unknown source"

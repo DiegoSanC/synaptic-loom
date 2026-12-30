@@ -1,0 +1,71 @@
+# Synaptic Loom on one host, on a PostgreSQL database you already have.
+#
+#   your TLS proxy ──▶ 127.0.0.1:8080 ──▶ loom ──▶ PostgreSQL (LOOM_DATABASE_URL)
+#
+# A complete example, not a layer on docker-compose.yml: that file is the SQLite
+# deployment, with Caddy and its own backups. The two are separate Compose projects and
+# separate logbooks, and nothing copies entries from one to the other.
+#
+# This file runs no database and keeps no data: no data volume, and nothing to back up on
+# this host. Your PostgreSQL holds the logbook, and backing it up is your job
+# (docs/POSTGRES-BACKUP.md).
+#
+# Usage (docs/DATABASE.md has the whole procedure). In `.env` next to this file, mode 0600
+# and gitignored:
+#
+#   COMPOSE_FILE=compose.postgresql.yml
+#   LOOM_DATABASE_URL='<your PostgreSQL URL, in single quotes>'
+#
+# then `docker compose up -d --build --wait`. The first line makes every `docker compose`
+# command in this directory use this file. The single quotes keep Compose from reading a
+# `$` in the password as a variable.
+#
+# The URL is a secret. It reaches the server through the container's environment, which
+# `docker inspect` and `docker compose config` print: do not paste their output anywhere.
+
+name: loom-postgresql
+
+services:
+  loom:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      LOOM_DATABASE_URL: ${LOOM_DATABASE_URL:?put your PostgreSQL URL in .env, see docs/DATABASE.md}
+      # The origin people open, e.g. https://loom.example.com: `admin.py invite` builds its
+      # links from it and the web UI's writes need it. With no value here Compose passes it
+      # on only if .env has it.
+      LOOM_PUBLIC_URL:
+      # `peer` sees Docker's gateway for every request that comes through the published
+      # port. Behind a TLS proxy on this host, set a header that the proxy overwrites
+      # (header:x-real-ip): docs/DATABASE.md.
+      LOOM_CLIENT_IP_SOURCE: ${LOOM_CLIENT_IP_SOURCE:-peer}
+    # The CA certificate that signed your PostgreSQL server's: `verify-full` needs it. Name
+    # the file on this host in .env, and in the URL its path in the container
+    # (sslrootcert=/etc/loom/postgresql-ca.crt): docs/DATABASE.md. With no file named,
+    # /dev/null stands in: it holds no certificate, so a URL that asks for one is refused.
+    volumes:
+      - type: bind
+        source: ${LOOM_DATABASE_CA_FILE:-/dev/null}
+        target: /etc/loom/postgresql-ca.crt
+        read_only: true
+        bind:
+          create_host_path: false     # a wrong name is an error, not a new directory
+    # Loopback only: this port is plain HTTP, and every request carries a token. Put a TLS
+    # proxy in front of it; do not publish it on another address.
+    ports:
+      - "127.0.0.1:${LOOM_PORT:-8080}:8080"
+    # STRICTLY above the Dockerfile CMD's `--timeout-graceful-shutdown 25`: Docker SIGKILLs
+    # this long after SIGTERM.
+    stop_grace_period: 30s
+    # Health does not read the database. A database that does not answer at startup stops
+    # the server instead, and `restart` tries again.
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s

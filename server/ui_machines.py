@@ -12,16 +12,15 @@ is a renewal chain, the connected component over ``replaced_by`` that
 """
 from __future__ import annotations
 
-import sqlite3
 
 from fastapi import Request
 from starlette.responses import RedirectResponse
 
-from server import auth, auth_events, db, public_url
+from server import auth, auth_events, db, public_url, storage
 from server.ui_pages import _page, _write, not_found, render, write_transaction
 
 
-def chains(conn: sqlite3.Connection, user_id: int, now: str) -> list[dict]:
+def chains(conn: storage.Connection, user_id: int, now: str) -> list[dict]:
     """One dict per chain of ``user_id``, oldest first: ``id`` (its first token, which
     names it in the Revoke form), ``name``, ``created`` and ``renewed`` (the first and the
     newest ``issued_at``), ``expires`` and ``state`` (``live``, ``expired`` or
@@ -30,7 +29,7 @@ def chains(conn: sqlite3.Connection, user_id: int, now: str) -> list[dict]:
         "SELECT id, device_name, issued_at, expires_at, revoked_at, replaced_by "
         "FROM device_tokens WHERE user_id = ? ORDER BY id", (user_id,)).fetchall()
     by_id = {row["id"]: row for row in rows}
-    members: dict[int, list[sqlite3.Row]] = {}
+    members: dict[int, list[storage.Row]] = {}
     for row in rows:
         head, walked = row, {row["id"]}
         while head["replaced_by"] in by_id and head["replaced_by"] not in walked:

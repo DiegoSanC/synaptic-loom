@@ -5,21 +5,34 @@
 # 2. The `edge` network gets a fixed subnet and Caddy a fixed address on it, so the client
 #    containers the wave starts can be given literal addresses (`docker run --ip`) and the
 #    audit line can be checked against those literals.
+# 3. The `backend` network moves to 172.16.217.0/24, with Caddy's address and
+#    FORWARDED_ALLOW_IPS moved with it as the production file's comment requires. A test
+#    host can route 10.0.0.0/8 to a VPN (test/waves/README.md, "Subnets").
 #
 # TLS is NOT overridden: the wave sets LOOM_DOMAIN=loom.localhost, a name for which Caddy's
 # automatic HTTPS issues from its own internal CA instead of ACME (a public CA cannot be
 # reached, nor can it validate a name, from a test host). The Caddyfile is the real one.
 services:
+  loom:
+    environment:
+      FORWARDED_ALLOW_IPS: 172.16.217.2
   caddy:
     ports: !override
       - "127.0.0.1:${GOAL_R_HTTPS_PORT:?}:443"
     networks:
       edge:
-        ipv4_address: 10.217.18.2
+        ipv4_address: 172.16.218.2
+      backend:
+        ipv4_address: 172.16.217.2
 
 networks:
   edge:
     ipam:
       config:
-        - subnet: 10.217.18.0/24
-          ip_range: 10.217.18.128/25
+        - subnet: 172.16.218.0/24
+          ip_range: 172.16.218.128/25
+  backend:
+    ipam:
+      config: !override
+        - subnet: 172.16.217.0/24
+          ip_range: 172.16.217.128/25

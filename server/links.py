@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import sqlite3
 
+from server import storage
+
 LINK_KINDS = ("supersedes", "duplicates")
 
 # Derived statuses (never stored). Precedence is fixed by the contract: an incoming
@@ -135,23 +137,18 @@ def _verify_unique_triple(conn: sqlite3.Connection) -> None:
     )
 
 
-def _link_rows(conn: sqlite3.Connection, entry_ids: list[int]) -> list[sqlite3.Row]:
+def _link_rows(conn: storage.Connection, entry_ids: list[int]) -> list[storage.Row]:
     """Every link touching one of ``entry_ids``, in a stable order, chunked."""
-    rows: list[sqlite3.Row] = []
-    cur = conn.cursor()
-    cur.row_factory = sqlite3.Row
-    try:
-        for start in range(0, len(entry_ids), _ID_CHUNK):
-            chunk = entry_ids[start:start + _ID_CHUNK]
-            marks = ", ".join("?" for _ in chunk)
-            rows.extend(cur.execute(
-                "SELECT from_entry, to_entry, kind, rationale, created_at "
-                f"FROM entry_links WHERE from_entry IN ({marks}) OR to_entry IN ({marks}) "
-                "ORDER BY id",
-                (*chunk, *chunk),
-            ).fetchall())
-    finally:
-        cur.close()
+    rows: list[storage.Row] = []
+    for start in range(0, len(entry_ids), _ID_CHUNK):
+        chunk = entry_ids[start:start + _ID_CHUNK]
+        marks = ", ".join("?" for _ in chunk)
+        rows.extend(storage.query(
+            conn,
+            "SELECT from_entry, to_entry, kind, rationale, created_at "
+            f"FROM entry_links WHERE from_entry IN ({marks}) OR to_entry IN ({marks}) "
+            "ORDER BY id",
+            (*chunk, *chunk)))
     return rows
 
 
@@ -171,7 +168,7 @@ def derive_status(links_in: list[dict]) -> str:
 
 
 def links_for_entries(
-    conn: sqlite3.Connection, entry_ids: list[int]
+    conn: storage.Connection, entry_ids: list[int]
 ) -> dict[int, dict]:
     """{entry_id: {"links_in":[...], "links_out":[...], "status": "..."}}.
 

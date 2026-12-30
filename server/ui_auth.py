@@ -28,6 +28,8 @@ import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+from server import storage
+
 SESSION_COOKIE = "loom_ui"
 DEFAULT_LOGIN_CODE_TTL_S = 120
 DEFAULT_SESSION_TTL_S = 7 * 86400
@@ -113,7 +115,7 @@ def _now() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def issue_login_code(conn: sqlite3.Connection, user_id: int,
+def issue_login_code(conn: storage.Connection, user_id: int,
                      device_token_id: int | None) -> tuple[str, str]:
     """Insert and commit one login code; returns ``(code, expires_at)``.
 
@@ -134,7 +136,7 @@ def issue_login_code(conn: sqlite3.Connection, user_id: int,
     return code, expires_at
 
 
-def open_session(conn: sqlite3.Connection, code: str, *,
+def open_session(conn: storage.Connection, code: str, *,
                  client_ip: str | None = None) -> dict | None:
     """Burn ``code`` and mint the UI session it pays for, in ONE transaction, which also
     records ``ui_signin`` (D20, §6.4) from ``client_ip``.
@@ -159,7 +161,7 @@ def open_session(conn: sqlite3.Connection, code: str, *,
         "AND expires_at > ?", (code_hash, now_iso),
     ).fetchone() is None:
         return None
-    conn.execute("BEGIN IMMEDIATE")
+    storage.begin_write(conn)
     try:
         row = conn.execute(
             "SELECT c.id, c.user_id, c.device_token_id, u.active, "
@@ -178,7 +180,8 @@ def open_session(conn: sqlite3.Connection, code: str, *,
         if row["device_token_id"] is not None:
             expires = min(expires, _parse(row["device_expires_at"]))
         session = secrets.token_urlsafe(32)
-        cur = conn.execute(
+        session_id = storage.insert(
+            conn,
             "INSERT INTO ui_sessions (user_id, device_token_id, session_hash, created_at, "
             "expires_at) VALUES (?, ?, ?, ?, ?)",
             (row["user_id"], row["device_token_id"], db.hash_token(session), now_iso,
@@ -194,7 +197,7 @@ def open_session(conn: sqlite3.Connection, code: str, *,
         raise
     return {"session": session, "max_age": int((expires - now).total_seconds()),
             "user_id": row["user_id"], "device_token_id": row["device_token_id"],
-            "ui_session_id": cur.lastrowid}
+            "ui_session_id": session_id}
 
 
 _SESSION_SELECT = (
@@ -205,7 +208,7 @@ _SESSION_SELECT = (
 )
 
 
-def _session_dict(row: sqlite3.Row | None) -> dict | None:
+def _session_dict(row: storage.Row | None) -> dict | None:
     if row is None:
         return None
     return {"ui_session_id": row["id"], "user_id": row["user_id"], "name": row["name"],
@@ -215,7 +218,7 @@ def _session_dict(row: sqlite3.Row | None) -> dict | None:
             "device_expires_at": row["device_expires_at"]}
 
 
-def lookup_session(conn: sqlite3.Connection, session: str) -> dict | None:
+def lookup_session(conn: storage.Connection, session: str) -> dict | None:
     """The session behind a cookie value, or ``None`` when no row has its hash.
 
     Returns ``{"ui_session_id", "user_id", "name", "active", "expires_at",
@@ -229,7 +232,7 @@ def lookup_session(conn: sqlite3.Connection, session: str) -> dict | None:
                                       (db.hash_token(session),)).fetchone())
 
 
-def reread_session(conn: sqlite3.Connection, ui_session_id: int) -> dict | None:
+def reread_session(conn: storage.Connection, ui_session_id: int) -> dict | None:
     """:func:`lookup_session` by row id: a write reads its session again under its own
     write lock (D20, §6.4), after the gate let it in."""
     return _session_dict(conn.execute(_SESSION_SELECT + "WHERE s.id = ?",
@@ -254,7 +257,7 @@ def session_refusal(session: dict | None, now: str) -> str | None:
     return None
 
 
-def renew_session(conn: sqlite3.Connection, session: dict) -> int | None:
+def renew_session(conn: storage.Connection, session: dict) -> int | None:
     """Slide a live ``session`` (from :func:`lookup_session`) to a full TTL from now,
     never past its device token's expiry; returns the cookie's new ``max_age``, or
     ``None`` when it was renewed less than :data:`SESSION_RENEW_STEP_S` ago.
@@ -289,7 +292,7 @@ def csrf_token(session: str) -> str:
     return hmac.new(session.encode(), b"csrf", hashlib.sha256).hexdigest()
 
 
-def end_sessions(conn: sqlite3.Connection, *, session_id: int | None = None,
+def end_sessions(conn: storage.Connection, *, session_id: int | None = None,
                  user_id: int | None = None,
                  device_token_ids: list[int] | None = None) -> int:
     """Delete UI sessions, selected by exactly one of: one session id, every session of

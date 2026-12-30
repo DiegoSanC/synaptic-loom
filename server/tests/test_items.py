@@ -6,7 +6,7 @@ it again changes nothing, and the item index always agrees with the item table.
 """
 import sqlite3
 
-from server import db, items
+from server import access, db, items
 
 
 def _objects(conn: sqlite3.Connection) -> set[str]:
@@ -115,7 +115,8 @@ def test_one_active_link_per_pair_and_kind_but_history_may_repeat(tmp_path):
             pass
         else:
             raise AssertionError("two active copies of one item link")
-        [status] = [i["status"] for i in items.items_for_entries(conn, 1, [1])]
+        [status] = [i["status"] for i in items.items_for_entries(
+            conn, access.EVERYTHING, 1, [1])]
         assert status == "superseded"
     finally:
         conn.close()

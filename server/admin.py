@@ -1,7 +1,8 @@
 """Server administration CLI: users, invitations and device tokens.
 
-Runs as `python -m server.admin <subcommand>`. The DB path comes from the `LOOM_DB`
-environment variable (default `./loom.db`) — the same one app.py uses.
+Runs as `python -m server.admin <subcommand>`, on the database the environment selects
+(`LOOM_DATABASE_URL`, or `LOOM_DB` for a SQLite file; `server/storage.py`) — the same one
+app.py uses.
 
     python -m server.admin invite --email dev2@example.test --name dev2 [--ttl 24h] [--public-url URL]
     python -m server.admin listdevices [--email dev2@example.test]
@@ -13,6 +14,9 @@ environment variable (default `./loom.db`) — the same one app.py uses.
     python -m server.admin promote --email dev2@example.test    # D20: the first admin
     python -m server.admin demote --email dev2@example.test
     python -m server.admin listusers
+    python -m server.admin extracts --remote github.com/org/repo off [--purge]   # D22
+    python -m server.admin extracts --remote github.com/org/repo on
+    python -m server.admin access-requirement [--clear]         # D27
 
 `invite` is the onboarding path (issue #20): it prints a single-use enrolment code that
 `loom enroll` exchanges, on the engineer's machine, for that machine's own device token.
@@ -23,13 +27,24 @@ When the server's public URL is known (D19) it also prints the invitation link,
 `promote`/`demote` set ``users.role`` (D20) and are the only commands here that write an
 ``auth_events`` row, with a ``NULL`` actor. Neither they nor `deactivate` ever leave the
 server without an active admin once it has one.
+
+`extracts` turns a project's ``store_extracts`` (D22) on or off: off, the project's next
+entries are stored without their redacted extract; ``--purge`` also deletes the extracts
+already stored for it and rewrites the database file (``extracts.rewrite_database``), so
+that neither the file nor its WAL keeps their bytes. It exits 1 when the rewrite could not
+finish; running it again completes it. On PostgreSQL it rewrites the table of the extracts
+(``extracts.rewrite_table``), with the same exit codes.
+
+`access-requirement` prints the access policy (D27) without which a server refuses to start
+on this database, if it requires one. ``--clear`` removes the requirement: it is the way out
+for whoever stops using the plugin that provides the policy.
 """
 import argparse
 import secrets
-import sqlite3
 import sys
 
-from server import auth, db, public_url
+from server import access, auth, db, extracts, public_url, storage
+from server.normalize import normalize
 
 
 def _adduser(args: argparse.Namespace) -> int:
@@ -37,15 +52,19 @@ def _adduser(args: argparse.Namespace) -> int:
     try:
         token = secrets.token_urlsafe(32)  # 32 bytes of entropy, url-safe
         try:
-            cur = conn.execute(
+            user_id = storage.insert(
+                conn,
                 "INSERT INTO users (name, email, token_hash, active, created_at) VALUES (?, ?, ?, 1, ?)",
                 (args.name, args.email, db.hash_token(token), db.iso_now()),
             )
             conn.commit()
-        except sqlite3.IntegrityError:
+        except storage.INTEGRITY_ERRORS as exc:
+            conn.rollback()
+            if not storage.already_stored(conn, exc, "users", args.email):
+                raise
             print(f"error: a user with email {args.email!r} already exists", file=sys.stderr)
             return 1
-        print(f"User created: id={cur.lastrowid} name={args.name} email={args.email}")
+        print(f"User created: id={user_id} name={args.name} email={args.email}")
         print()
         print("  TOKEN (shown ONLY ONCE — save it now, it cannot be recovered):")
         print(f"    {token}")
@@ -213,10 +232,77 @@ def _listusers(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _extracts(args: argparse.Namespace) -> int:
+    if args.purge and args.state != "off":
+        args.parser.error("--purge goes with 'off'")
+    try:
+        canonical = normalize(args.remote)
+    except ValueError:
+        print(f"error: {args.remote!r} is not a git remote", file=sys.stderr)
+        return 1
+    conn = db.init_db()
+    try:
+        row = conn.execute("SELECT id FROM projects WHERE canonical_remote = ?",
+                           (canonical,)).fetchone()
+        if row is None:
+            print(f"error: no project registered for remote {canonical!r}", file=sys.stderr)
+            return 1
+        conn.execute("UPDATE projects SET store_extracts = ? WHERE id = ?",
+                     (1 if args.state == "on" else 0, row["id"]))
+        purged = extracts.purge(conn, row["id"]) if args.purge else None
+        conn.commit()
+        print(f"Extracts {args.state} for {canonical}.")
+        if purged is None:
+            return 0
+        print(f"Deleted {purged} stored extract(s).")
+        if storage.is_postgres(conn):
+            unfinished = extracts.rewrite_table(conn)
+            if unfinished:
+                print(f"error: the table of the extracts was not rewritten: {unfinished}. Its "
+                      "files may still hold the deleted extracts' bytes. When no backup or "
+                      "other long transaction is open, run the same command again.",
+                      file=sys.stderr)
+                return 1
+            print("Rewrote their table: its files no longer hold their bytes. PostgreSQL's "
+                  "write-ahead log, its archive, replicas and earlier backups keep them until "
+                  "their own retention removes them.")
+            return 0
+        if not extracts.rewrite_database(conn):
+            print("error: the database file could not be rewritten while another connection "
+                  "was reading it, so it may still hold the deleted extracts' bytes. "
+                  "Run the same command again.", file=sys.stderr)
+            return 1
+        print("Rewrote the database file: it no longer holds their bytes.")
+    finally:
+        conn.close()
+    return 0
+
+
+def _access_requirement(args: argparse.Namespace) -> int:
+    conn = db.init_db()
+    try:
+        required = access.requirement(conn)
+        if required is None:
+            print("No access policy is required to start a server on this database.")
+            return 0
+        print(f"A server starts on this database only with the access policy "
+              f"{required['policy']!r}, version {required['min_version']} or later "
+              f"(since {required['set_at']}).")
+        if args.clear:
+            print("Without that policy, every user of this server will read every project.")
+            conn.execute("DELETE FROM access_requirement")
+            conn.commit()
+            print("Requirement removed: a server without the policy starts on this database.")
+        return 0
+    finally:
+        conn.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m server.admin",
-        description="Synaptic Loom user administration (DB at $LOOM_DB, default ./loom.db).",
+        description="Synaptic Loom user administration (database: $LOOM_DATABASE_URL, "
+                    "or the SQLite file $LOOM_DB).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -275,12 +361,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_orphans.set_defaults(func=_revoke_orphans)
 
+    p_extracts = sub.add_parser(
+        "extracts", help="keep (on) or stop keeping (off) a project's redacted session extracts")
+    p_extracts.add_argument("--remote", required=True, help="the project's git remote")
+    p_extracts.add_argument("state", choices=("on", "off"))
+    p_extracts.add_argument("--purge", action="store_true",
+                            help="with off: also delete the extracts already stored")
+    p_extracts.set_defaults(func=_extracts, parser=p_extracts)
+
+    p_access = sub.add_parser(
+        "access-requirement",
+        help="show the access policy without which no server starts on this database")
+    p_access.add_argument("--clear", action="store_true",
+                          help="remove the requirement: a server without the policy starts, "
+                               "and every user reads every project")
+    p_access.set_defaults(func=_access_requirement)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (storage.ConfigError, storage.ConnectionFailed) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

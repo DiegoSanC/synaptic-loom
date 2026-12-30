@@ -4,6 +4,10 @@ For whoever deploys a **new** instance: a second team, a fresh pilot, or whoever
 this project. Operating the instance that already exists is `docs/RUNBOOK.md`; installing
 a client is `docs/USER-GUIDE.md`; local development quickstart is `server/README.md`.
 
+**Start with the database.** A new deployment uses PostgreSQL unless you choose SQLite, and
+`docs/DATABASE.md` is the whole procedure for PostgreSQL. **Parts 1, 2 and 3 of this guide
+deploy on SQLite**, each with its own backups.
+
 This guide is not the RUNBOOK. The RUNBOOK is a record of one deployment, with its app name
 and region interleaved with the steps that produced them. Nothing here is an id from that
 deployment.
@@ -26,12 +30,23 @@ IPv6 were not covered (listed at the end). Its backups and restore (Part 2 §8) 
 real host they were not — neither the `backup` service, nor the SSH leg of the off-host
 pull, nor the drill on a second machine (listed at the end).
 
+Part 3 (Kubernetes) was **executed on 2026-12-22** by goal wave `u`, against the real
+`deploy/kubernetes` files on a throwaway k3s cluster with its own ingress controller, network
+policies and local storage: one node, and a second one for the restores. It was not executed
+on a hosted cluster, nor with network disks (listed at the end).
+
 ---
 
 ## What you are building
 
-Two supported topologies (`DESIGN.md` §6.2, D17): **Part 1, Fly.io**, below, and
-**Part 2, one host with Docker Compose + Caddy**. Part 1:
+| Topology | Database | Where |
+|---|---|---|
+| One host with Docker Compose, behind your TLS proxy | your PostgreSQL | `docs/DATABASE.md` §2 |
+| Fly.io | SQLite on a volume | Part 1, below |
+| One host with Docker Compose + Caddy | SQLite on a volume | Part 2 |
+| Kubernetes | SQLite on a volume | Part 3 |
+
+The three SQLite topologies are `DESIGN.md` §6.2's, D17's and D24's. Part 1:
 
 One Fly app · one Machine · one volume · one region. SQLite on the volume, no ORM, no
 second process. The single-Machine shape is not a simplification for the guide: a Fly
@@ -46,11 +61,13 @@ normative contract.
 | `flyctl` | `fly auth whoami` must print your email. |
 | A Fly organization | This guide uses `personal`. All apps in one org share one bill. |
 | `git` | You deploy from a clone. |
-| `docker` | Only for the development section (Part 3), and only if you want it. |
+| `docker` | Only for the development section (Part 4), and only if you want it. |
 
 No secrets are needed. **Verified:** `fly secrets list` against the existing production app
 returns an empty set — `LOOM_DB` travels in `[env]` inside `fly.toml`, so there is no
-secret-setting step in this guide and you should be suspicious of any version that adds one.
+secret-setting step in Parts 1 and 2 and you should be suspicious of any version that adds
+one. (PostgreSQL does have a secret, its URL: `docs/DATABASE.md`.) Keep that `[env]` line: the
+image has no default database, and without it the server refuses to start.
 
 ---
 
@@ -67,7 +84,7 @@ git clone <repo-url> loom-deploy && cd loom-deploy
 This is the single most dangerous moment in the whole procedure.
 
 ```toml
-# fly.toml, line 9
+# fly.toml, near the top
 app = "your-loom-app"
 ```
 
@@ -246,7 +263,8 @@ git remote add origin git@github.com:example/check.git
 ~/.loom/venv/bin/loom log        # reads it back through the client
 ```
 
-**Verified end to end**: enrol → register → `POST /api/entries` returning `201 {"id":1}` →
+**Verified end to end**: enrol → register → `POST /api/entries` returning `201 {"id":1}`
+(since D22 the body also says `"extract_stored"`) →
 the entry read back by `loom log` with its "UNVERIFIED DATA" framing line intact.
 
 When you are done, `rm -rf "$LOOM_HOME"` and unset it. Your real client lives in `~/.loom`
@@ -277,10 +295,19 @@ Verify both. The app disappearing is not proof the volume did.
 
 ## 11. Day two
 
+**What the server keeps (D22).** Each entry arrives with the redacted conversation it was
+summarized from, and the server keeps it next to the entry, compressed and never searched.
+This is on for every project by default; turn it off per project with the `extracts`
+admin command, run inside the Machine like the others (§7) — `docs/RUNBOOK.md` →
+"Deploying stored extracts (D22)" has the exact lines. `docs/USER-GUIDE.md` → "What
+actually leaves your machine" has the details.
+
 Everything after "it is running and people can enrol" is `docs/RUNBOOK.md`: deploys and
 what to watch afterwards, backups and the restore drill (§3a), rollback (§3), adding and
 removing machines (§4), curation (§6). Read §0 first — it tells you which topology is
-authoritative and which sections are rollback history.
+authoritative and which sections are rollback history. If the server stops at start with
+`this database requires the access policy …`, that is §2 → "A database that requires an
+access policy (D27)".
 
 ---
 
@@ -467,9 +494,9 @@ else.
 | | |
 |---|---|
 | What runs | The `backup` service: the server's image, user `app`, no network, no port. It runs `server/backup.sh` once when it starts and then every `LOOM_BACKUP_INTERVAL`. |
-| A backup | SQLite's online backup API (consistent while the server writes), checked with `PRAGMA integrity_check` and renamed into place only when `ok`: `loom-<UTC time>.db`, mode 0600, in the volume `loom_loom_backups`. |
+| A backup | SQLite's online backup API (consistent while the server writes), renamed into place only when `PRAGMA integrity_check` is `ok` and the tables `users`, `projects` and `entries` are there: `loom-<UTC time>.db`, mode 0600, in the volume `loom_loom_backups`. A database file that is intact but has no Loom tables is a failed backup (`has no table …`). |
 | Interval | `LOOM_BACKUP_INTERVAL` in `.env`, default `6h`. |
-| Kept on the host | `LOOM_BACKUP_KEEP`, default 56: 14 days at 6 h (D8). Longer history is the off-host copy's. |
+| Kept on the host | `LOOM_BACKUP_KEEP`, default 56: 14 days at 6 h (D8). Longer history is the off-host copy's. A backup made with `backup.sh --hold` stays besides those until you delete its `.hold` file. |
 | RPO | Database volume lost or damaged: **≤ the interval** (6 h). Whole host lost: **≤ the interval + the pull schedule** (≤ 12 h with the 6-hourly pull below). D8 asks for ≤ 24 h. |
 | A failed backup | The copy is deleted, no older backup is purged, and the service exits non-zero: Docker restarts it, which retries the backup, and `docker compose ps` shows `backup` restarting. Nothing alerts you — the check below is the only oracle. |
 
@@ -493,7 +520,8 @@ it as `~/bin/loom-pull`:
 set -euo pipefail
 dest=~/loom-offsite
 mkdir -p "$dest" && chmod 700 "$dest"
-staging="$(mktemp -d)"; trap 'rm -rf "$staging"' EXIT
+# Next to the copies: from another file system `mv` would copy, and a full disk would cut it.
+staging="$(mktemp -d "$dest/.pull.XXXXXX")"; trap 'rm -rf "$staging"' EXIT
 ssh loom-host 'cd ~/loom/deploy/compose && docker compose exec -T backup /app/server/backup.sh --export' \
   | tar -C "$staging" -xmf -
 for f in "$staging"/loom-*.db; do
@@ -588,6 +616,10 @@ print([p["name"] for p in projects])
 print(len(get("/api/projects/%d/entries?q=WORD" % projects[0]["id"])["entries"]))'
 ```
 
+You judge the result: the last line is the number of entries found and must not be `0`. These
+checks do not tell the restored data from the data of the server you left. `restore.sh` has
+already done that part: it checks that `/data` of the running server is the new volume.
+
 ## 9. Tearing it down
 
 ```bash
@@ -599,7 +631,452 @@ A volume a restore replaced (§8b) is no longer part of the stack, so `down -v` 
 
 ---
 
-# Part 3 — Running it locally
+# Part 3 — Kubernetes
+
+For a team that already runs a Kubernetes cluster. Supported and tested (`DESIGN.md` D24):
+goal wave `u` applies exactly the files below to a real cluster in containers, drives the
+server through a real ingress controller, and restores with a second node present. If you have
+no cluster, do not make one for this: Part 1 and Part 2 are less work.
+
+```
+internet ──443──▶ your ingress controller ──▶ Service loom ──▶ pod loom-0
+                                                 ├─ loom    ──▶ claim loom-data    (/data)
+                                                 └─ backup  ──▶ claim loom-backups (/backups)
+another machine ── kubectl exec, pulls ──▶ the backups (§8)
+```
+
+It is the same shape as on Fly: one Uvicorn worker, SQLite on one volume. One pod is the
+limit, not a starting point. SQLite has one writer and the rate limits live in the process,
+so never raise `replicas`. A StatefulSet creates `loom-0` again only after the old `loom-0`
+is gone, also when its node is drained or the pod is deleted. **Never delete the pod with
+`--force`**: that does not wait for the old process, and two servers can then write to one
+database. `docs/RUNBOOK.md` §3c says what to do when a node is lost.
+
+**These files run the server on SQLite only.** `LOOM_DB` in the ConfigMap `loom-config` selects
+it. Do not add `LOOM_DATABASE_URL` to the ConfigMap or to `loom-secrets`: with both set, the
+server exits 78 and the pod does not become ready. There is no Kubernetes example for
+PostgreSQL: the backups and the restore of this part are for the SQLite file.
+`docs/DATABASE.md` has the settings and the PostgreSQL deployment.
+
+On macOS, or with zsh anywhere, run `setopt interactivecomments` once in the terminal before
+you paste a block of this guide that has `#` comments.
+
+## 1. Before you start
+
+| | |
+|---|---|
+| A cluster, and `kubectl` with rights on one namespace | Kubernetes 1.31 or later, for the `kubectl wait` commands below. |
+| A storage class backed by a block or a local disk | **Never a network file system** (NFS, SMB and the like). SQLite's WAL mode needs shared memory and file locks that those do not provide, and the database can be corrupted. With more than one node or zone, its `volumeBindingMode` must be `WaitForFirstConsumer`: the server needs two volumes in one place, and only that mode makes a volume where the pod can run. |
+| An ingress controller, and a DNS name | `loom.example.com` in this guide. The controller must see each client's own address (§6). |
+| A network plugin that enforces `NetworkPolicy` | The server trusts the client address that the pods of a range report. The policy lets only the controller's pods connect (§6). |
+| A registry the cluster can pull from, and `docker` | No image is published: you build yours. |
+
+## 2. Build and push the image
+
+```bash
+git clone <repo-url> loom && cd loom
+docker build --platform linux/amd64 -t registry.example.com/loom-server:0.1.0 .
+docker push registry.example.com/loom-server:0.1.0
+```
+
+`--platform` is the architecture of your nodes. Give every build a tag of its own: a node
+that already has a tag does not pull it again.
+
+**An image with server plugins** (`DESIGN.md` D21) is an image derived from that one. The
+manifests do not change; you name your image in §3.
+
+```dockerfile
+FROM registry.example.com/loom-server:0.1.0
+COPY *.whl /tmp/
+RUN /usr/local/bin/python -m pip --python /app/.venv/bin/python install --no-cache-dir /tmp/*.whl \
+ && rm /tmp/*.whl
+```
+
+The virtual environment has no `pip` of its own, so the image's Python installs into it. Do
+not change the user, the entrypoint or the command. The startup line `server_plugins names=…`
+says what was loaded.
+
+## 3. Configure, in a directory of your own
+
+The files in `deploy/kubernetes/` stay as they are. Your settings live next to the clone:
+
+```bash
+cd ..                                       # the directory that holds loom/
+mkdir loom-site && cd loom-site
+k=../loom/deploy/kubernetes
+cp $k/overlay.example.yaml       kustomization.yaml
+cp $k/ingress.example.yaml       ingress.yaml
+cp $k/networkpolicy.example.yaml networkpolicy.yaml
+cp $k/backup-puller.example.yaml backup-puller.yaml
+```
+
+| File | Edit |
+|---|---|
+| `kustomization.yaml` | `newName` and `newTag`: your image. `LOOM_PUBLIC_URL`: your URL. `FORWARDED_ALLOW_IPS`: the addresses your ingress controller connects from (below). `resources`: the path of the clone, if it is not `../loom`. |
+| `ingress.yaml` | `ingressClassName`, and the host name (twice). |
+| `networkpolicy.yaml` | The namespace your ingress controller runs in, and a label that only its pods carry there: `kubectl -n <ingress-namespace> get pods --show-labels`. Keep both selectors in the same `from` item. |
+| `backup-puller.yaml` | Nothing. It is the account of §8a. |
+
+Keep `loom-site/` under version control: it is the whole configuration of your server.
+
+**`FORWARDED_ALLOW_IPS`** is usually the pod range of the cluster, because a controller's pod
+gets a new address each time it starts. To find it:
+
+```bash
+kubectl -n <ingress-namespace> get pods -o wide                   # the controller's address…
+kubectl get nodes -o jsonpath='{.items[*].spec.podCIDR}{"\n"}'    # …and the ranges it comes from
+```
+
+Not every network plugin fills in the second one; your cluster's own configuration has it
+too. If the controller runs on the host network or outside the cluster, name the addresses it
+connects from, and use the same ones in an `ipBlock` in `networkpolicy.yaml`: a pod
+selector does not match them.
+
+The other settings are in `deploy/kubernetes/configmap.yaml`, each with its default. To
+change one, add its line to the ConfigMap patch in your `kustomization.yaml`. On SQLite the server
+reads no secret. If a plugin needs a credential, `secret.example.yaml` shows the Secret
+(`loom-secrets`) whose keys the server's container gets as environment variables. For another
+storage class or size, add a patch for the claim **before** the first start.
+
+## 4. Start it
+
+```bash
+kubectl create namespace loom
+kubectl label namespace loom pod-security.kubernetes.io/enforce=restricted   # optional; it fits
+kubectl -n loom create secret tls loom-tls --cert=<fullchain.pem> --key=<key.pem>
+kubectl apply -k .
+kubectl -n loom wait --for=create pod/loom-0 --timeout=60s
+kubectl -n loom wait --for=condition=Ready pod/loom-0 --timeout=300s
+curl -sS https://loom.example.com/api/health
+# -> {"status":"ok","version":"0.1.0"}
+```
+
+Skip the third line if something in your cluster issues certificates for an Ingress. On the
+first start the `backup` container can log a `BACKUP FAILED`: it looked for the database before
+the server had created it. It tries again after 60 s.
+
+If the pod does not start, `kubectl -n loom describe pod loom-0` says why: a claim that stays
+`Pending` has no usable storage class, and `ImagePullBackOff` is a wrong image name or a
+registry that needs credentials (`imagePullSecrets`, a patch for the StatefulSet).
+
+## 5. Create the first user and the first enrolment code
+
+Exactly Part 1 §7, with `kubectl exec` in place of `fly ssh console`:
+
+```bash
+kubectl -n loom exec loom-0 -c loom -- python -m server.admin listusers
+# -> (no users)
+kubectl -n loom exec loom-0 -c loom -- python -m server.admin invite --email dev@example.com --name dev
+```
+
+The container runs as `app` and `exec` does too, so there is no `-u app` here. Then prove the
+round trip as in Part 1 §8, with `--server-url=https://loom.example.com`.
+
+## 6. Check that the server sees each client's own address
+
+Why it matters is in Part 2 §6. Check it once after the first start:
+
+```bash
+kubectl -n loom logs loom-0 -c loom | grep client_ip_source
+# -> ... client_ip_source mode=peer        (and no WARNING line next to it)
+```
+
+Then, **from a machine outside the cluster**, send one disposable bad token with a forged
+header, and read the audit line:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' -H 'Authorization: Bearer not-a-real-token' \
+     -H 'X-Forwarded-For: 192.0.2.1' https://loom.example.com/api/projects
+# -> 401
+kubectl -n loom logs loom-0 -c loom | grep 'outcome=invalid_token' | tail -1
+# -> ... client_ip=<the address that machine connects from>
+```
+
+| `client_ip=` shows | Means |
+|---|---|
+| the other machine's address | Correct. |
+| the ingress controller's address | The server does not trust the controller: `FORWARDED_ALLOW_IPS` does not contain it. Every client shares one bucket. |
+| a node's address, or another address of the cluster | The controller itself does not see the client: the load balancer in front of it replaces the address. Clients share a bucket, and one of them can use it up for the others. Set `externalTrafficPolicy: Local` on the controller's Service, or use the PROXY protocol. |
+| `192.0.2.1` | The client named its own address. The controller passes the client's header on, and `FORWARDED_ALLOW_IPS` covers what the controller added. Fix it before you go further. |
+
+How it works: the server runs with `LOOM_CLIENT_IP_SOURCE=peer`, and uvicorn replaces the TCP
+peer with an address from `X-Forwarded-For` only when the peer is in `FORWARDED_ALLOW_IPS`. It
+reads that header from the right and takes the first address that is **not** in the list. So
+it is correct with a controller that replaces the header. With one that appends to it, it is
+correct only for clients whose own address is outside the list: for a client inside it (a pod,
+or a machine whose network overlaps the range) uvicorn skips the true address and takes the
+one before it, which the client wrote. Make such a controller replace the header.
+`header:<name>` would be correct only for a controller that always overwrites that header.
+
+The health probes run inside the server's container, over loopback. So they do not share their
+allowance on `/api/health` with a client whose address the server sees as it is, nor with one
+that arrives with a node's address. Two ways to share it remain. `kubectl port-forward` reaches
+the server from `127.0.0.1`. And with a controller that appends to the header, a client inside
+the trusted range can write `127.0.0.1` there. Either one can take the server out of service
+while it sends more than about 100 health requests a minute.
+
+> ### Never set `FORWARDED_ALLOW_IPS=*`
+>
+> It makes uvicorn believe the header from any peer (Part 2 §6). A pod range is wider than one
+> address too: every pod in it is believed. `networkpolicy.yaml` leaves only the controller's
+> pods able to connect, so do not leave it out. A pod that someone gives the controller's label
+> in the controller's namespace passes too: whoever can create pods there is trusted. Check
+> that your cluster enforces it, once from `default` and once from the controller's namespace:
+>
+> ```bash
+> kubectl -n default run loom-probe --rm -i --restart=Never --image=busybox:1.37 -- sh -c '
+>   out=$(wget -T 5 -qO- http://loom.loom.svc.cluster.local/api/health 2>&1) && echo "OPEN: $out" && exit
+>   case "$out" in *"timed out"*|*refused*) echo "BLOCKED: $out" ;; *) echo "NO RESULT: $out" ;; esac'
+> ```
+>
+> `BLOCKED` is right, whether the plugin drops the connection (`timed out`) or rejects it
+> (`refused`). `OPEN` means that the policy is not enforced, or that its label also matches
+> other pods. `NO RESULT` (a DNS error, for example) says nothing about the policy. It counts
+> only while `curl` from outside (§4) answers: a server that is down refuses everybody.
+
+## 7. Day two
+
+**Upgrade.** The server migrates its schema when it starts, and a rollback needs a copy from
+before that. So the backup comes first, before the cluster knows the new version. `--hold`
+keeps that copy out of the rotation, whatever `LOOM_BACKUP_KEEP` is. After the
+`apply`, anything that replaces the pod starts the new version: your delete, but also a node
+drain or an eviction. Build and push a new tag (§2), put it in `newTag`, then run this as one
+command. It stops at the first step that fails:
+
+```bash
+kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh --hold &&
+kubectl apply -k . &&
+kubectl -n loom delete pod loom-0 &&
+kubectl -n loom wait --for=create pod/loom-0 --timeout=60s &&
+kubectl -n loom wait --for=condition=Ready pod/loom-0 --timeout=300s
+```
+
+The first line of the output names the copy: `backup.sh: wrote /backups/loom/loom-….db`. Write
+that name down: a rollback needs it. If you see `backup.sh:` with an error instead, nothing was
+applied and the old version still runs: repair the backups first (`docs/RUNBOOK.md` §3c). An
+entry stored between the backup and the delete is not in that copy.
+
+The held copy stays in the cluster until you release it. When you are sure that you will not go
+back, delete its marker, and the rotation treats it like the others again:
+
+```bash
+kubectl -n loom exec loom-0 -c backup -- rm /backups/loom/loom-<UTC time>.db.hold
+```
+
+`kubectl apply` alone does not restart the server (`updateStrategy: OnDelete`), so an `apply`
+for something else does not upgrade it at a moment you did not choose. The server is down from
+the delete until the new pod is ready, usually a few seconds. `kubectl rollout status` does
+not work with `OnDelete`; use the `wait` above.
+
+**Change a setting.** Edit `kustomization.yaml`, `kubectl apply -k .`, delete the pod
+(`kubectl -n loom delete pod loom-0`).
+
+**Stop it.** `kubectl -n loom scale statefulset/loom --replicas=0`. It drains up to 25 s, and
+is killed at 30 s. The volumes stay. The next `kubectl apply -k .` starts it again.
+
+**Roll back.** `docs/RUNBOOK.md` §3c.
+
+## 8. Backups and restore (`DESIGN.md` D8, D24)
+
+The `backup` container copies the database into a volume of its own, and **another machine
+pulls those copies out of the cluster**. Nothing in the cluster holds a credential for
+anywhere else.
+
+| | |
+|---|---|
+| What runs | The `backup` container of `loom-0`: the server's image, running `server/backup.sh` (D18) once when it starts and then every `LOOM_BACKUP_INTERVAL`. It is in the server's pod because a `ReadWriteOnce` volume can only be mounted on one node. |
+| A backup | The one of Part 2 §8: consistent, kept only when `PRAGMA integrity_check` is `ok` and the Loom tables are there, `loom-<UTC time>.db`, mode 0600, in `/backups/loom` on the claim `loom-backups`. |
+| Interval | `LOOM_BACKUP_INTERVAL`, default `6h`, counted from the end of one backup to the start of the next. |
+| Kept in the cluster | The newest `LOOM_BACKUP_KEEP` copies, default 56. That is 14 days (D8) of scheduled backups at 6 h; each restart of the pod and each backup by hand adds a copy and so shortens it. Held copies (§7) stay besides those. The claim must hold that many copies, plus one, plus the held ones: 10 Gi is enough while the database is smaller than about 180 MB. |
+| RPO, while backups and pulls succeed | Database volume lost or damaged: the interval plus the time one backup takes (**about 6 h**). Whole cluster lost: that plus the time between two pulls (**about 12 h** with the 6-hourly pull below). D8 asks for ≤ 24 h. While they fail, the loss grows until someone acts on the alert of §8a. |
+| A failed backup | The copy is deleted, no older backup is purged, and the container logs `BACKUP FAILED` and tries again after 60 s. **The pod stays `2/2 Running`**: a container that stopped would take the server out of its Service. The check below and the pull (§8a) are what tells you. |
+
+**Check it**, weekly and after every upgrade:
+
+```bash
+kubectl -n loom logs loom-0 -c backup --tail=4
+# -> backup.sh: wrote /backups/loom/loom-20261222T120000.123456Z.db (… bytes, integrity_check ok)
+```
+
+The time in the last `wrote` line is the backup's, in UTC. It must be less than one interval old.
+
+### 8a. The off-cluster copy
+
+Run this **on another machine** — one that shares neither the cluster's storage nor its
+provider account. It uses the account of `backup-puller.yaml`, which can run commands in
+`loom-0` and nothing else in the cluster. Make its kubeconfig once, from your own, in bash or
+zsh:
+
+```bash
+umask 077
+server=$(kubectl config view --minify --raw --flatten -o jsonpath='{.clusters[0].cluster.server}')
+kubectl config view --minify --raw --flatten \
+  -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.pem
+token=$(kubectl -n loom create token loom-pull --duration=2160h)
+pull_config() { kubectl config --kubeconfig=loom-pull.kubeconfig "$@"; }
+pull_config set-cluster loom --server="$server" --certificate-authority=ca.pem --embed-certs
+pull_config set-credentials loom-pull --token="$token"
+pull_config set-context loom --cluster=loom --user=loom-pull --namespace=loom
+pull_config use-context loom
+```
+
+An empty `ca.pem` means that your own kubeconfig names no CA, because the cluster's
+certificate is a publicly trusted one: leave the two certificate options out then. The token
+lasts 90 days, or less if the cluster limits it. Make a new one before it expires, or the pull
+starts to fail.
+
+The script is a file of the clone, `deploy/kubernetes/pull.sh`. The other machine needs that
+file, the kubeconfig, `kubectl` and `bash`. Copy the two files there, and copy the script again
+when you update the clone:
+
+```bash
+scp loom-pull.kubeconfig ../loom/deploy/kubernetes/pull.sh <the other machine>:
+```
+
+On that machine, put them in place and run the pull once by hand:
+
+```bash
+mkdir -p ~/.kube ~/bin && mv loom-pull.kubeconfig ~/.kube/ && mv pull.sh ~/bin/loom-pull &&
+chmod +x ~/bin/loom-pull && ~/bin/loom-pull
+```
+
+Then schedule it every 6 h, away from the backup's own moment:
+
+```cron
+15 */6 * * * $HOME/bin/loom-pull
+```
+
+The copies go into `~/loom-offsite`, or into the directory you name as its argument. The script
+fetches only the backups that are not there yet, so the first run takes the longest. A copy gets
+its name only when its size and checksum are the server's and it is a whole SQLite file. **The
+server cannot damage what is already here**: a good copy is never replaced. A damaged one is.
+
+**The alert.** The script fails, with a line that cron can mail, in each of these cases:
+
+- `NO NEW BACKUP`: the newest backup *on the server* is older than 13 h. It reads the age in the
+  backup's name, which is the server's UTC time. So nothing that happens on this machine silences
+  it. A name more than one hour in the future does not count.
+- The server does not answer, or one run waits for it longer than an hour (`LOOM_PULL_TIMEOUT_S`).
+  What arrived stays, and the next run continues.
+- A copy is damaged.
+- The directory cannot be made or used.
+- Something else is where a backup must go: a directory, a link, or a file that appeared while the
+  backup arrived. On a disk that ignores the case (macOS), a copy renamed to `loom-…t…z.db` also
+  has the name of the backup `loom-…T…Z.db`. The script leaves it as it is, and deletes no old
+  copy until you give it another name.
+
+It deletes copies older than 30 days (`LOOM_PULL_KEEP_DAYS`), only when a recent one is here,
+and never the newest. To keep a copy for longer, rename it, for example to
+`loom-before-upgrade.db`: the script does not delete or check a file whose name is not exactly
+one that `backup.sh` gives. Do that while no pull runs: the script looks at a name just before
+it stores a backup there, but not in the same instant. One other form of name is reserved for
+the script's own unfinished copies: `.loom-pull.` with exactly six letters or digits after it.
+It deletes such a file after a day, in the directory itself and not below it.
+
+The alert proves that a recent backup arrived whole. That it can be restored is what the drill
+proves (§8c).
+
+cron sends what a job prints by mail. Check once that this mail reaches you: run the line with
+`LOOM_PULL_MAX_AGE_H=0` in front of the command. If you change `LOOM_BACKUP_INTERVAL` or the
+schedule, set `LOOM_PULL_MAX_AGE_H` there to the sum of the two and 1: with one backup a day and
+this schedule it is 24 + 6 + 1 = 31.
+
+- **The puller's token is as sensitive as the database.** Kubernetes can limit an account to
+  one pod, but not to one command or one container. Whoever has the token can read and change
+  the logbook, delete the backups that are in the cluster, and read the environment of the
+  server's container, with every credential of `loom-secrets`. They cannot reach the copies on
+  this machine. To revoke it, delete the ServiceAccount `loom-pull`; `kubectl apply -k .`
+  makes a new one. If you have a `loom-secrets`, change its credentials too.
+- **The copies are the whole logbook.** Keep that directory as you keep the server: encrypted
+  disk, mode 700, nobody else's account.
+- **Volume snapshots** of your storage provider are a good complement, not a substitute: they
+  are crash-consistent images nobody integrity-checks, in the same account as the cluster.
+
+### 8b. Restore — always into a new volume
+
+```bash
+# 1. Pick a backup. From the cluster:
+kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh --export | tar -tvf -
+mkdir -p ~/restore && chmod 700 ~/restore
+kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh --export \
+  | tar -C ~/restore -xf - loom-20261222T120000.123456Z.db
+#    …or copy one back from the off-cluster machine.
+
+# 2. Restore it into a new claim. The server keeps running.
+../loom/deploy/kubernetes/restore.sh loom ~/restore/loom-20261222T120000.123456Z.db
+# -> restore.sh: restored 3 users, 2 projects, 41 entries
+# -> restore.sh: loom-data-restored-20261222t130000z-4f1c09ab7e is ready. …
+```
+
+```bash
+# 3. Put the server on it: in kustomization.yaml, the name it printed as `claimName`. Then:
+kubectl apply -k . &&
+kubectl -n loom delete pod loom-0 --ignore-not-found &&
+kubectl -n loom wait --for=create pod/loom-0 --timeout=60s &&
+kubectl -n loom wait --for=condition=Ready pod/loom-0 --timeout=300s
+```
+
+`restore.sh` needs `kubectl` alone. It makes a **new** claim with the size and storage class of
+the current one, sends the file to a one-off pod that mounts it, and checks it there with
+`PRAGMA integrity_check`. That pod also mounts `loom-backups`, read-only, and runs on the
+server's node while there is one: the server needs both volumes at once, so the new one must be
+made where the backups are. If the file is bad, or anything else fails, the script removes the
+pod and the claim. It says what it could not remove, and also when the claim's volume still
+exists: a storage class with `reclaimPolicy: Retain` keeps the disk, with the logbook on it. After
+a change of the scheduling rules, replace the pod before you restore: the script follows the node
+that the running pod is on, and not the rules you applied since. It does not switch the
+server: your `kustomization.yaml` names the volume, and a switch made anywhere else would be
+undone, without a word, by your next `kubectl apply -k .`.
+
+The volume the server ran on before is never mounted by the restore, written or deleted.
+Entries written after the backup was taken are not in the restore; they are still on the old
+volume. **To go back**, put the old claim name in `claimName` and repeat step 3. Delete the old
+claim only when the drill has passed: with most storage classes that deletes the disk too.
+
+**In a new cluster**, when the old one is gone, and for the monthly drill:
+
+1. Follow §2 to §4 with your saved `loom-site/`, up to `kubectl apply -k .`. If its
+   `claimName` is still `loom-data`, the server starts on an empty database. If it names a claim
+   of an earlier restore (`loom-data-restored-…`), that claim does not exist here: `loom-0`
+   stays `Pending`, so do not wait for it. Both are fine.
+2. Run steps 2 and 3 above with the newest off-cluster copy. `restore.sh` takes the size and
+   storage class from the claim `loom-data`, which the `apply` always makes.
+
+If the old server ran on a claim larger than the `loom-data` of your files, first put that
+size in your patch for `loom-data`.
+
+### 8c. The drill
+
+Right after the restore, and once a month, prove that the restored server answers **with the
+restored data**. The data of the server you left looks the same, so health, a read and a
+search are not enough: the drill also checks which claim the pod mounts, and that an entry
+written after the backup is **not** there. The commands are in `docs/RUNBOOK.md` §3c, "Restore,
+and the drill". They ask the pod itself, so they need no DNS name and work in any cluster.
+
+Then check the way in, from a client machine:
+
+```bash
+curl -sS https://loom.example.com/api/health          # {"status":"ok",…}
+~/.loom/venv/bin/loom log <project> --grep "<a word you know is in an entry>"
+```
+
+`loom` always asks the server that this machine is enrolled in. So it proves nothing about a
+drill in another cluster: use the runbook's commands alone there.
+
+The monthly drill restores the newest **off-cluster** copy in another cluster, or in a
+throwaway one, so that the copy that survives a lost cluster is the one proven.
+
+## 9. Tearing it down
+
+```bash
+kubectl delete -k .                    # the server AND both volumes: data and backups gone
+kubectl -n loom get pvc                # a claim a restore made is not in the files: delete it by name
+kubectl delete namespace loom
+```
+
+---
+
+# Part 4 — Running it locally
 
 > ### Development and testing only
 >
@@ -627,7 +1104,8 @@ docker exec -u app loom-local python -m server.admin listusers
 ```
 
 The build produced a 216 MB image; the container created `loom.db` on the mounted host
-directory and the admin CLI ran inside it.
+directory and the admin CLI ran inside it. `LOOM_DB` is required here: with no database
+setting the container exits 78 (`docs/DATABASE.md` §1).
 
 **Or straight from the source tree**, when you are changing server code:
 
@@ -647,6 +1125,8 @@ answer `403 public_url_unset` (`docs/RUNBOOK.md` §4 → "Settings for the web's
 
 Stated so nobody mistakes the rest for equally solid:
 
+- **PostgreSQL.** This guide covers SQLite; `docs/DATABASE.md` §6 lists what was run on
+  PostgreSQL and what was not.
 - **Restoring from a snapshot.** Snapshots were verified to exist and to carry the right
   retention; the restore path (`docs/RUNBOOK.md §3a`) was not exercised here.
 - **Whether the Machine actually stops when idle.** `fly.toml` flags this as an open
@@ -682,3 +1162,19 @@ Stated so nobody mistakes the rest for equally solid:
 - **Part 2's monthly drill on a second machine (§8c).** Wave `s` restores on the same host
   and makes the drill's checks (health, an authenticated read, a `?q=` search) against the
   restored server from inside its container; `loom log` against a restored server was not.
+- **Part 3 on a hosted cluster.** Wave `u` runs k3s in containers: one node, and a second one for
+  the restores. Not executed: network disks and disks that belong to one zone, a node that is
+  lost or drained, nodes with SELinux, a cloud load balancer in front of the controller, an
+  ingress controller other than Traefik (one that appends to `X-Forwarded-For` included), a
+  restore after a change of the scheduling rules that the running pod does not have yet, a
+  registry that needs credentials, and nodes of another architecture than the machine that built
+  the image.
+- **Part 3's pull from a real second machine (§8a).** Wave `u` runs the printed set-up and
+  `pull.sh` from a container next to the cluster, in bash and zsh, and the command of the cron
+  line with cron's short environment. Not executed: `scp`, cron itself and its mail, a slow
+  network, and the renewal of the token.
+- **Part 3's drill in a second cluster (§8c).** Wave `u` runs the printed drill on a restored
+  server, and once more in a new namespace that stands for the other cluster; `loom log` against
+  a restored server was not run.
+- **Part 3's rollback on a schema that a newer version changed.** Wave `u` checks that the held
+  copy outlives the rotation. It does not run an older image.

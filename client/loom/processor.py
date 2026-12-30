@@ -4,7 +4,8 @@ Walks the markers in ``queue/`` (oldest first) and applies, to each one, the 9-s
 pipeline: transcript exists → remote gate → registry cache → delta from the pointer →
 pre-summary redaction (step 5b, D16) → summarizer (subprocess with no tools) →
 fail-closed secret scan → ``POST /api/entries``. A pass with no usable gitleaks stops
-before the first marker (D16: capture pauses, nothing is touched).
+before the first marker (D16: capture pauses, nothing is touched). A summary whose POST
+fails is kept (``undelivered``) and the next pass posts it without the summarizer.
 The pointer (``state.json``) advances **only** after a confirmed push, ``NO_ENTRY`` or
 quarantine (I2/I6). A ``flock`` on ``lock`` serializes concurrent runs.
 
@@ -34,11 +35,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-from loom import auth, okf, projects_local, scan_engine, secret_scan, sweep
+from loom import (audience, auth, okf, plugins, projects_local, scan_engine, secret_scan,
+                  sweep, undelivered)
 from loom.api_client import ApiClient, AuthRejected, ServerUnreachable
 from loom.config import CAPTURE_MODE_OPT_IN, Config
 from loom.normalize import normalize
-from loom.transcript_adapter import AdapterError, read_delta, render_for_summarizer
+from loom.transcript_adapter import (
+    AdapterError, read_delta, render_for_summarizer, utc_timestamp)
 
 # Number of summarizer failures after which the marker is parked in failed/ (P4).
 MAX_ATTEMPTS = 3
@@ -127,6 +130,8 @@ _CATEGORY: dict[str, str] = {
     "kept_registry_error": _ERRORS,
     # D16: the pass stopped before touching any marker — gitleaks is unavailable.
     "paused_no_scanner": _ERRORS,
+    # A protected project whose readers this person has not confirmed (audience.md).
+    "paused_audience": _ERRORS,
     "error": _ERRORS,
 }
 # The outcome (and run-log action) of a pass that D16 paused.
@@ -158,6 +163,13 @@ class RunReport:
     lock_held: bool = False
     sweep: "sweep.SweepReport | None" = None
     paused: str | None = None
+    # D23: the client plugins installed when the pass started (None: the list could not
+    # be read), and the entries it stored (201), in order, for them. Entries are
+    # collected only when there is a plugin.
+    plugin_names: list[str] | None = field(default_factory=list)
+    stored: list[plugins.StoredEntry] = field(default_factory=list)
+    # Sessions that wait for a confirmed audience, by project (`audience.record_paused`).
+    audience_paused: dict[str, int] = field(default_factory=dict)
 
     def _count(self, category: str) -> int:
         return sum(1 for o in self.outcomes if _CATEGORY.get(o.action) == category)
@@ -768,7 +780,8 @@ def _load_registry(cfg: Config, api: ApiClient, *, force: bool = False,
     answer. ``stale_ok`` (``loom check``, ``loom log``) accepts a cache of ANY age when
     the refresh fails: an interactive read must answer from what it has rather than
     claim the project does not exist (#13). The processor keeps neither: an expired
-    cache and a dead server leave the markers for the next pass.
+    cache and a dead server leave the markers for the next pass. A cache that
+    :func:`_expire_registry` marked is expired whatever its age.
     """
     cache = _read_marker(cfg.cache_path)  # {"fetched_at", "projects"} or None
     fresh = False
@@ -776,7 +789,8 @@ def _load_registry(cfg: Config, api: ApiClient, *, force: bool = False,
     if cache and isinstance(cache.get("projects"), list):
         cached_projects = cache["projects"]
         fetched_at = cache.get("fetched_at", "")
-        fresh = _age_seconds(fetched_at) < cfg.cache_ttl_s
+        fresh = (_age_seconds(fetched_at) < cfg.cache_ttl_s
+                 and not cache.get("refresh_required"))
 
     if fresh and not force:
         return Registry(True, _remotes_of(cached_projects), cached_projects)
@@ -798,6 +812,25 @@ def _load_registry(cfg: Config, api: ApiClient, *, force: bool = False,
 
     _atomic_write_json(cfg.cache_path, {"fetched_at": _now_iso(), "projects": projects})
     return Registry(True, _remotes_of(projects), projects)
+
+
+def _expire_registry(cfg: Config) -> None:
+    """Expire the cached listing now: the server answered 404 for a project it lists.
+
+    The listing and its ``fetched_at`` stay, for the readers that accept any age. A cache
+    that cannot be rewritten is deleted instead. Never raises: the marker's disposition
+    must not depend on it.
+    """
+    cache = _read_marker(cfg.cache_path)
+    if cache is None:
+        return      # no usable cache: the next pass refreshes anyway
+    try:
+        _atomic_write_json(cfg.cache_path, {**cache, "refresh_required": True})
+    except OSError:
+        try:
+            cfg.cache_path.unlink(missing_ok=True)
+        except OSError as exc:
+            _log(cfg, "registry", "registry_not_expired", type(exc).__name__)
 
 
 def _remotes_of(projects: list[dict]) -> set[str]:
@@ -981,8 +1014,8 @@ def _find_lines(content: str, text: str, start: int) -> int:
 
 # The most items the server stores for one entry (`server/items.MAX_ITEMS`; the client
 # cannot import it — separate packages, the ITEM_TYPES discipline). Over it the server
-# answers 422, which this processor keeps as `error` and would re-summarize on every
-# pass forever; `postable_items` sends such an entry un-itemized instead.
+# answers 422, which this processor keeps as `error` and would post again, refused again,
+# on every pass forever; `postable_items` sends such an entry un-itemized instead.
 MAX_POSTED_ITEMS = 50
 
 
@@ -1078,11 +1111,15 @@ def parse_item_types(summary_md: str, prompt_version: str) -> tuple[list[str], i
 # --------------------------------------------------------------------------- #
 # Summarizer                                                                   #
 # --------------------------------------------------------------------------- #
-def _run_summarizer(cfg: Config, delta_text: str) -> subprocess.CompletedProcess:
-    """Invokes the summarizer (fresh session, no tools; corrected invocation per FLAGS.md).
+def run_claude(cfg: Config, prompt: str, input_text: str, *,
+               model: str) -> subprocess.CompletedProcess:
+    """One isolated model call (fresh session, no tools; corrected invocation per FLAGS.md).
 
     ``cwd = LOOM_HOME`` (I1), ``LOOM_SUMMARIZER=1`` (the hook's anti-recursion guard),
-    ``--tools ""`` (real tool blocking, I3). The delta text goes in through stdin.
+    ``--tools ""`` (real tool blocking, I3), the install's ``CLAUDE_CONFIG_DIR``
+    (:meth:`Config.claude_env`). ``prompt`` is the last argument, ``input_text`` goes in
+    through stdin. The summarizer and a client plugin's ``run_model`` (D23) both call
+    it, so a plugin's model call is isolated exactly as the summarizer's is.
     May raise ``subprocess.TimeoutExpired``.
     """
     cmd = [
@@ -1092,21 +1129,26 @@ def _run_summarizer(cfg: Config, delta_text: str) -> subprocess.CompletedProcess
         "--tools",
         "",
         "--model",
-        cfg.model,
+        model,
         "--output-format",
         "text",
-        cfg.read_prompt(),
+        prompt,
     ]
-    env = {**os.environ, "LOOM_SUMMARIZER": "1"}
+    env = {**cfg.claude_env(), "LOOM_SUMMARIZER": "1"}
     return subprocess.run(
         cmd,
-        input=delta_text,
+        input=input_text,
         env=env,
         cwd=str(cfg.loom_home),
         timeout=cfg.timeout_s,
         capture_output=True,
         text=True,
     )
+
+
+def _run_summarizer(cfg: Config, delta_text: str) -> subprocess.CompletedProcess:
+    """Invokes the summarizer: :func:`run_claude` with the summarizer prompt and model."""
+    return run_claude(cfg, cfg.read_prompt(), delta_text, model=cfg.model)
 
 
 # --------------------------------------------------------------------------- #
@@ -1122,7 +1164,7 @@ def _log_label_fallbacks(cfg: Config, session_id: str, count: int) -> None:
 
     Emitted at the terminal disposition — posted, duplicate, quarantined — and never
     at parse time. The parse runs once per PASS, but a marker that cannot be delivered
-    (server down, 5xx) is kept and re-summarized on the next pass, so logging where
+    (server down, 5xx) is kept and parsed again on the next pass, so logging where
     the count is computed makes one entry with two fallbacks report `count=2` once per
     retry. ``loom status`` sums these, so an outage would render as model drift: the
     operator's one indicator for "the summarizer stopped following the grammar" would
@@ -1175,7 +1217,8 @@ def _clear_failed_tombstone(cfg: Config, session_id: str) -> None:
 
 def _resolve_marker(cfg: Config, marker_path: Path, identity: tuple | None,
                     session_id: str) -> None:
-    """A successful disposition: the marker goes, and so does any stale tombstone.
+    """A successful disposition: the marker goes, and so do any stale tombstone and any
+    stored summary of the session.
 
     Every ending in :func:`_process_marker` that is not an error goes through here —
     posted, duplicate, no_entry, quarantined and each of the legitimate drops — so
@@ -1184,6 +1227,7 @@ def _resolve_marker(cfg: Config, marker_path: Path, identity: tuple | None,
     """
     _drop_marker(marker_path, identity)
     _clear_failed_tombstone(cfg, session_id)
+    undelivered.discard(cfg, session_id)
 
 
 def _marker_is_still_ours(marker_path: Path, identity: tuple | None) -> bool:
@@ -1400,6 +1444,13 @@ def _process_marker(
 
     delta_text = render_for_summarizer(delta)
 
+    # Step 5a: a protected project needs its audience confirmed BEFORE the model reads the
+    # session, and again before the send (step 9). Nothing here confirms it.
+    allowed, _ = _confirmed_audience(cfg, api, registry, report, marker, marker_path,
+                                     identity, session_id, canonical)
+    if not allowed:
+        return
+
     # Step 5b (D16): redact the extract BEFORE the summarizer reads it. Invariant: the
     # summarizer never receives text in which the scanner finds a secret. `delta_text`
     # stays the RAW extract — it is what `content_hash` is computed over below, so I6
@@ -1410,21 +1461,35 @@ def _process_marker(
     if summarizer_input is None:
         return
 
-    # Step 6: summarizer.
-    try:
-        cp = _run_summarizer(cfg, summarizer_input)
-    except subprocess.TimeoutExpired:
-        _handle_summarizer_failure(cfg, report, marker, marker_path, session_id,
-                                   "timeout", identity)
-        return
-    if cp.returncode != 0:
-        _handle_summarizer_failure(
-            cfg, report, marker, marker_path, session_id, f"exit={cp.returncode}",
-            identity,
-        )
-        return
+    covered_from = prev_uuid
+    covered_to = delta.new_last_uuid
+    content_hash = compute_content_hash(
+        covered_from, covered_to, cfg.prompt_version, cfg.model, delta_text
+    )
 
-    summary = cp.stdout
+    # Step 6: summarizer — unless an earlier pass summarized this very delta and its POST
+    # failed. That summary is the only thing reused: everything below, the step 8 scan
+    # included, treats it as if the model had just answered. One made from another delta
+    # of this session (it grew, or the model or the prompt version changed) is deleted.
+    undelivered.discard(cfg, session_id, keep=content_hash)
+    summary = undelivered.load(cfg, content_hash)
+    replayed = summary is not None
+    if summary is None:
+        try:
+            cp = _run_summarizer(cfg, summarizer_input)
+        except subprocess.TimeoutExpired:
+            _handle_summarizer_failure(cfg, report, marker, marker_path, session_id,
+                                       "timeout", identity)
+            return
+        if cp.returncode != 0:
+            _handle_summarizer_failure(
+                cfg, report, marker, marker_path, session_id, f"exit={cp.returncode}",
+                identity,
+            )
+            return
+        summary = cp.stdout
+    else:
+        _log(cfg, session_id, "summary_replayed", "no summarizer call")
 
     # Step 7: NO_ENTRY → advance the pointer, drop, no POST.
     if summary.strip() == NO_ENTRY:
@@ -1451,11 +1516,7 @@ def _process_marker(
     label_fallbacks = sum(not item.labelled for item in items)
 
     # The payload that would be uploaded (also what gets quarantined on a secret).
-    covered_from = prev_uuid
-    covered_to = delta.new_last_uuid
-    content_hash = compute_content_hash(
-        covered_from, covered_to, cfg.prompt_version, cfg.model, delta_text
-    )
+    #
     # D7: the entry travels as a self-contained OKF concept — the frontmatter (provenance,
     # status, sources) is prepended by the processor from deterministic data, not the LLM.
     content_md = okf.wrap_entry(
@@ -1487,6 +1548,11 @@ def _process_marker(
         # Additive (D13), and absent when there is nothing to send: an unlabelled (v1)
         # payload stays byte-compatible with what every server has always read.
         payload["items"] = posted_items
+    occurred_at = utc_timestamp(delta.messages[-1].at)
+    if occurred_at is not None:
+        # Additive: when the session got to `covered_to`. Absent when the transcript does
+        # not say, and never part of `content_hash` (I6).
+        payload["occurred_at"] = occurred_at
 
     # Step 8: secret scan (fail-closed, I4) BEFORE any POST, over the FINAL content that
     # would leave the machine (frontmatter included). Engine selection lives in
@@ -1504,7 +1570,33 @@ def _process_marker(
         _record(report, cfg, session_id, "quarantined", f"{len(findings)} finding(s)")
         return
 
-    # Step 9: POST /api/entries.
+    # Step 9: POST /api/entries. D22: the extract joins the payload only here, so a
+    # quarantined entry (step 8) is written without it. It is step 5b's output — the
+    # text the summarizer read, every detected secret already replaced. A project that
+    # keeps no extracts has none, for the server and for a client plugin alike (D23).
+    stores_extract = _stores_extracts(registry, canonical)
+    extract = cap_extract(summarizer_input) if stores_extract else ""
+    if stores_extract:
+        payload = {**payload, "extract": extract}
+    # From here on only the POST can fail, and the summary is what a retry cannot rebuild
+    # without the model. Best-effort: a disk that refuses it costs a model call on that
+    # retry, never this POST.
+    if not replayed:
+        try:
+            undelivered.store(cfg, content_hash=content_hash, project_remote=canonical,
+                              session_id=session_id, covered_from=covered_from,
+                              covered_to=covered_to, summary=summary)
+        except (OSError, ValueError) as exc:
+            _log(cfg, session_id, "summary_not_stored", type(exc).__name__)
+    # Again, now that the summary is stored: the readers can change while the model runs,
+    # and a replayed summary can be days old. The revision stays out of the stored summary
+    # and of `content_hash`.
+    allowed, entry_audience = _confirmed_audience(
+        cfg, api, registry, report, marker, marker_path, identity, session_id, canonical)
+    if not allowed:
+        return
+    if entry_audience is not None:
+        payload = {**payload, "audience": entry_audience}
     try:
         resp = api.post_entry(payload)
     except ServerUnreachable:
@@ -1521,15 +1613,75 @@ def _process_marker(
         _log_label_fallbacks(cfg, session_id, label_fallbacks)
         _record(report, cfg, session_id, action)
         auth.clear_auth_rejected(cfg)  # an entry landed: the credential works again
+        if resp.status_code == 201 and report.plugin_names:
+            stored = plugins.stored_entry(resp, payload, extract)
+            if stored is not None:
+                report.stored.append(stored)
         return
-    if resp.status_code in (401, 403):
+    if resp.status_code == audience.CONFIRMATION_REQUIRED:
+        # The readers changed after the check above, or the cached listing predates the
+        # protection. The marker, the pointer and the stored summary stay as they are; the
+        # rest of this pass and the next one ask before the model.
+        _expire_registry(cfg)
+        for project in registry.projects:
+            if project.get("canonical_remote") == canonical:
+                project["audience_protected"] = True
+        _pause_for_audience(cfg, report, session_id, canonical, audience.REFUSED)
+        return
+    _keep_refused(cfg, report, marker, marker_path, identity, session_id,
+                  resp.status_code, "POST /api/entries")
+
+
+def _confirmed_audience(cfg: Config, api: ApiClient, registry: Registry, report: RunReport,
+                        marker: dict, marker_path: Path, identity: tuple | None,
+                        session_id: str, canonical: str) -> tuple[bool, dict | None]:
+    """``(may go on, the entry's audience field)`` for this capture (``claude``/``default``).
+
+    A project not listed as protected goes on with no request and no field. Every "no" is
+    recorded here and keeps the marker with no attempt counted.
+    """
+    if not audience.is_listed_protected(registry.projects, canonical):
+        return True, None
+    who = (audience.CLAUDE_CLIENT, audience.CLAUDE_PROFILE)
+    try:
+        found = audience.fetch(api, canonical, *who)
+    except ServerUnreachable:
+        _record(report, cfg, session_id, "kept_network_error", "server unreachable")
+    except audience.AudienceRefused as exc:
+        _keep_refused(cfg, report, marker, marker_path, identity, session_id, exc.status,
+                      "GET /api/audience")
+    except audience.AudienceUnreadable as exc:
+        _record(report, cfg, session_id, "error", str(exc))
+    else:
+        if not found.protected:     # the cached listing is older than the change
+            return True, None
+        if found.confirmed:
+            return True, audience.entry_field(*who, found.revision)
+        _pause_for_audience(cfg, report, session_id, canonical, audience.NOT_CONFIRMED)
+    return False, None
+
+
+def _pause_for_audience(cfg: Config, report: RunReport, session_id: str, canonical: str,
+                        reason: str) -> None:
+    report.audience_paused[canonical] = report.audience_paused.get(canonical, 0) + 1
+    _record(report, cfg, session_id, audience.PAUSED, audience.paused_detail(
+        canonical, audience.CLAUDE_CLIENT, audience.CLAUDE_PROFILE, reason))
+
+
+def _keep_refused(cfg: Config, report: RunReport, marker: dict, marker_path: Path,
+                  identity: tuple | None, session_id: str, status: int, what: str) -> None:
+    """The disposition of an HTTP answer that delivers nothing: the marker always stays."""
+    if status in (401, 403):
         # The credential, not the network. Keep the marker (nothing is lost, the next
         # pass retries) but say so where a human will see it without running doctor by
         # chance — status, doctor, and the hint on every CLI server error (issue #20).
-        auth.record_auth_rejected(cfg, resp.status_code, "POST /api/entries")
-        _record(report, cfg, session_id, "kept_auth_rejected", f"{resp.status_code}")
+        auth.record_auth_rejected(cfg, status, what)
+        _record(report, cfg, session_id, "kept_auth_rejected", f"{status}")
         return
-    if resp.status_code == 404:
+    if status == 404:
+        # The listing this pass trusted is wrong. Expired before the marker is looked at,
+        # so a marker the hook replaced meets a fresh listing too.
+        _expire_registry(cfg)
         # The stamp is diagnosis, not state: if the hook replaced the marker while we
         # were summarizing, the fresh capture keeps its own payload and gets its own
         # pass. The outcome is reported either way.
@@ -1541,12 +1693,35 @@ def _process_marker(
             detail += ", marker replaced by the hook"
         _record(report, cfg, session_id, "kept_registry_error", detail)
         return
-    if resp.status_code >= 500:
-        _record(report, cfg, session_id, "kept_network_error", f"{resp.status_code}")
+    if status >= 500:
+        _record(report, cfg, session_id, "kept_network_error", f"{status}")
         return
 
-    # Other 4xx (401/403/422): likely misconfig/bug. Keep and report (visible in status).
-    _record(report, cfg, session_id, "error", f"unexpected status {resp.status_code}")
+    # Other 4xx (422): likely misconfig/bug. Keep and report (visible in status).
+    _record(report, cfg, session_id, "error", f"unexpected status {status}")
+
+
+# D22: the extract an entry travels with is cut to its first and last this-many characters,
+# so a long session costs at most two halves and the server can bound what it accepts.
+EXTRACT_HEAD_CHARS = 250_000
+
+
+def cap_extract(text: str) -> str:
+    """``text`` whole when it fits in two halves, else its first and last
+    ``EXTRACT_HEAD_CHARS`` characters around one line naming how many were left out."""
+    if len(text) <= 2 * EXTRACT_HEAD_CHARS:
+        return text
+    omitted = len(text) - 2 * EXTRACT_HEAD_CHARS
+    return (text[:EXTRACT_HEAD_CHARS]
+            + f"\n\n[loom: {omitted} characters omitted here]\n\n"
+            + text[-EXTRACT_HEAD_CHARS:])
+
+
+def _stores_extracts(registry: Registry, canonical: str) -> bool:
+    """Whether the project's listing says to send the extract (D22). A server from
+    before D22 lists no ``store_extracts``, and gets none."""
+    return any(p.get("canonical_remote") == canonical and p.get("store_extracts") is True
+               for p in registry.projects)
 
 
 def _kinds_detail(findings) -> str:
@@ -1837,6 +2012,36 @@ def read_scanner_paused(cfg: Config) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _plugin_names(cfg: Config) -> list[str] | None:
+    """The installed client plugins (D23), read from metadata once per pass, or None when
+    the metadata cannot be read: not knowing is not "none installed". Total."""
+    try:
+        return [name for name, _target in plugins.installed()]
+    except Exception as exc:  # noqa: BLE001 — a broken metadata dir costs no capture.
+        _log(cfg, "plugins", "plugin_failed", f"discovery error={type(exc).__name__}")
+        return None
+
+
+def _discard_undelivered_not_enabled(cfg: Config) -> None:
+    """Delete the stored summaries of projects not enabled on this machine (D9). Total."""
+    try:
+        undelivered.discard_not_enabled(cfg)
+    except Exception as exc:  # noqa: BLE001 — cleanup never fails a pass.
+        _log(cfg, "undelivered", "undelivered_not_pruned", type(exc).__name__)
+
+
+def _prune_undelivered(cfg: Config) -> None:
+    """Delete the stored summaries no marker in the queue waits on: its marker was parked
+    or deleted by hand. Total — a queue that cannot be read prunes nothing."""
+    try:
+        pending = set()
+        for path in _iter_markers(cfg):
+            pending |= {path.stem, str((_read_marker(path) or {}).get("session_id"))}
+        undelivered.prune(cfg, pending)
+    except Exception as exc:  # noqa: BLE001 — cleanup never fails a settled pass.
+        _log(cfg, "undelivered", "undelivered_not_pruned", type(exc).__name__)
+
+
 def run_once(cfg: Config) -> RunReport:
     """Processes every pending marker once. Serialized by ``flock``.
 
@@ -1854,6 +2059,10 @@ def run_once(cfg: Config) -> RunReport:
         except OSError:
             report.lock_held = True
             return report
+
+        # The person's "no" needs neither the scanner nor the server, so it is applied to
+        # the stored summaries before either can end the pass. No marker is touched.
+        _discard_undelivered_not_enabled(cfg)
 
         # D16 scanner gate: FIRST, before the token renewal, the registry, the sweep or
         # any marker. With no usable gitleaks nothing can be redacted (step 5b) nor
@@ -1877,6 +2086,7 @@ def run_once(cfg: Config) -> RunReport:
         _renew_device_token(cfg, api)
         registry = _load_registry(cfg, api)
         state = _load_state(cfg)
+        report.plugin_names = _plugin_names(cfg)
 
         # Orphan-transcript sweep (R2.1): it runs HERE, inside the lock we already hold
         # and before the queue is listed, so its synthetic markers are processed in this
@@ -1894,6 +2104,11 @@ def run_once(cfg: Config) -> RunReport:
                 _process_marker(cfg, api, registry, state, report, marker_path)
             except Exception as exc:  # noqa: BLE001 — isolate the marker, don't abort the run.
                 _handle_pipeline_failure(cfg, report, marker_path, exc, identity)
+
+        _prune_undelivered(cfg)
+        _discard_undelivered_not_enabled(cfg)   # disabled while this pass ran
+        audience.record_paused(cfg, report.audience_paused)
+
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -1901,6 +2116,10 @@ def run_once(cfg: Config) -> RunReport:
             pass
         lock_fd.close()
 
+    # D23: every entry of the pass is settled (pointer, marker, outcome) and the lock is
+    # released before any plugin runs, so nothing a plugin does can change what was
+    # captured or hold up the next capture. Plugins take a lock of their own instead.
+    plugins.run_after_pass(cfg, report.plugin_names, report.stored, _log)
     return report
 
 

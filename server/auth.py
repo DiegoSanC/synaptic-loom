@@ -28,6 +28,8 @@ import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+from server import storage
+
 DEFAULT_ENROL_CODE_TTL = "24h"
 DEFAULT_DEVICE_TOKEN_TTL_S = 90 * 24 * 3600
 DEVICE_TOKEN_TTL_ENV = "LOOM_DEVICE_TOKEN_TTL_S"
@@ -173,7 +175,7 @@ def _window(ttl_s: int) -> tuple[str, str]:
 ENROLMENT_CODE_KINDS = ("invite", "setup")
 
 
-def create_invitation(conn: sqlite3.Connection, user_id: int, ttl_s: int, *,
+def create_invitation(conn: storage.Connection, user_id: int, ttl_s: int, *,
                       kind: str = "invite", created_by_user_id: int | None = None,
                       issued_by_device_token_id: int | None = None) -> tuple[str, str]:
     """Insert one enrolment code for ``user_id``; returns ``(code, expires_at)``.
@@ -199,21 +201,22 @@ def create_invitation(conn: sqlite3.Connection, user_id: int, ttl_s: int, *,
     return code, expires_at
 
 
-def _mint(conn: sqlite3.Connection, user_id: int, device_name: str) -> tuple[int, dict]:
+def _mint(conn: storage.Connection, user_id: int, device_name: str) -> tuple[int, dict]:
     """Insert a fresh device token row; returns ``(id, response body without user)``."""
     from server import db
 
     token = secrets.token_urlsafe(32)
     issued_at, expires_at = _window(device_token_ttl_s())
-    cur = conn.execute(
+    device_id = storage.insert(
+        conn,
         "INSERT INTO device_tokens (user_id, token_hash, device_name, issued_at, expires_at) "
         "VALUES (?, ?, ?, ?, ?)",
         (user_id, db.hash_token(token), device_name, issued_at, expires_at),
     )
-    return cur.lastrowid, {"token": token, "issued_at": issued_at, "expires_at": expires_at}
+    return device_id, {"token": token, "issued_at": issued_at, "expires_at": expires_at}
 
 
-def redeem(conn: sqlite3.Connection, code: str, device_name: str,
+def redeem(conn: storage.Connection, code: str, device_name: str,
            old_token: str | None = None) -> dict | None:
     """Burn ``code`` and mint the device token it pays for, in ONE transaction.
 
@@ -244,7 +247,7 @@ def redeem(conn: sqlite3.Connection, code: str, device_name: str,
         "AND expires_at > ?", (code_hash, now),
     ).fetchone() is None:
         return None
-    conn.execute("BEGIN IMMEDIATE")
+    storage.begin_write(conn)
     try:
         # The clock is read again under the lock (§6.4): a revocation that committed while
         # this call waited for it has expired the codes it reached as of ITS clock.
@@ -284,7 +287,7 @@ def redeem(conn: sqlite3.Connection, code: str, device_name: str,
 # --------------------------------------------------------------------------- #
 # Bearer lookup, renewal, revocation                                           #
 # --------------------------------------------------------------------------- #
-def lookup_bearer(conn: sqlite3.Connection, token: str) -> dict | None:
+def lookup_bearer(conn: storage.Connection, token: str) -> dict | None:
     """The credential behind a bearer, legacy ``users.token_hash`` first.
 
     Returns ``{"user_id", "name", "active", "device_id", "expires_at", "revoked_at"}``;
@@ -333,9 +336,18 @@ _CHAIN_IDS = (
     " WHERE d.replaced_by IS NOT NULL) "
     "SELECT id FROM chain"
 )
+# The same component: PostgreSQL lets a recursive query name itself once.
+_CHAIN_IDS_PG = (
+    "WITH RECURSIVE chain(id) AS ("
+    " SELECT CAST(? AS BIGINT)"
+    " UNION SELECT CASE WHEN d.replaced_by = c.id THEN d.id ELSE d.replaced_by END"
+    " FROM chain c JOIN device_tokens d"
+    " ON d.replaced_by = c.id OR (d.id = c.id AND d.replaced_by IS NOT NULL)) "
+    "SELECT id FROM chain"
+)
 
 
-def renew(conn: sqlite3.Connection, device_id: int) -> dict:
+def renew(conn: storage.Connection, device_id: int) -> dict:
     """Mint the successor of ``device_id`` and link it; the old token keeps its expiry.
 
     Leaving the predecessor valid until its own ``expires_at`` is deliberate: the client
@@ -351,7 +363,7 @@ def renew(conn: sqlite3.Connection, device_id: int) -> dict:
     is raised when a revoke, an expiry or a deactivation got there first.
     """
     now = _iso(datetime.now(timezone.utc))
-    conn.execute("BEGIN IMMEDIATE")
+    storage.begin_write(conn)
     try:
         old = conn.execute(
             "SELECT d.user_id, d.device_name, d.expires_at, d.revoked_at, d.replaced_by, "
@@ -370,7 +382,7 @@ def renew(conn: sqlite3.Connection, device_id: int) -> dict:
         if old["replaced_by"] is not None:
             after = conn.execute(
                 "WITH RECURSIVE after(id) AS ("
-                " SELECT ? UNION SELECT d.replaced_by FROM device_tokens d"
+                " SELECT CAST(? AS BIGINT) UNION SELECT d.replaced_by FROM device_tokens d"
                 " JOIN after a ON d.id = a.id WHERE d.replaced_by IS NOT NULL) "
                 "SELECT d.id, d.replaced_by FROM device_tokens d JOIN after a ON d.id = a.id",
                 (old["replaced_by"],),
@@ -391,7 +403,7 @@ def renew(conn: sqlite3.Connection, device_id: int) -> dict:
     return body
 
 
-def revoke_chain(conn: sqlite3.Connection, device_id: int, now: str) -> int:
+def revoke_chain(conn: storage.Connection, device_id: int, now: str) -> int:
     """Revoke every live token of ``device_id``'s chain, with the issuer cascade; returns
     how many tokens were revoked, the cascade's included.
 
@@ -400,7 +412,7 @@ def revoke_chain(conn: sqlite3.Connection, device_id: int, now: str) -> int:
     return revoke_with_cascade(conn, [device_id], now)[0]
 
 
-def revoke_with_cascade(conn: sqlite3.Connection, device_ids: list[int],
+def revoke_with_cascade(conn: storage.Connection, device_ids: list[int],
                         now: str) -> tuple[int, int]:
     """Revoke the chains of ``device_ids`` and, transitively, every chain minted from a
     setup code one of their tokens issued (D20, DESIGN §6.4 "Issuer cascade"); expire
@@ -415,7 +427,7 @@ def revoke_with_cascade(conn: sqlite3.Connection, device_ids: list[int],
     return _revoke_chains(conn, device_ids, now, cascade=True)
 
 
-def retire_chain(conn: sqlite3.Connection, device_id: int, now: str) -> tuple[int, int]:
+def retire_chain(conn: storage.Connection, device_id: int, now: str) -> tuple[int, int]:
     """**Retire** ``device_id``'s chain (D20, DESIGN §6.4): revoke it and expire every
     unredeemed code, of any kind, its ids issued, WITHOUT the issuer cascade, so a machine
     added from it keeps working — a laptop that is replaced rather than lost. Returns
@@ -423,15 +435,16 @@ def retire_chain(conn: sqlite3.Connection, device_id: int, now: str) -> tuple[in
     return _revoke_chains(conn, [device_id], now, cascade=False)
 
 
-def _revoke_chains(conn: sqlite3.Connection, device_ids: list[int], now: str, *,
+def _revoke_chains(conn: storage.Connection, device_ids: list[int], now: str, *,
                    cascade: bool) -> tuple[int, int]:
+    chain_ids = _CHAIN_IDS_PG if storage.is_postgres(conn) else _CHAIN_IDS
     seen: set[int] = set()
     frontier = set(device_ids)
     revoked = expired = 0
     while frontier:
         chain: set[int] = set()
         for start in frontier - seen:
-            chain.update(row[0] for row in conn.execute(_CHAIN_IDS, (start,)))
+            chain.update(row[0] for row in conn.execute(chain_ids, (start,)))
         chain -= seen
         if not chain:
             break
@@ -456,13 +469,13 @@ def _revoke_chains(conn: sqlite3.Connection, device_ids: list[int], now: str, *,
     return revoked, expired
 
 
-def revoke(conn: sqlite3.Connection, device_id: int, *, cascade: bool = True) -> int:
+def revoke(conn: storage.Connection, device_id: int, *, cascade: bool = True) -> int:
     """Revoke the whole chain ``device_id`` belongs to (any id of it), with the issuer
     cascade, or retire it (:func:`retire_chain`) when ``cascade`` is false; returns how
     many tokens were still unrevoked — ``0`` when the id is unknown and nothing the
     cascade reaches is live."""
     now = _iso(datetime.now(timezone.utc))
-    conn.execute("BEGIN IMMEDIATE")
+    storage.begin_write(conn)
     try:
         if cascade:
             count = revoke_chain(conn, device_id, now)
@@ -492,16 +505,16 @@ _ORPHANS = (
 )
 
 
-def orphans(conn: sqlite3.Connection) -> list[tuple[int, int]]:
+def orphans(conn: storage.Connection) -> list[tuple[int, int]]:
     """``(orphan root, live token id)`` for every live token of an orphaned branch."""
     now = _iso(datetime.now(timezone.utc))
     return [(row["root"], row["id"]) for row in conn.execute(_ORPHANS, (now,))]
 
 
-def revoke_orphans(conn: sqlite3.Connection) -> list[tuple[int, int]]:
+def revoke_orphans(conn: storage.Connection) -> list[tuple[int, int]]:
     """Revoke every token :func:`orphans` lists, in one transaction; returns them."""
     now = _iso(datetime.now(timezone.utc))
-    conn.execute("BEGIN IMMEDIATE")
+    storage.begin_write(conn)
     try:
         found = [(row["root"], row["id"]) for row in conn.execute(_ORPHANS, (now,))]
         conn.executemany(
@@ -518,7 +531,7 @@ class LastAdmin(Exception):
     """The change would leave no active admin (D20; DESIGN §6.4's ``409 last_admin``)."""
 
 
-def refuse_last_admin(conn: sqlite3.Connection, user_id: int) -> None:
+def refuse_last_admin(conn: storage.Connection, user_id: int) -> None:
     """Raise :class:`LastAdmin` when ``user_id`` is the only active admin.
 
     For a demotion or a deactivation, called inside its ``BEGIN IMMEDIATE``: the count is
@@ -541,16 +554,16 @@ def refuse_last_admin(conn: sqlite3.Connection, user_id: int) -> None:
 CLI_AUDIT = {"actor_user_id": None, "client_ip": None}
 
 
-def _begin(conn: sqlite3.Connection) -> bool:
+def _begin(conn: storage.Connection) -> bool:
     """``BEGIN IMMEDIATE`` unless the caller already holds a transaction (the web's
     ``ui_pages.write_transaction``); returns whether this call owns it."""
     outermost = not conn.in_transaction
     if outermost:
-        conn.execute("BEGIN IMMEDIATE")
+        storage.begin_write(conn)
     return outermost
 
 
-def deactivate(conn: sqlite3.Connection, email: str, *,
+def deactivate(conn: storage.Connection, email: str, *,
                audit: dict | None = None) -> tuple[int, int] | None:
     """Deactivate the user, revoke every one of their chains with the issuer cascade (D20)
     and expire their pending enrolment codes, in one transaction (D19 B3). Returns
@@ -600,7 +613,7 @@ def deactivate(conn: sqlite3.Connection, email: str, *,
     return revoked, expired
 
 
-def set_role(conn: sqlite3.Connection, user_id: int, role: str, *,
+def set_role(conn: storage.Connection, user_id: int, role: str, *,
              audit: dict | None = None) -> bool | None:
     """Give ``user_id`` the ``role``, recording ``promoted``/``demoted`` with ``audit`` in
     the same transaction (DESIGN §6.4). Returns ``True`` when the role changed, ``False``
@@ -636,7 +649,7 @@ def set_role(conn: sqlite3.Connection, user_id: int, role: str, *,
     return True
 
 
-def invite(conn: sqlite3.Connection, email: str, name: str | None, ttl_s: int, *,
+def invite(conn: storage.Connection, email: str, name: str | None, ttl_s: int, *,
            role: str = "member", created_by_user_id: int | None = None,
            issued_by_device_token_id: int | None = None,
            audit: dict | None = None) -> tuple[int, str, str, str] | None:
@@ -664,11 +677,12 @@ def invite(conn: sqlite3.Connection, email: str, name: str | None, ttl_s: int, *
             # The legacy column is NOT NULL. The preimage of this hash is discarded on
             # purpose: nobody holds it, so enrolment is the only way onto the API for a
             # user created here — no permanent token is ever printed for them.
-            user_id = conn.execute(
+            user_id = storage.insert(
+                conn,
                 "INSERT INTO users (name, email, token_hash, active, created_at, role) "
                 "VALUES (?, ?, ?, 1, ?, ?)",
                 (name, email, db.hash_token(secrets.token_urlsafe(32)), db.iso_now(), role),
-            ).lastrowid
+            )
         else:
             user_id, name = user["id"], user["name"]
         code, expires_at = create_invitation(
@@ -686,7 +700,7 @@ def invite(conn: sqlite3.Connection, email: str, name: str | None, ttl_s: int, *
     return user_id, name, code, expires_at
 
 
-def list_devices(conn: sqlite3.Connection, email: str | None = None) -> list[sqlite3.Row]:
+def list_devices(conn: storage.Connection, email: str | None = None) -> list[storage.Row]:
     """One row per token; ``chain`` is the id of the token its chain started from."""
     sql = (
         "WITH RECURSIVE line(id, root) AS ("
@@ -705,7 +719,7 @@ def list_devices(conn: sqlite3.Connection, email: str | None = None) -> list[sql
     return conn.execute(sql + " ORDER BY d.id", params).fetchall()
 
 
-def device_state(row: sqlite3.Row, now: str | None = None) -> str:
+def device_state(row: storage.Row, now: str | None = None) -> str:
     """``revoked`` / ``replaced`` / ``expired`` / ``active`` — for the admin listing."""
     now = now or _iso(datetime.now(timezone.utc))
     if row["revoked_at"] is not None:

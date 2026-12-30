@@ -6,7 +6,8 @@ own ``deploy/compose/docker-compose.yml``, brought up with a real
 ``docker compose up --build`` of the repo's own ``Dockerfile`` and real named volumes; the
 restore is the repo's own ``deploy/compose/restore.sh``, run on the host as an operator
 runs it. The ONLY layer on top is ``compose.goal.yml`` next to this file, which moves the
-``backend`` subnet off wave r's so the two waves can share a Docker host. Caddy is never
+``backend`` subnet into ``172.16.0.0/12`` and off wave r's, so the two waves can share a
+Docker host. Caddy is never
 started: the edge is wave r's, and what this wave grades is the data behind the API. The
 interval and retention the wave runs with (2 s, 3 copies) come from its env file, the way
 an operator's ``.env`` sets them; the defaults are graded on the production file.
@@ -40,6 +41,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -376,6 +378,18 @@ def stack(tmp_path_factory):
         # A restore leaves the volume it replaced, which the stack no longer declares.
         for volume in live.project_volumes():
             _docker("volume", "rm", "-f", volume, timeout=120)
+
+
+def test_every_network_of_the_stack_is_inside_172_16(stack):
+    """A test host can route 10.0.0.0/8 and 192.168.0.0/16 to a VPN, and a Docker
+    network on top of one cuts that host's containers off from it."""
+    listed = _docker("network", "ls", "--format", "{{.Name}}", "--filter",
+                     f"label=com.docker.compose.project={stack.project}")
+    assert listed.stdout.decode().split() == [f"{stack.project}_backend"], _out(listed)
+    seen = _docker("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}",
+                   f"{stack.project}_backend").stdout.decode().split()
+    assert seen and all(ipaddress.ip_network(s).subnet_of(ipaddress.ip_network(
+        "172.16.0.0/12")) for s in seen), seen
 
 
 def test_the_service_backs_up_entries_written_through_the_api_privately(stack):

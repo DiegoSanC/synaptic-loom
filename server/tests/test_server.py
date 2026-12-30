@@ -17,7 +17,7 @@ def test_health_needs_no_auth(client):
     assert r.json() == {"status": "ok", "version": "0.1.0"}
 
 
-def test_health_allows_proxy_checks_but_bounds_a_one_ip_burst(client):
+def test_health_allows_proxy_checks_but_bounds_a_one_ip_burst(client, clock):
     headers = {"Fly-Client-IP": "192.0.2.40"}
 
     for _ in range(120):
@@ -127,7 +127,7 @@ def test_each_bearer_auth_failure_shape_is_audited(
     assert f"outcome={outcome}" in caplog.text
 
 
-def test_one_ip_is_rate_limited_after_ten_failed_auth_attempts(client, caplog):
+def test_one_ip_is_rate_limited_after_ten_failed_auth_attempts(client, caplog, clock):
     headers = {
         "Authorization": "Bearer always-invalid",
         "Fly-Client-IP": "203.0.113.18",
@@ -149,11 +149,7 @@ def test_one_ip_is_rate_limited_after_ten_failed_auth_attempts(client, caplog):
     assert client.get("/api/projects", headers=other_ip).status_code == 401
 
 
-def test_failed_auth_allowance_recovers_after_one_minute(client, monkeypatch):
-    from server import rate_limit
-
-    now = [1_000.0]
-    monkeypatch.setattr(rate_limit, "monotonic", lambda: now[0])
+def test_failed_auth_allowance_recovers_after_one_minute(client, clock):
     headers = {
         "Authorization": "Bearer always-invalid",
         "Fly-Client-IP": "203.0.113.23",
@@ -163,7 +159,31 @@ def test_failed_auth_allowance_recovers_after_one_minute(client, monkeypatch):
         assert client.get("/api/projects", headers=headers).status_code == 401
     assert client.get("/api/projects", headers=headers).status_code == 429
 
-    now[0] += 61
+    # Part of the window has passed: what is left of it, not the whole of it.
+    clock[0] += 40
+    waiting = client.get("/api/projects", headers=headers)
+    assert (waiting.status_code, waiting.headers["Retry-After"]) == (429, "20")
+
+    clock[0] += 21
+    assert client.get("/api/projects", headers=headers).status_code == 401
+
+
+def test_the_wait_is_counted_from_the_first_failure_not_from_the_last(client, clock):
+    """Ten failures, 3 s apart: the first leaves the window 60 s after it was made, which is
+    30 s after the eleventh attempt. Counted from the last failure it would be 57 s."""
+    headers = {
+        "Authorization": "Bearer always-invalid",
+        "Fly-Client-IP": "203.0.113.25",
+    }
+
+    for _ in range(10):
+        assert client.get("/api/projects", headers=headers).status_code == 401
+        clock[0] += 3
+
+    limited = client.get("/api/projects", headers=headers)
+    assert (limited.status_code, limited.headers["Retry-After"]) == (429, "30")
+
+    clock[0] += 30
     assert client.get("/api/projects", headers=headers).status_code == 401
 
 
@@ -244,7 +264,9 @@ def test_register_project_201(client, user_factory):
     u = user_factory("dev2")
     r = client.post("/api/projects", headers=u["auth"], json={"remote_url": "git@github.com:Org/B.git"})
     assert r.status_code == 201
-    assert r.json() == {"id": r.json()["id"], "canonical_remote": "github.com/org/b", "name": "b"}
+    # D22 adds `store_extracts`: a new project keeps extracts.
+    assert r.json() == {"id": r.json()["id"], "canonical_remote": "github.com/org/b", "name": "b",
+                        "store_extracts": True}
 
 
 def test_register_project_explicit_name(client, user_factory):
@@ -278,6 +300,7 @@ def test_register_duplicate_409_with_who_and_when(client, user_factory):
         "id": created["id"],
         "canonical_remote": "github.com/org/b",
         "name": created["name"],
+        "store_extracts": True,                      # D22
     }
     assert body["registered_by"] == "dev2"           # who
     assert body["registered_at"].endswith("Z")       # when (ISO UTC)

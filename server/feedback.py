@@ -20,9 +20,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import suppress
 from datetime import datetime, timezone
 
-from server import recall
+from server import access, recall, storage
 
 # The closed vocabulary. The CHECK below is GENERATED from it, so the wire's vocabulary
 # and the table's cannot drift; the values are this literal tuple, never input.
@@ -77,28 +78,38 @@ def feedback_hash(user_id: int, item_id: int, verdict: str, note: str) -> str:
     ).hexdigest()
 
 
-def insert(conn: sqlite3.Connection, *, user_id: int, project_id: int, item_id: int,
+def insert(conn: storage.Connection, *, user_id: int, project_id: int, item_id: int,
            verdict: str, note: str, created_at: str) -> int:
     """The new row's id; :class:`Duplicate` when the same feedback exists.
 
-    Only the UNIQUE ``feedback_hash`` is a duplicate. Any other integrity error (a CHECK,
+    Only a ``feedback_hash`` that is stored is a duplicate. Any other integrity error (a CHECK,
     a foreign key) is re-raised: answering 409 for it would tell the client "already
     recorded" about a row that does not exist (the F5 rule of ``POST /api/entries``).
+
+    The transaction is this function's own: it commits it, or rolls it back whatever the
+    failure, so a connection that stays open does not keep the write lock. With one already
+    open on ``conn`` it raises the database's error before it writes, and leaves it as it is.
     """
+    said = feedback_hash(user_id, item_id, verdict, note)
+    # Outside the `try`: a transaction that this did not open is not this one's to end.
+    storage.begin_write(conn)
     try:
-        cur = conn.execute(
+        feedback_id = storage.insert(
+            conn,
             "INSERT INTO recall_feedback (user_id, project_id, item_id, verdict, note, "
             "feedback_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (user_id, project_id, item_id, verdict, note,
-             feedback_hash(user_id, item_id, verdict, note), created_at))
+            (user_id, project_id, item_id, verdict, note, said, created_at))
         conn.commit()
-    except sqlite3.IntegrityError as exc:
+    except storage.INTEGRITY_ERRORS as exc:
         conn.rollback()
-        if (getattr(exc, "sqlite_errorname", "") == "SQLITE_CONSTRAINT_UNIQUE"
-                and "feedback_hash" in str(exc)):
+        if storage.already_stored(conn, exc, "recall_feedback", said):
             raise Duplicate() from exc
         raise
-    return cur.lastrowid
+    except BaseException:
+        with suppress(*storage.ERRORS):      # the first error is the one to report
+            conn.rollback()
+        raise
+    return feedback_id
 
 
 def parse_since(raw: str) -> str | None:
@@ -118,8 +129,9 @@ def parse_since(raw: str) -> str | None:
         return None
 
 
-def stats(conn: sqlite3.Connection, since: str | None) -> dict:
-    """Team totals since ``since`` (normalized by :func:`parse_since`), or ever.
+def stats(conn: storage.Connection, scope: access.Scope, since: str | None) -> dict:
+    """Team totals since ``since`` (normalized by :func:`parse_since`), or ever, over the
+    projects in ``scope``: each query filters before it groups and limits.
 
     Nothing here is grouped by, filtered by or returned with a user: that is the rule.
     ``feedback`` counts every row; ``top_useful`` counts the PEOPLE who found an item
@@ -127,22 +139,23 @@ def stats(conn: sqlite3.Connection, since: str | None) -> dict:
     and one person filing the same item five times is still one person.
     """
     floor = since or ""
+    in_scope, params = scope.where("project_id").on(conn)
     recalls = dict.fromkeys(recall.SOURCES, 0)
     recalls.update(conn.execute(
-        "SELECT source, count(*) FROM recall_events WHERE created_at >= ? GROUP BY source",
-        (floor,)).fetchall())
+        f"SELECT source, count(*) FROM recall_events WHERE created_at >= ? AND {in_scope} "
+        "GROUP BY source", (floor, *params)).fetchall())
     verdicts = dict.fromkeys(VERDICTS, 0)
     verdicts.update(conn.execute(
-        "SELECT verdict, count(*) FROM recall_feedback WHERE created_at >= ? GROUP BY verdict",
-        (floor,)).fetchall())
+        f"SELECT verdict, count(*) FROM recall_feedback WHERE created_at >= ? AND {in_scope} "
+        "GROUP BY verdict", (floor, *params)).fetchall())
     top = conn.execute(
         "SELECT i.entry_id, i.ordinal, i.item_type, p.name, count(DISTINCT f.user_id) AS useful "
         "FROM recall_feedback f "
         "JOIN entry_items i ON i.id = f.item_id "
         "JOIN projects p ON p.id = f.project_id "
-        "WHERE f.verdict = 'useful' AND f.created_at >= ? "
-        "GROUP BY f.item_id ORDER BY useful DESC, i.entry_id, i.ordinal LIMIT ?",
-        (floor, TOP_USEFUL)).fetchall()
+        f"WHERE f.verdict = 'useful' AND f.created_at >= ? AND {in_scope} "
+        "GROUP BY i.id, p.id ORDER BY useful DESC, i.entry_id, i.ordinal LIMIT ?",
+        (floor, *params, TOP_USEFUL)).fetchall()
     return {
         "since": since,
         "recalls": recalls,

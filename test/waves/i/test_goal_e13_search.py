@@ -174,7 +174,7 @@ def _legacy_db_with_entries(path: Path, n: int = 5) -> sqlite3.Connection:
 
 
 def test_ac_rt1_backfill_idempotent_and_trigger_covers_new_rows(tmp_path):
-    from server import search
+    from server import access, search
 
     conn = _legacy_db_with_entries(tmp_path / "legacy.db", n=5)
     try:
@@ -191,20 +191,20 @@ def test_ac_rt1_backfill_idempotent_and_trigger_covers_new_rows(tmp_path):
         assert conn.execute("SELECT count(*) FROM entries_fts").fetchone()[0] == 6, (
             "the AFTER INSERT trigger must index rows added after ensure"
         )
-        rows, _ = search.search_entries(conn, 1, "fresh post-ensure")
+        rows, _ = search.search_entries(conn, access.EVERYTHING, 1, "fresh post-ensure")
         assert rows and "fresh post-ensure" in rows[0]["content_md"]
     finally:
         conn.close()
 
 
 def test_search_entries_raises_invalid_query_not_operational_error(tmp_path):
-    from server import search
+    from server import access, search
 
     conn = _legacy_db_with_entries(tmp_path / "q.db", n=1)
     try:
         search.ensure_search_schema(conn)
         with pytest.raises(search.InvalidQuery):
-            search.search_entries(conn, 1, '"unbalanced')
+            search.search_entries(conn, access.EVERYTHING, 1, '"unbalanced')
     finally:
         conn.close()
 

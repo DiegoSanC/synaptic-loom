@@ -178,3 +178,15 @@ pricing, so this route is consistent with the design; it is documented as an opt
   precision.
 - **D-7 (LOW) — use the payload's `transcript_path` as-is.** Do not rebuild the path encoding
   (which replaces `/` and `.` with `-`); the payload already delivers it absolute and correct.
+
+## Additional executors (qualification requirements only)
+
+Codex and Antigravity CLI are eligible independently. Neither is certified here.
+Before connecting either executor, record on the exact supported version that text
+arrives through protected standard input, never arguments, in a neutral directory,
+without tools, hooks, file access, model network access, plugins or inherited project
+instructions. Verify separate profiles, exclusion of the summarizer session, sign-in
+and quota errors, no silent fallback and the corresponding reader and recovery tests
+in [the portable capture design](../changes/2026-12-29-portable-client.md).
+Synthetic executors and help text cannot certify these properties. Claude Code keeps
+its verified invocation unchanged.

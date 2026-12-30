@@ -141,7 +141,7 @@ def test_stats_prints_the_team_totals(env, monkeypatch, capsys):
     assert cli.main(["stats"]) == 0
 
     assert capsys.readouterr().out == (
-        "Team totals, all projects, since the start (never per person)\n"
+        "Team totals, the projects you can read, since the start (never per person)\n"
         "Recalls:   skill 2 · cli 1\n"
         "Feedback:  useful 3 · not_applicable 0 · stale 1\n"
         "Most useful items:\n"
@@ -166,7 +166,7 @@ def test_stats_since_a_number_of_days_sends_that_instant(env, monkeypatch, capsy
     sent = datetime.strptime(seen[0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     assert abs(sent - (before - timedelta(days=7))) < timedelta(minutes=1)
     out = capsys.readouterr().out
-    assert out.startswith("Team totals, all projects, since 2026-09-17T10:00:00Z")
+    assert out.startswith("Team totals, the projects you can read, since 2026-09-17T10:00:00Z")
     assert out.endswith("Most useful items: none yet\n")
 
 

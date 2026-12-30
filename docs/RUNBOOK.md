@@ -28,8 +28,8 @@ Originally deployed on **2026-07-24** . Complements `DESIGN.md §8` and
 | Local phase-1 server | **RETIRED at the cutover** — `loom-server.service` stopped and disabled; `~/.loom-server/loom.db` frozen, not an authority |
 | Server interpreter | `<repo>/.venv/bin/python` (extras `[server,dev]`) |
 | Client (dev) | `~/.loom/` + venv `~/.loom/venv` (`loom` package, editable, extra `[client]`) |
-| SessionEnd hook | `~/.loom/hooks/sessionend.sh`, registered in `~/.claude/settings.json` |
-| Skills | `~/.claude/skills/loom/` and `~/.claude/skills/loom-register/` |
+| SessionEnd hook | `~/.loom/hooks/sessionend.sh`, registered in `~/.claude/settings.json` (or the `claude_config_dir` of `config.json`) |
+| Skills | `~/.claude/skills/loom/` and `~/.claude/skills/loom-register/` (same directory) |
 | Dev config | `~/.loom/config.json` (chmod 600) → points at `https://<app>.fly.dev`, the machine's device token |
 | Users and machines | `server.admin listusers` / `listdevices`, inside the Machine (§2 → "Administering users") |
 | Pilot project | one synthetic project with a fictitious remote, `github.com/example-group/loom-pilot` |
@@ -126,7 +126,7 @@ separate database.
 ```bash
 docker build -t loom-server .
 mkdir -p /tmp/loom-vol                     # stands in for the Fly volume
-docker run --rm -p 127.0.0.1:8080:8080 -v /tmp/loom-vol:/data loom-server
+docker run --rm -p 127.0.0.1:8080:8080 -e LOOM_DB=/data/loom.db -v /tmp/loom-vol:/data loom-server
 curl -sf http://127.0.0.1:8080/api/health  # -> {"status":"ok","version":"0.1.0"}
 ```
 
@@ -142,8 +142,8 @@ Things worth knowing before changing any of it:
 
 | Thing | Why it is the way it is |
 |---|---|
-| `LOOM_DB=/data/loom.db` | Set in the image AND in `fly.toml`. Unset, `server/db.py` falls back to `./loom.db` — which boots, answers health and even survives a restart, on a disk that dies with the container. |
-| The entrypoint runs as root, briefly | Fly attaches the volume at runtime as `root:root`, so `COPY --chown` cannot help. It `chown -R`s `/data` and then `exec`s as `app`. |
+| `LOOM_DB=/data/loom.db` | Set in `fly.toml`, and on the command line above. The image names no database: with neither `LOOM_DB` (SQLite) nor `LOOM_DATABASE_URL` (PostgreSQL) the entrypoint exits 78, because a server on a file nobody chose boots, answers health and loses every entry with the container. `docs/DATABASE.md` §1 has every case. |
+| The entrypoint runs as root, briefly | Fly attaches the volume at runtime as `root:root`, so `COPY --chown` cannot help. It `chown -R`s `/data` and then `exec`s as `app`. With PostgreSQL it does not touch `/data`. |
 | The `CMD` is in exec form | So uvicorn is PID 1 and gets SIGTERM directly. In shell form `/bin/sh -c` swallows it and the process is hard-killed on every idle stop. |
 | `fly.toml`'s `kill_timeout` | Must stay `>=` uvicorn's `--timeout-graceful-shutdown`, or Fly kills it mid-shutdown. |
 | The image has no client | `server/` imports nothing from `loom`, so the image carries the dependencies and `server/` and nothing else — not `client/`, not the test suites. |
@@ -166,7 +166,7 @@ be served again. See "Migration from the phase-1 server" below.
 | Machine | `shared-cpu-1x` · 256MB · `cdg` — exactly one (AC4) |
 | Volume | `loom_data` · 1GB · `cdg` · encrypted · daily snapshots, **retention 14 days** (§3 — the backup) |
 | IPs | v4 **shared** (a dedicated v4 is $2/mo) · one v6 |
-| DB path | `/data/loom.db` (`LOOM_DB`, image ENV + `fly.toml [env]`) |
+| DB path | `/data/loom.db` (`LOOM_DB`, `fly.toml [env]` alone: the image has no default) |
 | Image | whatever the last `fly deploy` built. History: `fly releases --image -a <app>` |
 
 Commands below write `<machine-id>` and `<volume-id>`; read the current ones with
@@ -280,6 +280,23 @@ tables), but entries it accepts in that window carry no items. An entry posted w
 items — by an old client, or from a v1/pre-OKF capture — is simply read as a whole, as
 before; there is no backfill.
 
+#### Deploying stemmed search (RT.1, amended 2026-10-24)
+
+The release that tokenizes both search indexes with Porter stemming (`migration` finds
+"migrations") rebuilds them at boot: `entries_fts` and `entry_items_fts` are dropped and
+re-created from the stored entries and items, each in its own transaction, before the
+first request is served (an interrupted rebuild leaves that index as it was, and the next
+start finishes the job). They are indexes only — no entry, item or link is touched —
+and the rebuild takes a moment proportional to the logbook's size.
+
+1. Take an on-demand snapshot first (§3a), as for every release that migrates at boot.
+2. `fly deploy --ha=false`, then check `GET /api/health` and that a `?q=` search answers
+   `200` (a plural finding its singular is the visible change).
+
+No client update is needed. Rolling the image back is safe: an older server finds the
+indexes complete and keeps using them, stemming included, because the tokenizer is part of
+each index's own definition.
+
 #### Deploying feedback and stats (plan of 2026-09-23, slice F)
 
 The release that adds `POST /api/feedback` and `GET /api/stats` creates one table at boot,
@@ -351,6 +368,110 @@ An orphaned branch may be the one a real machine kept using (the other branch th
 from a copy or a thief). That machine gets a **loud 401** (`loom status`, `loom doctor`)
 and recovers by enrolling again with a fresh `invite`: the accepted trade-off. After step 3
 the next start logs `count=0`.
+
+#### Deploying stored extracts (D22)
+
+The release that keeps each entry's redacted extract adds one table, `entry_extracts`,
+and one column, `projects.store_extracts`, at boot. The column's default is **on, for the
+projects that already exist too**: from the first entry posted by an updated client, the
+server keeps the redacted conversation next to it. Decide per project before you deploy.
+
+1. Snapshot (§3a), then `fly deploy --ha=false`; check `GET /api/health` and that
+   `GET /api/projects` lists `store_extracts` for each project.
+2. For every project that must not keep extracts, right after the deploy:
+   ```bash
+   fly ssh console -a <app> -u app -C "python -m server.admin extracts --remote <repo> off"
+   # Compose (as `app`, never root: a root-owned WAL sidecar is one the server cannot write)
+   docker compose exec -u app loom python -m server.admin extracts --remote <repo> off
+   ```
+   A client that already runs the new version reads the flag from a listing cached for up
+   to an hour; until it refreshes it may still send an extract, which the server drops.
+3. Update the clients with `install.sh --update`; its `loom doctor` names the captured
+   projects that keep extracts. An older client sends none, and an older server is sent
+   none.
+
+`--purge` with `off` deletes the stored rows and then rewrites the database file (`VACUUM`,
+then a checkpoint that empties the WAL): when it exits 0, neither the live database file
+nor its WAL holds the purged extracts' bytes any more. The rewrite needs free space for
+about one more copy of the database on the data volume and one in the container's
+temporary directory, and writes wait while it runs. It exits 1 and says so when another
+connection (a request being served, a backup being taken) kept it from finishing: the rows
+are deleted, the bytes may not be, and running the same command again completes it. A
+purge run by a server version that only deleted the rows left their bytes in the file;
+running `off --purge` again rewrites it.
+
+Backups and volume snapshots taken **before** the purge (§3) keep the extracts until
+their retention removes them (D8/D18).
+
+#### Deploying session time and link origin (`occurred_at`, `origin`)
+
+The release that stores when a session happened (`occurred_at` on `POST /api/entries`) and
+who decided a link (`origin` on `POST /api/item-links`) adds one column to each of two
+existing tables at boot: `entries.occurred_at` and `item_links.origin`. Existing rows keep
+`NULL`, which reads as "unknown". Order matters, because an **old server answers `201` and
+silently drops** both fields:
+
+1. Take an on-demand snapshot first (§3a), as for every release that migrates at boot.
+2. `fly deploy --ha=false`, then check `GET /api/health` and prove the new server is the one
+   answering: an authenticated `POST /api/item-links` with
+   `{"from": "999999.1", "to": "999998.1", "kind": "supersedes", "origin": "deploy probe"}`
+   must be a `422 validation_error` that names `origin`. A `404 item_not_found` is the old
+   server. Neither stores anything.
+3. Only then update the clients (`install.sh --update`).
+
+**What the wrong order loses for good:** the session time of every entry, and the origin of
+every link, that an updated client posts before the server is upgraded. Sending them again
+does not repair it: the upgraded server answers `409` (`duplicate_entry`, `duplicate_link`)
+and keeps the row without the value. There is no backfill. The entries and links themselves
+are stored whole.
+
+An older client works against the new server: its entries have no session time and its links
+no origin. Rolling the image back after step 2 keeps the values already stored, although the
+old image does not serve them; what it accepts in that window is stored without them.
+
+#### A database that requires an access policy (D27)
+
+A server plugin may decide which projects each user reaches. **The plugin, not the server,
+records in the database that its policy is needed**, when it writes a rule that limits
+access. With that record, a server without the policy does not start, and the last lines of
+its log name both:
+
+```
+RuntimeError: this database requires the access policy 'example', version 2 or later; the policy in use is none. …
+Application startup failed. Exiting.
+```
+
+- `the policy in use is none`: the image has no plugin that provides one. Another name, or a
+  lower version: it has another plugin, or an older copy.
+- **The fix is the image, not the database:** deploy one that has the plugin, at that version
+  or later. The data is untouched, and a restored backup asks for the same policy.
+
+`access-requirement` prints the record. It works while the server is down, from any process
+that can open the database, on SQLite and on PostgreSQL:
+
+```bash
+.venv/bin/python -m server.admin access-requirement
+# -> A server starts on this database only with the access policy 'example', version 2 or later (since …).
+# Compose: the container does not stay up for `exec`, so start one for the command.
+docker compose run --rm --no-deps loom python -m server.admin access-requirement
+```
+
+`access-requirement --clear` removes the record. It is for whoever stops using the plugin.
+**From the next start without the policy, every user of the server reads every project.**
+
+**Without the record, a server without the plugin starts, and every user reads every
+project.** Installing the plugin does not, by itself, write it. So run
+`access-requirement` before you remove or replace the plugin, and after a restore. If it
+answers `No access policy is required to start a server on this database.`, nothing stops a
+server that lacks the plugin, whatever the plugin limits today.
+
+Two more cases that the record does not cover:
+
+- **An image from before D27 does not look for it**, on SQLite or on PostgreSQL: it starts, and
+  shows every project to every user. Never open a database whose plugin limits access with such
+  an image, and do not roll back to one. This includes a copy restored from a backup.
+- A backup from before a rule was written does not hold that rule. After a restore, check the
+  plugin's rules before you let users in.
 
 #### Rollback restores the IMAGE, not the data
 
@@ -653,13 +774,62 @@ managed by other means).
 > portable is out of scope for phase 2 (the hook is a frozen contract); the pilot host is
 > WSL2, where the kick works.
 
+### Client plugins (D23)
+
+A client plugin is a Python distribution installed into the client's venv that declares
+an entry point in `loom.client_plugins`. After each `loom process` pass, every entry the
+pass stored is handed to every plugin, each in a child process of its own.
+
+```bash
+~/.loom/venv/bin/pip install <distribution>     # install one (pip uninstall removes it)
+~/.loom/venv/bin/loom doctor | grep 'client plugins'
+grep -P '\tplugin_(done|failed)\t' ~/.loom/log/processor.log | tail
+```
+
+- **`plugin_done` / `plugin_failed`:** one line per plugin and entry, with its name, the
+  entry id and, on failure, `exit=<n>`, `timeout`, `error=<type>`, `not_installed` (the
+  distribution was uninstalled meanwhile) or `body_refused` (below). A plugin's own output
+  is discarded; it keeps its own log if it needs one.
+- **What a plugin is handed:** the stored entry, and its redacted extract only when the
+  project keeps extracts (`store_extracts`, D22). For a project that keeps none the
+  plugin is still called, with an empty extract.
+- **`body_refused`:** a body a plugin sends with `loom.server_request` is scanned first
+  with the scanner of step 8 (gitleaks ∪ regex). A finding, or a scan that cannot run,
+  sends nothing and raises `loom.plugins.BodyRefused` in the plugin; the line appears
+  when the plugin does not catch it. Neither the body nor the value found is logged. A
+  request without a body is not scanned.
+- **`spool not removed file=<name> error=<type>`** (session `plugins`): a file in
+  `~/.loom/plugins_spool/` could not be deleted, so its entry was not run and the pass
+  stopped running plugins. Fix the directory's permissions (it is `0700`, yours) or
+  remove the named file; the next pass carries on from there.
+- **Timeout:** `plugins.timeout_s` in `config.json` (default 600 s, 1–3600). Past it the
+  run ends as `timeout`.
+- **Nothing of a run outlives it.** When a run ends, however it ends, its process group is
+  killed: the plugin and whatever it started without leaving that group (a process that
+  calls `setsid` itself escapes it). If the pass dies first, the plugin kills its own
+  group within a second.
+- **Nothing a plugin does costs or delays a capture.** Plugins run after the pass has
+  settled every entry and released its lock. The pass leaves its entries in
+  `~/.loom/plugins_spool/` and takes `~/.loom/plugins.lock` without waiting: if another
+  pass is running plugins, that one takes the new entries too, and otherwise the next pass
+  does. No capture waits for a plugin, and two plugin runs never overlap; the pass that
+  holds the lock runs the plugins before it exits, so under systemd the timer's next pass
+  starts after that run. A plugin's work for an entry is not retried, and with no plugin
+  installed a pass deletes what is left in the spool (`plugin_spool_dropped`).
+
 ---
 
 ## 3. Backup and restore
 
-Two topologies, two mechanisms. **3a** is the hosted deployment on Fly.io and becomes the
-only one that matters once the migration in §2 is done. **3b** is the phase-1 localhost
-server and is retired with it (#17).
+One mechanism per topology. **3a** is the hosted deployment on Fly.io and becomes the
+only one that matters for the pilot once the migration in §2 is done. **3b** is the phase-1
+localhost server and is retired with it (#17). **3c** is a server on Kubernetes. Docker
+Compose is in `docs/SERVER-GUIDE.md` Part 2 §8. All of these are for SQLite; on PostgreSQL the
+procedure is `docs/POSTGRES-BACKUP.md`.
+
+**If you move off SQLite, retire its backup schedule too.** A schedule that stays keeps
+copying the old database and keeps reporting success, while nothing backs up the new one. The
+steps are in `docs/DATABASE.md` §4.
 
 ### 3a. Fly.io — volume snapshots (DESIGN.md D8)
 
@@ -802,6 +972,225 @@ systemctl --user start loom-server
 
 > The backup inherits the sensitivity of the data (same host, same permissions) — DESIGN §8.
 
+### 3c. Kubernetes (DESIGN.md D24)
+
+For a server deployed with `docs/SERVER-GUIDE.md` Part 3, which explains each piece. Run the
+commands from your own directory, the one with your `kustomization.yaml`. Replace each `<…>`
+first. Paste one block at a time: every block works in bash and in zsh, and stops at the first
+command that fails.
+
+| Property | Value |
+|---|---|
+| Mechanism | `server/backup.sh` in the `backup` container of `loom-0`, into the claim `loom-backups`; another machine pulls the copies out of the cluster |
+| **RPO**, while backups and pulls succeed | Volume lost: the interval plus the time one backup takes, **about 6 h**. Cluster lost: that plus the time between two pulls, **about 12 h** with the 6-hourly pull. While they fail, the loss grows until someone acts on the alert |
+| Retention | The newest 56 copies in the cluster: 14 days of scheduled backups at 6 h, less for each restart of the pod and each backup by hand, because those add copies too. A held copy (`backup.sh --hold`, before an upgrade) stays besides those until you delete its marker. 30 days on the machine that pulls |
+| Alerting | The pull fails when it cannot reach the server, when a copy arrives damaged, or when the newest backup there is more than 13 h old; cron mails that if the machine delivers mail. In the cluster, **nothing**: the pod stays `2/2 Running` while backups fail, and only the container's log says `BACKUP FAILED` |
+
+**Back up now** — before an upgrade (before its `kubectl apply`, SERVER-GUIDE Part 3 §7), a
+restore, or anything that rewrites `/data`:
+
+```bash
+kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh
+```
+
+It answers `backup.sh: wrote /backups/loom/loom-<UTC time>.db (… bytes, integrity_check ok)`.
+Add `--hold` before an upgrade: that copy then stays until you release it.
+
+**Weekly check:**
+
+```bash
+kubectl -n loom logs loom-0 -c backup --tail=4
+kubectl -n loom exec loom-0 -c backup -- df -h /data /backups
+```
+
+The last `wrote` line has the UTC time of the newest backup in its name: less than 6 h ago. There
+is no `BACKUP FAILED` after it.
+
+When backups fail, the lines above `BACKUP FAILED` give the cause.
+
+- `no source database at …`: on the very first start, the server had not created the database
+  yet, and the next try succeeds. Later, the database file is gone: restore the newest backup.
+- `has no table …`: the database file exists without its tables. On the very first start the
+  server was creating them, and the next try succeeds. Later, the live file is damaged: treat it
+  as the next case.
+- `integrity_check … is not ok`: the copy is damaged, usually because the live database is.
+  Delete no older backup, and restore the newest one.
+- `database or disk is full`: `/backups` is full (`df` above). A lower `LOOM_BACKUP_KEEP` frees
+  nothing by itself, because old copies are deleted only after a new one is written, and that
+  one does not fit. Free the space by hand. First see that the machine that pulls has the
+  copies (`ls ~/loom-offsite`). This deletes the older half of the copies in the cluster, never
+  the last one and never a held one:
+
+  ```bash
+  kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh --free-half
+  ```
+
+  Back up now, and run it again if that still fails. When only one copy is left and a second one
+  does not fit, the claim is too small. Then make it last: set `LOOM_BACKUP_KEEP` in
+  `kustomization.yaml` to the number of copies that the command left, or less, apply and delete
+  the pod; or give `loom-backups` more room with a patch, if your storage class has
+  `allowVolumeExpansion`.
+
+**A node is lost** (`kubectl get nodes` says `NotReady`, and `loom-0` stays `Terminating`).
+Kubernetes starts no second `loom-0`, because it cannot know whether the first one still runs.
+That protects the database. **Never force it with `kubectl delete pod --force`**: if the node
+is only cut off, two servers then write to one database.
+
+1. If the node comes back, `loom-0` starts again by itself.
+2. If it does not, first make sure that it is **off**: power it off or delete the machine at
+   your provider. Only then tell the cluster, which removes the pod and makes a new one on
+   another node. A network disk follows it, and that can take some minutes:
+
+   ```bash
+   kubectl delete node <the lost node>
+   ```
+3. With a **local** disk, both volumes are gone with the node, the backups too, and `loom-0`
+   stays `Pending`. Make an empty backups claim, then restore the newest **off-cluster** copy
+   (below, from step 3):
+
+   ```bash
+   kubectl -n loom delete pvc loom-backups && kubectl apply -k .
+   ```
+
+**Restore, and the drill** — into a NEW volume, never over the live one. In another cluster,
+SERVER-GUIDE Part 3 §8b says how to begin; `kubectl config current-context` says where you are.
+
+**1. Take the backup out of the cluster**, or use the newest copy of the machine that pulls. The
+first block lists the backups, the second one fetches the one you chose.
+
+```bash
+kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh --export | tar -tvf -
+```
+
+```bash
+mkdir -p ~/restore && chmod 700 ~/restore &&
+kubectl -n loom exec loom-0 -c backup -- /app/server/backup.sh --export \
+  | tar -C ~/restore -xf - loom-<UTC time>.db
+```
+
+**2. Mark the server you leave**, if it still answers, now that the backup is taken. The
+restored server must not know this entry: that is how the drill tells the two apart. The entry
+stays in the logbook of the server you leave, so use a project that you keep for tests. The
+token is `token` in a client's `~/.loom/config.json`.
+
+```bash
+TOKEN='<a device token>'
+REMOTE='<the remote of a registered test project>'
+MARKER="drillmarker$(date -u +%Y%m%d%H%M%S)"
+```
+
+```bash
+kubectl -n loom exec -i loom-0 -c loom -- env TOKEN="$TOKEN" REMOTE="$REMOTE" MARKER="$MARKER" python - <<'PY'
+import hashlib, json, os, urllib.request
+marker = os.environ["MARKER"]
+text = f"## Notes\n\n- [fact] Restore drill: {marker} was written after the backup.\n"
+body = {"project_remote": os.environ["REMOTE"], "session_id": marker, "content_md": text,
+        "content_hash": hashlib.sha256(text.encode()).hexdigest()}
+request = urllib.request.Request(
+    "http://127.0.0.1:8080/api/entries", data=json.dumps(body).encode(),
+    headers={"Authorization": "Bearer " + os.environ["TOKEN"], "Content-Type": "application/json"})
+urllib.request.urlopen(request, timeout=10)
+print("marker stored:", marker)
+PY
+```
+
+**3. Fill a new claim** with the backup. The server keeps running; a bad file changes nothing.
+
+```bash
+../loom/deploy/kubernetes/restore.sh loom ~/restore/loom-<UTC time>.db
+```
+
+**4. Switch.** First put the claim name that `restore.sh` printed in `claimName` in
+`kustomization.yaml`. Then:
+
+```bash
+kubectl apply -k . &&
+kubectl -n loom delete pod loom-0 --ignore-not-found &&
+kubectl -n loom wait --for=create pod/loom-0 --timeout=60s &&
+kubectl -n loom wait --for=condition=Ready pod/loom-0 --timeout=300s
+```
+
+**5. Verify**: health, an authenticated read AND a `?q=` search, on the restored data. `NEW` is
+the claim that `restore.sh` printed. `WORD` is a word of an entry that is in the backup. `TOKEN`
+is a device token, as in step 2. The last line keeps the `MARKER` of step 2 and leaves it empty if
+you skipped that step or opened a new terminal.
+
+```bash
+NEW='<the new claim>'
+WORD='<a word you expect>'
+TOKEN='<a device token>'
+MARKER="${MARKER:-}"
+```
+
+```bash
+CLAIM=$(kubectl -n loom get pod loom-0 -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
+kubectl -n loom exec -i loom-0 -c loom -- env TOKEN="$TOKEN" CLAIM="$CLAIM" NEW="$NEW" WORD="$WORD" MARKER="$MARKER" python - <<'PY'
+import json, os, sys, urllib.parse, urllib.request
+env = os.environ
+def get(path):
+    request = urllib.request.Request("http://127.0.0.1:8080" + path,
+                                     headers={"Authorization": "Bearer " + env["TOKEN"]})
+    return json.load(urllib.request.urlopen(request, timeout=10))
+def hits(word):
+    return sum(len(get(f"/api/projects/{p['id']}/entries?q={urllib.parse.quote(word)}")["entries"])
+               for p in projects)
+health = get("/api/health")["status"]
+projects = get("/api/projects")["projects"]
+found, late = hits(env["WORD"]), hits(env["MARKER"]) if env["MARKER"] else 0
+print(f"health {health}; {len(projects)} projects; {found} entries with {env['WORD']!r}; claim {env['CLAIM']}")
+wrong = [text for bad, text in [
+    (health != "ok", "the server is not healthy"),
+    (env["CLAIM"] != env["NEW"], f"the pod does not mount {env['NEW']!r}"),
+    (not found, "the search finds nothing"),
+    (late, "the marker is there: this is the server you left, not the backup"),
+] if bad]
+if not env["MARKER"]:
+    print("no MARKER: only the claim's name says that this is the restored database")
+sys.exit("DRILL FAILED: " + "; ".join(wrong) if wrong else print("DRILL PASSED"))
+PY
+```
+
+Then, for the server that people use, `curl -sf https://loom.example.com/api/health` from a
+client machine proves the way in.
+
+**6. Only when step 5 says `DRILL PASSED`**, delete the claim you left. With most storage
+classes this deletes the disk. The first block lists the claims, and then the one in use, which
+you keep:
+
+```bash
+kubectl -n loom get pvc &&
+kubectl -n loom get pod loom-0 -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}{"\n"}'
+```
+
+```bash
+kubectl -n loom delete pvc <the old claim>
+```
+
+Until step 6, the way back is the old name in `claimName` and step 4 again. **If the old claim
+is `loom-data`, step 6 is not final**: that claim is in the manifests, so the next
+`kubectl apply -k .` makes it again, empty and unused.
+
+**Rollback.** The image and the data roll back separately, as on Fly (§2). **An older server on a
+database that a newer one has migrated is not supported**, so decide first which case you have:
+
+- **The new version changed the schema, or you do not know.** Go back to the held copy that the
+  upgrade made (SERVER-GUIDE Part 3 §7). Put the previous tag in `newTag`, and do not apply it
+  yet. Do step 1 above with the name of the held copy, then steps 3 to 5. The `apply` of step 4
+  starts the old version on the restored data. Entries written since the upgrade stay on the
+  volume you leave.
+- **The release notes of the new version say that the schema is the same.** Put the previous tag
+  in `newTag`, then:
+
+  ```bash
+  kubectl apply -k . &&
+  kubectl -n loom delete pod loom-0 &&
+  kubectl -n loom wait --for=create pod/loom-0 --timeout=60s &&
+  kubectl -n loom wait --for=condition=Ready pod/loom-0 --timeout=300s
+  ```
+
+`kubectl rollout undo` is not the way: it changes the cluster and not your files, and the next
+`kubectl apply -k .` undoes it.
+
 ---
 
 ## 4. Adding / removing users and machines
@@ -823,6 +1212,10 @@ export LOOM_DB=~/.loom-server/loom.db
 .venv/bin/python -m server.admin revoke-orphans                                   # once, on the D19 upgrade (§2)
 .venv/bin/python -m server.admin promote --email dev2@example.test                # role admin (D20)
 .venv/bin/python -m server.admin demote --email dev2@example.test                 # role member
+.venv/bin/python -m server.admin extracts --remote github.com/org/repo off        # D22: stop keeping its extracts
+.venv/bin/python -m server.admin extracts --remote github.com/org/repo off --purge  # …and delete the stored ones
+.venv/bin/python -m server.admin extracts --remote github.com/org/repo on
+.venv/bin/python -m server.admin access-requirement                               # D27: the access policy this database needs (§2)
 # Break-glass: a permanent token printed once (pre-#20 flow; still valid, never expires)
 .venv/bin/python -m server.admin adduser --name dev2 --email dev2@example.test
 ```
@@ -857,11 +1250,12 @@ live machine has a **Retire** and a **Revoke (lost or stolen)** button (`revoked
 
 **Settings for the web's writes (D20).** Three server settings, read from the environment
 (`fly.toml [env]`; on Compose, the `loom` service's `environment:` in
-`deploy/compose/docker-compose.yml`):
+`deploy/compose/docker-compose.yml`; on Kubernetes, the ConfigMap `loom-config`, through your
+own `kustomization.yaml`):
 
 | Setting | Default | What it does |
 |---|---|---|
-| `LOOM_PUBLIC_URL` | Fly: `https://$FLY_APP_NAME.fly.dev`; Compose: `https://${LOOM_DOMAIN}`; otherwise none | The URL people open the UI at. Every `/ui` write must come from that origin (`403 bad_origin` otherwise), so set it whenever the browser reaches the server under another name. With no URL at all, every write — sign-out, "Add a machine", "Revoke", the *Users* forms — answers `403 public_url_unset` while browsing still works, and startup logs one `WARNING` from the logger `uvicorn.error.loom.public_url`: `public_url_unset: no LOOM_PUBLIC_URL (or FLY_APP_NAME), so every /ui write is refused (D20)`. Seeing it after a deploy means: set `LOOM_PUBLIC_URL` and restart |
+| `LOOM_PUBLIC_URL` | Fly: `https://$FLY_APP_NAME.fly.dev`; Compose: `https://${LOOM_DOMAIN}`; Kubernetes: the ConfigMap's; otherwise none | The URL people open the UI at. Every `/ui` write must come from that origin (`403 bad_origin` otherwise), so set it whenever the browser reaches the server under another name. With no URL at all, every write — sign-out, "Add a machine", "Revoke", the *Users* forms — answers `403 public_url_unset` while browsing still works, and startup logs one `WARNING` from the logger `uvicorn.error.loom.public_url`: `public_url_unset: no LOOM_PUBLIC_URL (or FLY_APP_NAME), so every /ui write is refused (D20)`. Seeing it after a deploy means: set `LOOM_PUBLIC_URL` and restart |
 | `LOOM_SETUP_CODE_TTL_S` | `600` (10 minutes) | Life of a setup code from *My machines* → "Add a machine", in seconds; read when a code is issued. A non-positive or non-numeric value is the default |
 | `LOOM_AUTH_EVENTS_RETENTION_DAYS` | `180` | `auth_events.client_ip` (the address of every web action and sign-in) is **personal data**, so the server deletes `auth_events` rows older than this many days every time it starts. A non-positive or non-numeric value is the default |
 
@@ -1283,6 +1677,23 @@ you the verbose pass). To force one pass immediately:
 - **Quarantine** (a secret detected in a summary): review the file in
   `~/.loom/quarantine/`, redact it and upload it with
   `~/.loom/venv/bin/loom push-quarantine <file>` (it rescans; rejects if still dirty).
+- **Undelivered summaries** (`~/.loom/undelivered/`): the summary of a session whose upload
+  has not been confirmed, one file per summary (directory `0700`, files `0600`). The next
+  pass posts it instead of paying for a second model call. **The files hold session
+  content**, like quarantine. There is nothing to do by hand: a file goes when its entry is
+  delivered, quarantined or dropped, when its marker leaves `queue/`, and when its project
+  is not enabled on this machine (opt-in mode) — `loom disable` deletes it at once, with the server down
+  or capture paused too. In two rare cases it stays longer: if the repo's remote was renamed
+  after the summary was stored, until a pass has the server or a fresh cached project list
+  (less than `cache_ttl_s` old: one hour by default); if `loom disable` ended `all_registered` mode while a pass was running, until the next pass.
+  Deleting one yourself is safe and costs one model call. In `~/.loom/log/processor.log`:
+
+  | Line | Means | Action |
+  |---|---|---|
+  | `summary_replayed  no summarizer call` | a stored summary was used again; a later line of the same session says how its upload ended | none, unless it repeats on every pass: then read that later line (`kept_network_error`, `kept_auth_rejected`, `kept_registry_error`, `error  unexpected status …`) |
+  | `summary_not_stored  <error>` | the file could not be written; the entry was posted anyway, and only a failed upload costs a second model call | `FileNotFoundError` is usually `loom disable`, run in any repo while the pass was writing the file: nothing to do. Any other error: check the free space and the permissions of `~/.loom/undelivered/` |
+  | `undelivered_not_pruned  <error>` | a cleanup of the directory failed, so a file may have outlived its marker or its project; the next pass tries again | if it repeats, check the permissions of `~/.loom/`; deleting the files by hand is safe |
+
 - **Stuck marker** (`failed/`, `adapter_error`, `registry_error`, `pipeline_error`): shows up in
   `loom status`. Diagnose in `~/.loom/log/processor.log` and `~/.loom/log/hook.log`.
   - `registry_error` / `kept_server_unreachable` are self-healing: they retry on the next
@@ -1627,7 +2038,8 @@ perfectly healthy transcript permanently — silent capture loss with a diagnost
 an I/O error rather than corruption.
 
 *How likely is that here?* **Unverified, and worth measuring rather than assuming.** On the
-default `sweep.transcripts_root` (`~/.claude/projects`) under WSL2 the transcripts live on the
+default `sweep.transcripts_root` (`~/.claude/projects`, or the `projects` directory of
+`claude_config_dir`) under WSL2 the transcripts live on the
 VM's own ext4, where transient `EIO`/`ESTALE` are unlikely. The exposure appears only if
 `transcripts_root` is pointed at a Windows drive (`/mnt/c/…`, 9p) or any network mount, where
 transient I/O errors are realistic. Check which applies on this host before weighting the
@@ -1700,8 +2112,9 @@ or rehearsal on macOS can substitute.
 ## 8. Uninstalling
 
 **Stopping one repository, not the client:** `loom disable` inside the repo (D9). From
-then on this machine skips that project's sessions with `dropped_not_enabled`; nothing
-already uploaded is touched (entries are append-only). `loom enable` reverses it.
+then on this machine skips that project's sessions with `dropped_not_enabled`, and any
+summary of it still waiting in `~/.loom/undelivered/` is deleted (§6 names two rare delays); nothing already uploaded
+is touched (entries are append-only). `loom enable` captures again from then on.
 
 Client: remove the periodic trigger **first**, while the checkout is still around — it
 handles both branches (systemd units and/or the crontab block), backs the crontab up before

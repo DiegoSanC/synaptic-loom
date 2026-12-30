@@ -1,7 +1,9 @@
 # Synaptic Loom — central server
 
-HTTP API (FastAPI) + SQLite (stdlib `sqlite3`, no ORM) + per-developer Bearer auth.
-Normative contracts in `DESIGN.md §6.2`; schema in `DESIGN.md §6.1` / `server/schema.sql`.
+HTTP API (FastAPI) + PostgreSQL (`psycopg` 3), the default, or SQLite (stdlib `sqlite3`), no
+ORM + per-developer Bearer auth. Normative contracts in `DESIGN.md §6.2`, and `§6.5` for the
+two databases (D28); schema in `DESIGN.md §6.1`, `schema.sql` (SQLite) and `pg_schema.py`
+(PostgreSQL). Deploying it: `docs/DATABASE.md`.
 
 ## Components
 
@@ -10,15 +12,22 @@ Normative contracts in `DESIGN.md §6.2`; schema in `DESIGN.md §6.1` / `server/
 | `app.py` | API routes + Bearer auth middleware + uniform error shape |
 | `rate_limit.py` | Bounded in-process sliding windows for failed auth and public health traffic |
 | `client_ip.py` | `LOOM_CLIENT_IP_SOURCE`: which address keys those windows and the audit line (D17) |
-| `db.py` | `sqlite3` connection (WAL, `foreign_keys=ON`, `busy_timeout`), idempotent schema, `hash_token` / `iso_now` helpers |
+| `storage.py` | Which database the environment selects (D28), and the PostgreSQL connection |
+| `db.py` | Opens the selected database (for SQLite: WAL, `foreign_keys=ON`, `busy_timeout`) and its idempotent schema; `hash_token` / `iso_now` helpers |
 | `normalize.py` | Normalization of the git remote into a canonical identity (server-side authority) |
-| `admin.py` | Admin CLI: `invite` / `listdevices` / `revokedevice` (machines) · `listusers` / `deactivate` / `promote` / `demote` (people; roles are D20's) · `adduser` (break-glass, see below) |
-| `schema.sql` | Literal schema (never rewritten) |
+| `admin.py` | Admin CLI: `invite` / `listdevices` / `revokedevice` (machines) · `listusers` / `deactivate` / `promote` / `demote` (people; roles are D20's) · `extracts` (a project's stored extracts, D22) · `adduser` (break-glass, see below) |
+| `extracts.py` | D22: the redacted extract kept next to each entry (`entry_extracts`, zlib, never indexed) and the per-project `store_extracts` switch |
+| `schema.sql` | SQLite: the literal schema (never rewritten) |
+| `pg_schema.py` | PostgreSQL: the same tables, and their version |
+| `pg_search*.py` | PostgreSQL: search with the matches SQLite's FTS5 gives (`search.py`) |
+| `start.sh`, `backup.sh` | SQLite only. PostgreSQL backups: `docs/POSTGRES-BACKUP.md` |
 
 ## Configuration
 
-- **DB:** `LOOM_DB` environment variable (default `./loom.db`). Both `app.py` and
-  `admin.py` read the same variable.
+- **Database:** set one of `LOOM_DATABASE_URL` (PostgreSQL, a secret) and `LOOM_DB` (the path
+  of a SQLite file). `LOOM_DB_BACKEND`, `postgresql` or `sqlite`, is optional; `sqlite` alone
+  means `./loom.db`, outside the image only. With none set, or with both, the server refuses to
+  start. `app.py` and `admin.py` read the same variables. Every case: `docs/DATABASE.md` §1.
 - The schema is applied at startup only if it does not exist yet (idempotent).
 - **Client address:** `LOOM_CLIENT_IP_SOURCE` (D17), read once at startup — `peer`
   (default: the TCP peer; behind a reverse proxy, set uvicorn's `FORWARDED_ALLOW_IPS` to
@@ -28,10 +37,13 @@ Normative contracts in `DESIGN.md §6.2`; schema in `DESIGN.md §6.1` / `server/
 
 ## Getting started
 
+These examples use **SQLite**, which needs no other service. For PostgreSQL, set
+`LOOM_DATABASE_URL` instead of `LOOM_DB`; every other command is the same.
+
 ```bash
-# deps already declared in pyproject: fastapi, uvicorn (extra "server"); pytest, httpx (extra "dev")
+# deps already declared in pyproject: the extras "server" and "dev"
 python3 -m venv .venv && .venv/bin/pip install -e ".[server,dev]"
-export LOOM_DB=./loom.db
+export LOOM_DB=./loom.db                                    # SQLite
 
 # 1. invite a person and their first machine — prints a single-use CODE, never a token
 .venv/bin/python -m server.admin invite --name dev2 --email dev2@example.test  # --ttl 24h by default
@@ -57,6 +69,7 @@ Day to day:
 .venv/bin/python -m server.admin revokedevice --id 3                     # ONE machine
 .venv/bin/python -m server.admin deactivate --email dev2@example.test    # the person: every token of theirs
 .venv/bin/python -m server.admin promote --email dev2@example.test       # role admin; `demote` → member
+.venv/bin/python -m server.admin extracts --remote github.com/org/repo off [--purge]   # D22; `on` again
 ```
 
 `demote` and `deactivate` refuse the last active admin (`last_admin`, exit 1); RUNBOOK §4
@@ -71,8 +84,8 @@ has the rest of roles, including bootstrapping the first admin.
 > .venv/bin/python -m server.admin adduser --name dev2 --email dev2@example.test
 > ```
 
-**On the hosted deployment every one of these runs inside the Fly Machine**, against
-`/data/loom.db` — not from a laptop. `docs/RUNBOOK.md` §4, with §2 → "Administering
+**On the hosted deployment every one of these runs inside the Fly Machine**, against its
+SQLite file, `/data/loom.db` — not from a laptop. `docs/RUNBOOK.md` §4, with §2 → "Administering
 users", is the authority there; the block above is the local-`LOOM_DB` form.
 
 Auth: `Authorization: Bearer <token>` on every route except `/api/health`.
@@ -173,6 +186,6 @@ They cover: auth 401/403, health without auth, registration 201 / 409 (with who 
 `GET ?remote=` 200/404, entries 201 / 409 duplicate hash / 404 nonexistent project / 422,
 entry listing (DESC order, `limit`, `since`, `has_more`), registration by path and its 409,
 the normalization table, `user_id`/`created_at` forced server-side, the `admin.py` CLI,
-concurrent writes (WAL, no corruption and no exception), and recall telemetry (one
+concurrent writes (SQLite's WAL, no corruption and no exception), and recall telemetry (one
 `recall_events` row per read that declares its source; none without the header or on a
 401/404/422; no credential in any row; a failed write never costs the reader).

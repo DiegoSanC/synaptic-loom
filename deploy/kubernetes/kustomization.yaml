@@ -1,0 +1,17 @@
+# Synaptic Loom on Kubernetes (DESIGN.md D24; docs/SERVER-GUIDE.md Part 3).
+#
+#   ingress controller ──▶ Service loom ──▶ pod loom-0 ─┬─ loom    ──▶ claim loom-data
+#                                                       └─ backup  ──▶ claim loom-backups
+#   another machine ── kubectl exec, pulls ──▶ the backups
+#
+# Do not edit these files to configure your server. Copy the *.example.yaml files into a
+# directory of your own, next to the clone, and apply that directory: `overlay.example.yaml`
+# is its kustomization.yaml and points here. An update of the clone then never touches your
+# settings.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - configmap.yaml
+  - volumes.yaml
+  - service.yaml
+  - statefulset.yaml

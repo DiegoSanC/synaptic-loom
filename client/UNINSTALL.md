@@ -1,10 +1,12 @@
 # Uninstalling the loom client
 
-Reverts what `client/install.sh` did (DESIGN.md §4.1). Four steps; the order does not matter.
+Reverts what `client/install.sh` did (DESIGN.md §4.1). Six steps. Do step 1d before step 2;
+the order of the others does not matter.
 
 > Every path below assumes the default installation (`LOOM_HOME=~/.loom`, settings in
 > `~/.claude/settings.json`). If you installed with a different `LOOM_HOME`, substitute
-> it below.
+> it below; if you installed for another Claude Code configuration directory
+> (`claude_config_dir` in `config.json`), substitute it for `~/.claude`.
 
 ## 1. Remove the SessionEnd hook from `~/.claude/settings.json`
 
@@ -56,16 +58,74 @@ awk '/^<!-- loom:start -->/{skip=1; next} /^<!-- loom:end -->/{skip=0; next} !sk
 
 If the file held nothing but the block (install.sh created it), delete it instead.
 
+## 1c. Remove the loom skills from `~/.claude/skills/`
+
+```bash
+rm -rf ~/.claude/skills/loom ~/.claude/skills/loom-register ~/.claude/skills/loom-feedback
+```
+
+Only if you ran `client/shared_skills.py install` (Codex, Antigravity CLI), also run this
+from your checkout of the repository:
+
+```bash
+python3 client/shared_skills.py remove
+```
+
+It deletes `loom` and `loom-feedback` from `~/.agents/skills/` and leaves that directory. If
+you edited one of them, it deletes neither and names it: delete them yourself.
+
+## 1d. Remove the scheduled job
+
+From your checkout of the repository:
+
+```bash
+bash client/install.sh --uninstall-trigger
+```
+
+If you installed with a different `LOOM_HOME`, put it before the command:
+`LOOM_HOME=<dir> bash client/install.sh --uninstall-trigger`. Without it the job is removed
+too, but the copy of your crontab goes to `~/.loom/backup/`, which step 2 then does not delete.
+
+It removes the systemd user timer and the crontab block tagged `# loom-process`, whichever
+this machine has, and keeps every other crontab entry. Without this step the scheduler still
+starts `~/.loom/venv/bin/loom` every 15 minutes after step 2 has deleted it. Before it changes
+a crontab it saves a copy in `~/.loom/backup/`, or in `<dir>/backup/` when you put
+`LOOM_HOME=<dir>` before the command. So if you run it after step 2, that directory is there
+again: delete it. If the checkout is gone, `docs/RUNBOOK.md` has the commands to do it by hand.
+
 ## 2. Delete the local state
 
 ```bash
 rm -rf ~/.loom
 ```
 
-This removes the marker queue, the pointer (`state.json`), the registration cache, the
-quarantine, the `failed/` directory, the logs, the copied prompt, the copied hook and the
-venv. It does not affect your Claude Code transcripts (`~/.claude/projects/`) nor the data
-already uploaded to the central server.
+This removes everything the client keeps on this machine:
+
+- `config.json`, which holds **your token**. Deleting the file does not revoke the token on
+  the server.
+- **Session content**: `undelivered/` (summaries not uploaded yet), `quarantine/` (entries
+  stopped by the secret scan, with the secret in them) and, when a client plugin is
+  installed, `plugins_spool/` (entries, with their extracts, that the plugins have still to
+  process).
+- `queue/` and `failed/` (markers), `state.json` (the pointer), `projects_local.json` (which
+  projects you enabled here) and `projects_cache.json` (the registration cache).
+- `state.json.corrupt-<n>`, if `state.json` could not be read once: the copy set aside, which
+  holds the paths of your transcripts.
+- Temporary files, if a process was killed while it wrote one of the files above. In
+  `~/.loom` itself: `.loom-*.tmp`, `config.json.tmp`, `.config.json.*` (these two hold **your
+  token**), `.projects_local.json.*` and `.auth_rejected.json.*`. In `queue/`: `.loom-*.tmp`
+  and `<session>.json.tmp`. In `undelivered/` and `quarantine/`: `.loom-*.tmp`, and in
+  `plugins_spool/`: `.*.tmp` (**session content**). In `bin/`: `gitleaks.tmp`.
+- `curation_state.json`, if you ran `loom curate`: its progress, and the links it has still
+  to post, each with its one-line reason.
+- Records of the last passes: `sweep_last_run.json`, `coverage_cache.json`, `attention.json`,
+  `auth_rejected.json` and `scanner_paused.json`; and `log/`.
+- The lock files `lock`, `curate.lock` and `plugins.lock`.
+- What the installer put there: `venv/`, `bin/` (gitleaks), `prompts/`, `hooks/` and
+  `backup/` (copies of your previous crontab).
+
+It does not affect your Claude Code transcripts (`~/.claude/projects/`) nor the data already
+uploaded to the central server.
 
 ## 3. The venv
 
@@ -78,5 +138,6 @@ everything, delete `~/.loom/venv` and run `install.sh` again.
 
 ```bash
 jq '.hooks.SessionEnd' ~/.claude/settings.json   # must not list any .../.loom/hooks/sessionend.sh path
+crontab -l 2>/dev/null | grep -F '# loom-process' || echo "no loom entry in the crontab"
 test -d ~/.loom && echo "~/.loom still present" || echo "~/.loom removed"
 ```

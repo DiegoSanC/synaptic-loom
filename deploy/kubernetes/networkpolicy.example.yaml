@@ -1,0 +1,30 @@
+# Copy to `networkpolicy.yaml` in your own directory and edit.
+#
+# FORWARDED_ALLOW_IPS names a range of pods, and the server believes the X-Forwarded-For of
+# every peer in it. This policy lets only the pods that carry the controller's label, in the
+# controller's namespace, connect: any other pod of the range could name its own address.
+# Both selectors are in ONE `from` item, which means "and"; as two items they would mean "or".
+# Two limits: it needs a network plugin that enforces policies, and whoever can create a pod
+# with that label in that namespace can still connect. A node always reaches its own pods.
+#
+# No egress: the server opens no connection of its own. If a plugin you installed does, add
+# the rule it needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: loom
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: loom
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: your-ingress-namespace
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: your-ingress-controller
+      ports:
+        - port: http
