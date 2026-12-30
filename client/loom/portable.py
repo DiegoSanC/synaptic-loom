@@ -766,8 +766,9 @@ class _SourcePass:
 
     def _post(self, project: str, payload: dict, consent_id: str) -> str:
         confirmed = self._audience(project)
+        # A local refusal during the lookup also wins when the project is now open.
+        self._consent(project, consent_id)
         if confirmed is not None:
-            self._consent(project, consent_id)      # the request gave the person time
             payload = {**payload, "audience": confirmed}
         try:
             status = self.engine.api.post_entry(payload).status_code

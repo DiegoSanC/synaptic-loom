@@ -213,3 +213,21 @@ def test_a_sweep_makes_no_request_and_process_alone_is_gated(world):
     world.engine.sweep()
     assert world.server.asked == []
     assert outcomes(world.engine.process()) == [paused("not_confirmed")]
+
+
+def test_a_refusal_during_retry_still_wins_when_the_server_reports_an_open_project(world):
+    source = world.add()
+    source.reader.put(turns(1, 2))
+    world.server.confirm()
+    world.server.answer = 503
+    assert world.run() == [("kept_network_error", "503")]
+    assert len(world.files(source, "undelivered")) == 1
+    sent = len(world.server.posts)
+
+    world.server.answer = None
+    world.server.protected.clear()
+    world.server.audience_answers = [lambda: world.engine.refuse(source.key, PROJECT)]
+    assert world.run() == [("dropped_not_enabled", "")]
+    assert len(world.server.posts) == sent
+    assert not world.server.stored
+    assert len(source.executor.inputs) == 1
