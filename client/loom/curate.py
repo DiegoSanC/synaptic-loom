@@ -49,6 +49,12 @@ A project that fails ``MAX_ATTEMPTS`` times in a row is PARKED: no LLM pass runs
 it until a human clears the counter (``loom curate --reset`` / ``--from``). The
 alternative is paying for a full pass on every run, forever.
 
+A project with a PROTECTED audience (docs/qualification/audience.md) is asked about right
+before each of the two model calls and again before the digest is sent. A pass whose readers
+nobody confirmed PAUSES (:class:`_AudiencePause`): exit 1, no attempt charged, no watermark
+moved. A digest that is already written waits in the state record (``pending_digest``), and
+the pass after the confirmation sends it with no second model call. Links carry no audience.
+
 The LLM is a pure function of stdin here. It gets no tools (``--tools ""``), it is
 never told a path, it never sees a token and it never talks to the server; its
 whole output is one line per entry in a grammar this module re-parses with a
@@ -67,7 +73,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-from loom import okf, processor, scan_engine
+from loom import audience, okf, processor, scan_engine
 from loom.api_client import ApiClient, ServerUnreachable
 from loom.config import Config
 from loom.normalize import normalize
@@ -637,6 +643,46 @@ class CurationStateError(Exception):
     """``curation_state.json`` exists but cannot be read as curation state."""
 
 
+class _AudiencePause(Exception):
+    """The audience of a protected project stops this pass. Never an attempt: the work
+    waits for a person, or for an answer about the readers, and not for a better run."""
+
+
+#: What the person does about a pause. The project is named by its remote above it.
+_AUDIENCE_HINT = ("run 'loom audience' inside that repo to see who reads the project, then "
+                  "'loom audience --confirm', then 'loom curate' again.")
+
+
+def _pause_detail(remote: str, reason: str, kept: str) -> str:
+    detail = audience.paused_detail(
+        remote, audience.CLAUDE_CLIENT, audience.CLAUDE_PROFILE, reason)
+    return f"{audience.PAUSED} {detail}\n  {kept}\n  {_AUDIENCE_HINT}"
+
+
+def _confirmed_audience(api: ApiClient, remote: str, protected: bool,
+                        kept: str) -> dict | None:
+    """The entry's ``audience`` field with the revision of NOW; ``None`` for an open project.
+
+    The identity is the scheduled capture's (``claude``/``default``): it is the same Claude
+    profile, and a person confirms it once. Raises :class:`_AudiencePause` for every "no",
+    an answer that did not arrive or cannot be read included. ``kept`` says what the pass
+    leaves in place. Nothing here confirms.
+    """
+    if not protected:
+        return None
+    who = (audience.CLAUDE_CLIENT, audience.CLAUDE_PROFILE)
+    try:
+        found = audience.fetch(api, remote, *who)
+    except (audience.AudienceRefused, audience.AudienceUnreadable, ServerUnreachable) as exc:
+        raise _AudiencePause(f"the audience of {remote} could not be read ({exc})\n  {kept}"
+                             "\n  run 'loom curate' again later.") from exc
+    if not found.protected:
+        return None
+    if not found.confirmed:
+        raise _AudiencePause(_pause_detail(remote, audience.NOT_CONFIRMED, kept))
+    return audience.entry_field(*who, found.revision)
+
+
 def _json_body(resp, what: str) -> dict:
     """The JSON object of a 200, or :class:`_HttpFailure`.
 
@@ -1026,7 +1072,8 @@ _UNDIGEST_HINT = ("clear it with 'loom curate --reset [<project>]', or force the
 
 def _finish(cfg: Config, state: dict, remote: str, record: dict, *,
             watermark: int, message: str, api: ApiClient | None = None,
-            project_id: int | None = None, backlog: int = 0) -> int:
+            project_id: int | None = None, backlog: int = 0,
+            protected: bool = False) -> int:
     """The ONE success tail of a pass: advance, clear, persist, report — then digest.
 
     Every successful return of `_curate_locked` goes through here — E16's per-project
@@ -1054,7 +1101,8 @@ def _finish(cfg: Config, state: dict, remote: str, record: dict, *,
     print(message)
     if api is None or project_id is None:
         return 0
-    return _maybe_digest(cfg, api, state, remote, record, project_id, backlog=backlog)
+    return _maybe_digest(cfg, api, state, remote, record, project_id, backlog=backlog,
+                         protected=protected)
 
 
 def _origin(cfg: Config) -> str:
@@ -1155,9 +1203,35 @@ def _pending_batch(record: dict) -> dict | None:
     return {"high_water": high_water, "links": clean}
 
 
+#: The fields of a digest's entry, as :func:`_maybe_digest` builds it. ``audience`` is not
+#: one: its revision can change while the digest waits.
+_DIGEST_FIELDS = frozenset({"project_remote", "session_id", "covered_from", "covered_to",
+                            "content_md", "content_hash", "model", "prompt_version"})
+
+
+def _pending_digest(record: dict, remote: str) -> dict | None:
+    """The digest that waits for a confirmed audience, VALIDATED; ``None`` without one.
+
+    Same discipline as :func:`_pending_batch`: one that this module would not have written
+    for this project stops the pass. ``loom curate --redigest`` drops it.
+    """
+    raw = record.get("pending_digest")
+    if raw is None:
+        return None
+    high_water = raw.get("high_water") if isinstance(raw, dict) else None
+    payload = raw.get("payload") if isinstance(raw, dict) else None
+    if (type(high_water) is not int or not isinstance(payload, dict)
+            or set(payload) != _DIGEST_FIELDS
+            or not all(isinstance(value, str) for value in payload.values())
+            or payload["project_remote"] != remote
+            or payload["covered_to"] != _digest_anchor(remote, high_water)):
+        raise CurationStateError("'pending_digest' is not a digest of this project")
+    return {"high_water": high_water, "payload": payload}
+
+
 def _post_links(cfg: Config, api: ApiClient, state: dict, remote: str, record: dict,
                 batch: dict, *, project_id: int, what: str, tail: str = "",
-                backlog: int = 0) -> int:
+                backlog: int = 0, protected: bool = False) -> int:
     """POST every link of ``batch``, then advance — or fail with what really happened.
 
     EVERY link is attempted, not just the ones before the first failure: with the intent
@@ -1215,7 +1289,7 @@ def _post_links(cfg: Config, api: ApiClient, state: dict, remote: str, record: d
                    message=f"loom curate: {what}, {posted} new link(s); "
                            f"watermark → {watermark}{tail}."
                            + "".join(f"\n{line}" for line in created),
-                   api=api, project_id=project_id, backlog=backlog)
+                   api=api, project_id=project_id, backlog=backlog, protected=protected)
 
 
 # --------------------------------------------------------------------------- #
@@ -1369,8 +1443,14 @@ def _curate_locked(cfg: Config, project: str | None, *, seed_from: int | None = 
         print(f"  {_UNPARK_HINT}", file=sys.stderr)
         return 1
 
+    # The listing is this pass's own, never a cached one.
+    protected = audience.is_listed_protected([found], remote)
     try:
-        return _curate_project(cfg, api, state, remote, record, project_id)
+        return _curate_project(cfg, api, state, remote, record, project_id,
+                               protected=protected)
+    except _AudiencePause as exc:
+        print(f"loom curate: {exc}", file=sys.stderr)
+        return 1
     except _HttpFailure as exc:
         # From here on the pass knows which project record to charge, so an HTTP-shaped
         # fault is COUNTED rather than escaping to `run_curate` invisibly.
@@ -1406,6 +1486,7 @@ def _apply_operator_knobs(cfg: Config, state: dict, remote: str, record: dict, *
     record.update(attempts=0, last_error=None, digest_attempts=0)
     if redigest:
         record["digest_last_id"] = 0
+        record.pop("pending_digest", None)      # "rebuild", so not the one that waits
     _save(cfg, state, remote, record)
     if seed_from is not None and record["watermark_id"] != before:
         print(f"loom curate: watermark for {remote} seeded {before} → "
@@ -1420,8 +1501,9 @@ def _apply_operator_knobs(cfg: Config, state: dict, remote: str, record: dict, *
 
 
 def _curate_project(cfg: Config, api: ApiClient, state: dict, remote: str,
-                    record: dict, project_id: int) -> int:
+                    record: dict, project_id: int, *, protected: bool = False) -> int:
     watermark = record["watermark_id"]
+    _pending_digest(record, remote)     # a damaged one stops the pass before any write
 
     pending = _pending_batch(record)
     if pending is not None:
@@ -1435,7 +1517,7 @@ def _curate_project(cfg: Config, api: ApiClient, state: dict, remote: str,
         print(f"loom curate: replaying {len(pending['links'])} link(s) left by an "
               f"interrupted pass for {remote} (no LLM call).")
         return _post_links(cfg, api, state, remote, record, pending,
-                           project_id=project_id,
+                           project_id=project_id, protected=protected,
                            what="the interrupted batch was replayed")
 
     try:
@@ -1451,7 +1533,7 @@ def _curate_project(cfg: Config, api: ApiClient, state: dict, remote: str,
         return _finish(cfg, state, remote, record, watermark=watermark,
                        message=f"loom curate: nothing new to curate for {remote} "
                                f"(watermark {watermark}).",
-                       api=api, project_id=project_id)
+                       api=api, project_id=project_id, protected=protected)
     if has_more and min(e["id"] for e in listed) > watermark:
         # The newest page is entirely above the watermark AND there is more below it.
         # The listing is newest-first and clamps at `_MAX_ENTRIES_PER_PASS`, so entries
@@ -1498,9 +1580,12 @@ def _curate_project(cfg: Config, api: ApiClient, state: dict, remote: str,
             cfg, state, remote, record, watermark=high_water,
             message=f"loom curate: {len(batch)} new entrie(s), no candidates to compare "
                     f"them against; watermark → {max(watermark, high_water)}{more}.",
-            api=api, project_id=project_id, backlog=remaining)
+            api=api, project_id=project_id, backlog=remaining, protected=protected)
 
     payload = build_payload(items, items_of)
+    _confirmed_audience(api, remote, protected,
+                        "nothing was sent to the model or posted; the watermark is unchanged "
+                        "and no attempt was counted.")
     try:
         cp = _run_curator(cfg, payload)
     except subprocess.TimeoutExpired:
@@ -1536,7 +1621,7 @@ def _curate_project(cfg: Config, api: ApiClient, state: dict, remote: str,
             cfg, state, remote, record, watermark=high_water,
             message=f"loom curate: {len(batch)} entrie(s) curated, 0 new link(s); "
                     f"watermark → {max(watermark, high_water)}{more}.",
-            api=api, project_id=project_id, backlog=remaining)
+            api=api, project_id=project_id, backlog=remaining, protected=protected)
 
     # The INTENT LOG, written before the first POST. A partial batch is durable — there
     # is no `DELETE /api/links` — and without this the rerun could not reproduce the same
@@ -1551,7 +1636,7 @@ def _curate_project(cfg: Config, api: ApiClient, state: dict, remote: str,
     return _post_links(cfg, api, state, remote, record, pending,
                        project_id=project_id,
                        what=f"{len(batch)} entrie(s) curated", tail=more,
-                       backlog=remaining)
+                       backlog=remaining, protected=protected)
 
 
 def latest_digest(entries: list[dict]) -> dict | None:
@@ -1714,7 +1799,7 @@ def _digest_anchor(remote: str, entry_id: int) -> str:
 
 
 def _maybe_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record: dict,
-                  project_id: int, *, backlog: int = 0) -> int:
+                  project_id: int, *, backlog: int = 0, protected: bool = False) -> int:
     """The threshold-gated digest step (T.F6), AFTER linking, in the same pass.
 
     Deliberately re-reads the project's entries instead of reusing the listing the
@@ -1742,6 +1827,10 @@ def _maybe_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record:
     (LLM, scanner, server) leaves the project exactly where it was — and charges
     `digest_attempts`, which is what stops a permanently failing digest from re-billing
     an LLM pass on every run.
+
+    A digest that waits for a confirmed audience goes first, whatever the threshold and the
+    backlog say: it covers only a range that was curated when it was written, and it is what
+    that pass would have posted. It is the whole step of the pass that sends it.
     """
     if digest_attempts(record) >= MAX_ATTEMPTS:
         # Bounded attempts for the SECOND LLM call, the wave-j B4 discipline applied
@@ -1753,7 +1842,8 @@ def _maybe_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record:
               "run for it.", file=sys.stderr)
         print(f"  {_UNDIGEST_HINT}", file=sys.stderr)
         return 0
-    if backlog:
+    pending = _pending_digest(record, remote)
+    if backlog and pending is None:
         print(f"loom curate: {backlog} entrie(s) are still uncurated for {remote}; the "
               "digest waits until the backlog is drained (run 'loom curate' again).")
         return 0
@@ -1767,6 +1857,12 @@ def _maybe_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record:
         return _fail(cfg, state, remote, record, _ERR_SERVER,
                      f"the project's entries could not be re-read ({exc})",
                      digest_step=True)
+    if pending is not None:
+        if _already_digested(cfg, state, remote, record, entries, pending["high_water"]):
+            return 0
+        # The server refused it, or its project is protected: ask, whatever the listing says.
+        return _send_digest(cfg, api, state, remote, record, pending, protected=True,
+                            over="the range that an earlier pass summarised (no LLM call)")
     # `record["watermark_id"]` is what `_finish` has just persisted — the top of the
     # region whose supersession verdicts have actually been asked for.
     current = [e for e in entries
@@ -1780,19 +1876,7 @@ def _maybe_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record:
         return 0
 
     high_water = max(e["id"] for e in current)
-    covered_to = _digest_anchor(remote, high_water)
-    if any(is_digest(e) and e.get("covered_to") == covered_to for e in entries):
-        # Another machine already digested exactly this range. `digest_last_id` is
-        # per-LOOM_HOME (the frozen state seam), so on an N-developer team every machine
-        # crosses the threshold at the same entry and each one would pay for its own LLM
-        # pass and post its own near-identical row. Checking the listing we have already
-        # fetched costs nothing and collapses that to the first machine there.
-        record["digest_last_id"] = max(record["digest_last_id"], high_water)
-        record["digest_attempts"] = 0
-        _save(cfg, state, remote, record)
-        print(f"loom curate: a digest covering {remote} up to entry {high_water} is "
-              f"already on the server; digest watermark → {record['digest_last_id']} "
-              "(no LLM call).")
+    if _already_digested(cfg, state, remote, record, entries, high_water):
         return 0
 
     prompt = _read_digest_prompt(cfg)
@@ -1825,6 +1909,9 @@ def _maybe_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record:
         print(f"  {remote} has more than {_MAX_ENTRIES_PER_PASS} entries; the digest is "
               "built from the newest page only.")
 
+    _confirmed_audience(api, remote, protected,
+                        "the links and the watermark above stand; no digest was written and "
+                        "no attempt was counted.")
     try:
         cp = _run_llm(cfg, prompt, build_digest_payload(covered))
     except subprocess.TimeoutExpired:
@@ -1865,25 +1952,6 @@ def _maybe_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record:
         prompt_version=DIGEST_PROMPT_VERSION,
     )
 
-    # I4, fail-closed, over the FINAL bytes that would leave the machine (frontmatter
-    # included) — the same rule, and the same reason, as processor step 8. The digest is
-    # written by a model out of entry text, so it is the one place a credential that was
-    # already published inside an entry can be copied into a brand-new row.
-    try:
-        findings = scan_engine.scan(content_md, cfg)
-    except Exception as exc:  # noqa: BLE001 — no verdict == a hit (I4).
-        return _fail(cfg, state, remote, record, _ERR_SCANNER_FAILED,
-                     f"the digest could not be scanned ({type(exc).__name__}); nothing "
-                     "was posted (a scanner failure counts as a hit)", digest_step=True)
-    if findings:
-        # The finding itself is NOT printed: a redacted secret is still a channel out of
-        # the fail-closed path, and this text is persisted by `_fail` and reprinted by
-        # `loom status`.
-        return _fail(cfg, state, remote, record, _ERR_SECRET_IN_DIGEST,
-                     f"the generated digest tripped the secret scanner "
-                     f"({len(findings)} finding(s)); it was NOT posted",
-                     digest_step=True)
-
     payload = {
         "project_remote": remote,
         "session_id": session_id,
@@ -1897,11 +1965,83 @@ def _maybe_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record:
         # No `item_types`: a digest is not a session's decisions, and typing it would
         # make it answer `loom log --type decision` as though it were one.
     }
+    return _send_digest(cfg, api, state, remote, record,
+                        {"high_water": high_water, "payload": payload}, protected=protected,
+                        over=f"{len(covered)} current entrie(s)")
+
+
+def _already_digested(cfg: Config, state: dict, remote: str, record: dict,
+                      entries: list[dict], high_water: int) -> bool:
+    """Has another machine already digested exactly this range? Then the watermark is earned.
+
+    `digest_last_id` is per-LOOM_HOME (the frozen state seam), so on an N-developer team
+    every machine crosses the threshold at the same entry and each one would pay for its own
+    LLM pass and post its own near-identical row. Checking the listing we have already
+    fetched costs nothing and collapses that to the first machine there.
+    """
+    covered_to = _digest_anchor(remote, high_water)
+    if not any(is_digest(e) and e.get("covered_to") == covered_to for e in entries):
+        return False
+    _digest_landed(cfg, state, remote, record, high_water)
+    print(f"loom curate: a digest covering {remote} up to entry {high_water} is "
+          f"already on the server; digest watermark → {record['digest_last_id']} "
+          "(no LLM call).")
+    return True
+
+
+def _digest_landed(cfg: Config, state: dict, remote: str, record: dict,
+                   high_water: int) -> None:
+    record["digest_last_id"] = max(record["digest_last_id"], high_water)
+    record["digest_attempts"] = 0
+    record.pop("pending_digest", None)
+    _save(cfg, state, remote, record)
+
+
+def _send_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record: dict,
+                 digest: dict, *, protected: bool, over: str) -> int:
+    """Scan → (keep, ask who reads) → POST → advance, for a digest of now or one that waited.
+
+    On a protected project the digest is stored BEFORE the question and the send, so that no
+    pause, failure or kill costs a second model call. On any other project it is stored only
+    when the server answers 412: the project became protected after the listing.
+    """
+    payload, high_water = digest["payload"], digest["high_water"]
+    # I4, fail-closed, over the FINAL bytes that would leave the machine (frontmatter
+    # included) — the same rule, and the same reason, as processor step 8. The digest is
+    # written by a model out of entry text, so it is the one place a credential that was
+    # already published inside an entry can be copied into a brand-new row.
     try:
-        resp = api.post_entry(payload)
+        findings = scan_engine.scan(payload["content_md"], cfg)
+    except Exception as exc:  # noqa: BLE001 — no verdict == a hit (I4).
+        return _fail(cfg, state, remote, record, _ERR_SCANNER_FAILED,
+                     f"the digest could not be scanned ({type(exc).__name__}); nothing "
+                     "was posted (a scanner failure counts as a hit)", digest_step=True)
+    if findings:
+        # The finding itself is NOT printed: a redacted secret is still a channel out of
+        # the fail-closed path, and this text is persisted by `_fail` and reprinted by
+        # `loom status`.
+        return _fail(cfg, state, remote, record, _ERR_SECRET_IN_DIGEST,
+                     f"the generated digest tripped the secret scanner "
+                     f"({len(findings)} finding(s)); it was NOT posted",
+                     digest_step=True)
+
+    if protected and record.get("pending_digest") != digest:
+        record["pending_digest"] = digest
+        _save(cfg, state, remote, record)
+    kept = ("the digest is written and stays on this machine; the next pass after the "
+            "confirmation sends it with no new LLM call. No attempt was counted.")
+    confirmed = _confirmed_audience(api, remote, protected, kept)
+    try:
+        resp = api.post_entry(payload if confirmed is None
+                              else {**payload, "audience": confirmed})
     except ServerUnreachable as exc:
         return _fail(cfg, state, remote, record, _ERR_DIGEST_POST_FAILED,
                      f"the digest could not be posted ({exc})", digest_step=True)
+    if resp.status_code == audience.CONFIRMATION_REQUIRED:
+        # The readers changed after the check above, or the listing did not say "protected".
+        record["pending_digest"] = digest
+        _save(cfg, state, remote, record)
+        raise _AudiencePause(_pause_detail(remote, audience.REFUSED, kept))
     if resp.status_code not in (201, 409):
         return _fail(cfg, state, remote, record, _ERR_DIGEST_POST_FAILED,
                      f"posting the digest returned HTTP {resp.status_code}",
@@ -1909,10 +2049,8 @@ def _maybe_digest(cfg: Config, api: ApiClient, state: dict, remote: str, record:
 
     # 409 counts: the row is on the server (this pass produced a digest byte-identical to
     # one already stored), so the watermark has been earned exactly as much as by a 201.
-    record["digest_last_id"] = max(record["digest_last_id"], high_water)
-    record["digest_attempts"] = 0
-    _save(cfg, state, remote, record)
+    _digest_landed(cfg, state, remote, record, high_water)
     what = "posted" if resp.status_code == 201 else "already on the server"
-    print(f"loom curate: digest {what} for {remote} over {len(covered)} current "
-          f"entrie(s); digest watermark → {record['digest_last_id']}.")
+    print(f"loom curate: digest {what} for {remote} over {over}; "
+          f"digest watermark → {record['digest_last_id']}.")
     return 0
