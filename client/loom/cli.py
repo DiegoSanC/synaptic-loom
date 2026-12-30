@@ -39,6 +39,11 @@ Subcommands and exit semantics:
   After ``curate.MAX_ATTEMPTS`` consecutive failures the project is PARKED and no
   pass runs for it at all: ``--reset`` clears the counter, ``--from`` also seeds the
   watermark forward (the way out of a backlog the listing cannot page down to).
+- ``audience [--confirm] [--client C] [--profile P]`` — who reads the cwd's project now, when
+  its audience is protected, and whether this client and profile (default: the scheduled
+  capture, ``claude``/``default``) confirmed it. ``--confirm`` asks for a typed ``yes`` on a
+  terminal and confirms only the revision it printed. Exit 0; **1** if nothing could be read
+  or confirmed; **2** for a wrong name or a missing config.
 - ``status`` — informational panel (markers, failed/, quarantine, errors, cache,
   version; first, a ``✗ CAPTURE PAUSED`` line when D16's scanner gate stops capture).
   Always exit 0; **2** only if the config is missing.
@@ -74,7 +79,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from loom import (auth, curate, extract_view, okf, plugins, processor, projects_local,
+from loom import (audience, auth, curate, extract_view, okf, plugins, processor, projects_local,
                   scan_engine, undelivered)
 from loom.api_client import ApiClient, ServerUnreachable
 from loom.config import (
@@ -601,6 +606,9 @@ def cmd_enable(args: argparse.Namespace) -> int:
             print(f"Note: {EXTRACTS_NOTICE}.")
     else:
         print(f"{canonical} was already enabled on this machine.")
+    if audience.is_listed_protected(registry.projects, canonical):
+        print("Note: this project has a protected audience. Capture waits until you confirm "
+              "its readers: run 'loom audience'.")
     return 0
 
 
@@ -618,6 +626,132 @@ def cmd_disable(args: argparse.Namespace) -> int:
     else:
         print(f"{canonical} was already disabled on this machine.")
     undelivered.discard_not_enabled(cfg)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# audience (docs/qualification/audience.md)                                    #
+# --------------------------------------------------------------------------- #
+AUDIENCE_PROMPT = "Type yes to confirm exactly these readers: "
+AUDIENCE_HINT = ("Run 'loom audience' inside that repo to see who reads the project, then "
+                 "'loom audience --confirm'.")
+
+
+def _shown(text: str) -> str:
+    """Server text for a decision on the screen: a character that a terminal hides or obeys
+    is written as its escape, so no name can hide another one."""
+    return "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in text)
+
+
+def cmd_audience(args: argparse.Namespace) -> int:
+    """Show who reads the cwd's project and, with ``--confirm``, confirm that revision.
+
+    The remote is compared with the listing first, as in ``loom enable``: a repo that is not
+    registered is never named to the server. There is no option that answers for the person.
+    """
+    client, profile = args.client, args.profile
+    if not audience.CLIENT_RE.fullmatch(client) or not audience.PROFILE_RE.fullmatch(profile):
+        print("loom audience: the client is 1 to 32 of a-z, 0-9 and '-', and starts with a "
+              "letter; the profile is 1 to 64 of a-z and 0-9.", file=sys.stderr)
+        return 2
+    cfg = _require_config()
+    if cfg is None:
+        return 2
+    canonical = _cwd_canonical()
+    if canonical is None:
+        return 1
+    api = ApiClient(cfg.server_url, cfg.token)
+    registry = processor._load_registry(cfg, api, force=True)
+    if not registry.available:
+        print(f"Could not read the project listing from {cfg.server_url}.", file=sys.stderr)
+        if registry.auth_status is not None:
+            print(f"Hint: {auth.REJECTED_HINT}", file=sys.stderr)
+        return 1
+    if canonical not in registry.remotes:
+        print(f"{canonical} is not registered on the server, or you cannot see it.",
+              file=sys.stderr)
+        return 1
+    found = _fetch_audience(api, canonical, client, profile)
+    if found is None:
+        return 1
+    print(f"Project: {canonical}  (client {client}, profile {profile})")
+    if not found.protected:
+        print("This project has no protected audience: no confirmation is needed.")
+        return 0
+    print(f"Readers ({len(found.readers)}):")
+    for reader in found.readers:
+        print(f"  - {_shown(reader)}")
+    print(f"Revision: {_shown(found.revision)}")
+    if found.confirmed:
+        print("Confirmed for your user, this client and this profile. A change of readers "
+              "ends it.")
+        return 0
+    print("NOT confirmed: captured work for this client and profile waits on this machine.")
+    if not args.confirm:
+        print("If these readers may read your session summaries, run "
+              "'loom audience --confirm' with the same options.")
+        return 0
+    return _confirm_audience(api, canonical, client, profile, found.revision)
+
+
+def _fetch_audience(api: ApiClient, canonical: str, client: str,
+                    profile: str) -> audience.Audience | None:
+    """The audience now, or ``None`` after saying why it could not be read."""
+    try:
+        return audience.fetch(api, canonical, client, profile)
+    except ServerUnreachable as exc:
+        print(f"Could not reach the server: {exc}", file=sys.stderr)
+    except audience.AudienceUnreadable as exc:
+        print(f"Server error: {exc}", file=sys.stderr)
+    except audience.AudienceRefused as exc:
+        print(f"Server error: HTTP {exc.status} for the audience of {canonical}",
+              file=sys.stderr)
+        if exc.status in (401, 403):
+            print(f"Hint: {auth.REJECTED_HINT}", file=sys.stderr)
+        elif exc.status == 404:
+            print("Hint: you cannot see or write to this project, or the server is older "
+                  "than this command.", file=sys.stderr)
+    return None
+
+
+def _confirm_audience(api: ApiClient, canonical: str, client: str, profile: str,
+                      revision: str) -> int:
+    """Ask, and send the revision that is on the screen. One attempt: a refusal is never
+    followed by another revision, because nobody saw its readers."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("loom audience --confirm needs a terminal. Nothing was confirmed.",
+              file=sys.stderr)
+        return 1
+    try:
+        answer = input(AUDIENCE_PROMPT)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        answer = ""
+    if answer.strip() != "yes":
+        print("Nothing was confirmed.")
+        return 1
+    try:
+        resp = api.confirm_audience(canonical, client, profile, revision)
+    except ServerUnreachable as exc:
+        print(f"No answer from the server: {exc}", file=sys.stderr)
+        print("Run 'loom audience' to see if the confirmation is there.", file=sys.stderr)
+        return 1
+    if resp.status_code == audience.CONFIRMATION_REQUIRED:
+        print("The readers changed after they were printed. Nothing was confirmed. Run "
+              "'loom audience --confirm' again to see them.", file=sys.stderr)
+        return 1
+    if resp.status_code != 200:
+        _print_http_error(resp)
+        return 1
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or body.get("confirmed") is not True:
+        print("The server did not say that it recorded the confirmation. Run 'loom audience' "
+              "to see it.", file=sys.stderr)
+        return 1
+    print("Confirmed. The next capture pass goes on with the work that waits.")
     return 0
 
 
@@ -2011,6 +2145,15 @@ def _print_scanner_pause(cfg: Config) -> None:
     print(f"  {SCANNER_PAUSE_HINT}\n")
 
 
+def _print_audience_pause(cfg: Config) -> None:
+    """The projects whose captured work the last pass left waiting for a confirmation."""
+    for remote, row in sorted(audience.read_paused(cfg).items()):
+        print(f"\u2717 CAPTURE WAITS FOR YOU since {processor._flatten(row.get('since', '?'))}: "
+              f"{processor._flatten(remote)}: {_positive_int(row.get('sessions'))} session(s)")
+        print("  The readers of this project are not confirmed, or they changed. Nothing is "
+              f"lost or sent. {AUDIENCE_HINT}\n")
+
+
 # The account rows (D20, §6.4) cost status and doctor one `GET /api/me`, bounded like the
 # one refresh `loom check` may attempt: a server that does not answer is a line, not a wait.
 ACCOUNT_TIMEOUT = CHECK_REFRESH_TIMEOUT
@@ -2099,6 +2242,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     # last (possibly unattended) pass saw; with none, the live check says whether the
     # NEXT pass would pause.
     _print_scanner_pause(cfg)
+
+    # A protected project whose readers this person has not confirmed (audience.md).
+    _print_audience_pause(cfg)
 
     # D22: the captured projects whose extracts the server keeps. Up here with the rows
     # that ask for attention, not among the routine sections below.
@@ -2237,6 +2383,31 @@ def _with_rederived_items(entry: dict) -> dict:
     return payload
 
 
+def _quarantine_audience(cfg: Config, api: ApiClient, entry: dict) -> tuple[bool, dict | None]:
+    """``(may be sent, its audience field)``: the gate of the processor for one entry that
+    the person releases by hand. With no listing to read, the server decides (412)."""
+    remote = entry.get("project_remote")
+    registry = processor._load_registry(cfg, api, stale_ok=True)
+    if not isinstance(remote, str) or not audience.is_listed_protected(
+            registry.projects, remote):
+        return True, None
+    if ":" in str(entry.get("session_id")):     # `<client>:<profile>:<session>`: portable
+        print("This entry is from another capture client. Its upload to a project with a "
+              "protected audience is not supported here; NOT uploading.", file=sys.stderr)
+        return False, None
+    who = (audience.CLAUDE_CLIENT, audience.CLAUDE_PROFILE)
+    found = _fetch_audience(api, remote, *who)
+    if found is None:
+        return False, None
+    if not found.protected:
+        return True, None
+    if not found.confirmed:
+        print(f"The readers of {remote} are not confirmed; NOT uploading. {AUDIENCE_HINT}",
+              file=sys.stderr)
+        return False, None
+    return True, audience.entry_field(*who, found.revision)
+
+
 def cmd_push_quarantine(args: argparse.Namespace) -> int:
     cfg = _require_config()
     if cfg is None:
@@ -2301,8 +2472,14 @@ def cmd_push_quarantine(args: argparse.Namespace) -> int:
         return 1
 
     api = ApiClient(cfg.server_url, cfg.token)
+    allowed, entry_audience = _quarantine_audience(cfg, api, entry)
+    if not allowed:
+        return 1
+    payload = _with_rederived_items(entry)
+    if entry_audience is not None:
+        payload["audience"] = entry_audience
     try:
-        resp = api.post_entry(_with_rederived_items(entry))
+        resp = api.post_entry(payload)
     except ServerUnreachable as exc:
         print(f"Could not reach the server: {exc}", file=sys.stderr)
         return 1
@@ -2315,6 +2492,9 @@ def cmd_push_quarantine(args: argparse.Namespace) -> int:
             print(f"The entry already existed on the server (409); quarantine file deleted: {path.name}")
         return 0
     _print_http_error(resp)
+    if resp.status_code == audience.CONFIRMATION_REQUIRED:
+        processor._expire_registry(cfg)     # the listing did not say, or the readers changed
+        print(f"The file stays in quarantine. {AUDIENCE_HINT}", file=sys.stderr)
     return 1
 
 
@@ -3595,6 +3775,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disable = sub.add_parser(
         "disable", help="Stop capturing the cwd's repo on THIS machine; remembered.")
     p_disable.set_defaults(func=cmd_disable)
+
+    p_audience = sub.add_parser(
+        "audience", help="Show who reads the cwd's project, when its audience is protected.")
+    p_audience.add_argument("--confirm", action="store_true",
+                            help="Ask for a typed yes, on a terminal, and confirm exactly the "
+                                 "readers printed. A change of readers ends the confirmation.")
+    p_audience.add_argument("--client", default=audience.CLAUDE_CLIENT, metavar="NAME",
+                            help="The capture client (default: claude, the scheduled one).")
+    p_audience.add_argument("--profile", default=audience.CLAUDE_PROFILE, metavar="ID",
+                            help="The profile id of that client (default: default).")
+    p_audience.set_defaults(func=cmd_audience)
 
     p_check = sub.add_parser(
         "check", help="Local task-start check: not_registered | registered_undecided | "

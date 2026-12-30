@@ -23,8 +23,14 @@ The caller supplies :class:`Reader`, :class:`Executor`, ``projects`` (registered
 only, from a registry it could read) and ``api`` (``post_entry``, as ``ApiClient``). A pass
 returns a :class:`PassReport`; the same lines go to the ``log/`` of the source.
 
+``protected`` names the projects whose listing has ``audience_protected``; ``api`` then also
+needs ``audience``. Their work waits (``paused_audience``) before the model and before each
+send until a person confirms the current readers for this client and profile. An engine
+never confirms. Give a new listing to each engine: an old one costs one refused send.
+
 Outcomes beyond those of the processor: ``paused_source``, ``paused_executor``,
-``paused_quota``, ``paused_budget`` and ``withheld_*`` keep the marker and count no attempt.
+``paused_quota``, ``paused_budget``, ``paused_audience`` and ``withheld_*`` keep the marker
+and count no attempt.
 
 A session belongs to the project it was first queued for. If its root later gives another
 one, all its work waits (``withheld_project_changed``) until the root gives the first one
@@ -46,17 +52,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import NoReturn, Protocol
 
-from loom import okf, processor, scan_engine, secret_scan
+from loom import audience, okf, processor, scan_engine, secret_scan
 from loom.api_client import ServerUnreachable
 from loom.config import Config
 from loom.portable_store import (
@@ -65,9 +70,6 @@ from loom.portable_store import (
 from loom.transcript_adapter import (
     AdapterError, Delta, Msg, render_for_summarizer, utc_timestamp)
 
-_CLIENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
-# No dash: the last dash of ``<client>-<profile id>`` always separates the two.
-_PROFILE_ID = re.compile(r"[a-z0-9]{1,64}")
 _ROLES = ("user", "assistant")
 #: What :meth:`Reader.problem` may answer. ``profile_changed`` also suspends the consents.
 SOURCE_PROBLEMS = ("unsupported_version", "root_missing", "profile_changed")
@@ -176,7 +178,8 @@ class Source:
     limits: Limits
 
     def __post_init__(self) -> None:
-        if not _CLIENT.fullmatch(self.client) or not _PROFILE_ID.fullmatch(self.profile_id):
+        if (not audience.CLIENT_RE.fullmatch(self.client)
+                or not audience.PROFILE_RE.fullmatch(self.profile_id)):
             raise ValueError("a source needs a plain client name and profile id")
 
     @property
@@ -209,8 +212,10 @@ class PortableCapture:
     """The engine. It keeps nothing in memory between passes."""
 
     def __init__(self, cfg: Config, *, sources: Sequence[Source], projects: Mapping[str, str],
-                 api, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 api, protected: Collection[str] = (),
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
         self.cfg, self.api, self.clock = cfg, api, clock
+        self.protected = frozenset(protected)
         self.projects = dict(projects)
         self.sources = {source.key: source for source in sources}
         if len(self.sources) != len(sources):
@@ -368,6 +373,7 @@ class _SourcePass:
         self.repeated: set[str] = set()
         self.accounts: set[str] = set()
         self.executor_absent = False
+        self.protected = set(engine.protected)
         self.opened = False
 
     def record(self, who: str, action: str, detail: str = "") -> None:
@@ -655,6 +661,7 @@ class _SourcePass:
                    text: str, consent_id: str) -> str | None:
         """The summary; ``None`` when the redaction failed and already counted an attempt."""
         self._check_executor()
+        self._audience(project)
         prompt = self.cfg.read_prompt()
         safe = processor._redact_for_summarizer(self.cfg, self.report, marker, path, who,
                                                 text, None)
@@ -725,18 +732,55 @@ class _SourcePass:
                                   findings)
             action, detail = "quarantined", f"{len(findings)} finding(s)"
         else:
-            action, detail = self._post(payload), ""
+            action, detail = self._post(project, payload, consent_id), ""
         self.store.settle(name, prepared["checkpoint"])
         processor._log_label_fallbacks(self.cfg, who, prepared["label_fallbacks"])
         self.record(who, action, detail)
 
-    def _post(self, payload: dict) -> str:
+    def _audience(self, project: str) -> dict | None:
+        """The entry's ``audience`` field, ``None`` for an open project. Stops the marker
+        when this client and profile have no confirmation of the current readers."""
+        if project not in self.protected:
+            return None
+        who = (self.source.client, self.source.profile_id)
+        if who == (audience.CLAUDE_CLIENT, audience.CLAUDE_PROFILE):
+            # Its confirmation is for the scheduled capture and grants nothing here.
+            self._pause_audience(project, "reserved_identity")
+        try:
+            found = audience.fetch(self.engine.api, project, *who)
+        except ServerUnreachable:
+            raise _Stop("keep", "kept_network_error", "server unreachable") from None
+        except audience.AudienceRefused as exc:
+            self._refused(exc.status)
+        except audience.AudienceUnreadable as exc:
+            raise _Stop("keep", "error", str(exc)) from None
+        if not found.protected:
+            return None
+        if not found.confirmed:
+            self._pause_audience(project, audience.NOT_CONFIRMED)
+        return audience.entry_field(*who, found.revision)
+
+    def _pause_audience(self, project: str, reason: str) -> NoReturn:
+        raise _Stop("keep", audience.PAUSED, audience.paused_detail(
+            project, self.source.client, self.source.profile_id, reason))
+
+    def _post(self, project: str, payload: dict, consent_id: str) -> str:
+        confirmed = self._audience(project)
+        if confirmed is not None:
+            self._consent(project, consent_id)      # the request gave the person time
+            payload = {**payload, "audience": confirmed}
         try:
             status = self.engine.api.post_entry(payload).status_code
         except ServerUnreachable:
             raise _Stop("keep", "kept_network_error", "server unreachable") from None
         if status in (201, 409):
             return "posted" if status == 201 else "duplicate"
+        if status == audience.CONFIRMATION_REQUIRED:
+            self.protected.add(project)     # the rest of this pass asks before the model
+            self._pause_audience(project, audience.REFUSED)
+        self._refused(status)
+
+    def _refused(self, status: int) -> NoReturn:
         if status in (401, 403):
             raise _Stop("keep", "kept_auth_rejected", str(status))
         if status == 404:

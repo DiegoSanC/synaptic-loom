@@ -117,6 +117,18 @@ class ApiClient:
         """
         return self._request("POST", "/api/entries", json=payload)
 
+    # --- Confirmed audience (docs/qualification/audience.md) ----------------------
+    def audience(self, remote: str, client: str, profile: str) -> requests.Response:
+        """``GET /api/audience``: who reads a protected project, and the revision."""
+        return self._request("GET", "/api/audience", params={
+            "remote": remote, "client": client, "profile": profile})
+
+    def confirm_audience(self, remote: str, client: str, profile: str,
+                         revision: str) -> requests.Response:
+        """``POST /api/audience/confirm``. Only a person's explicit yes may call it."""
+        return self._request("POST", "/api/audience/confirm", json={
+            "remote": remote, "client": client, "profile": profile, "revision": revision})
+
     # --- Enrolment / device tokens (issue #20) -----------------------------------
     def enroll(self, code: str, device_name: str) -> requests.Response:
         """``POST /api/enroll`` (anonymous). 201 carries this machine's device token."""

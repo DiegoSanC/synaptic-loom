@@ -35,8 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-from loom import (auth, okf, plugins, projects_local, scan_engine, secret_scan, sweep,
-                  undelivered)
+from loom import (audience, auth, okf, plugins, projects_local, scan_engine, secret_scan,
+                  sweep, undelivered)
 from loom.api_client import ApiClient, AuthRejected, ServerUnreachable
 from loom.config import CAPTURE_MODE_OPT_IN, Config
 from loom.normalize import normalize
@@ -130,6 +130,8 @@ _CATEGORY: dict[str, str] = {
     "kept_registry_error": _ERRORS,
     # D16: the pass stopped before touching any marker — gitleaks is unavailable.
     "paused_no_scanner": _ERRORS,
+    # A protected project whose readers this person has not confirmed (audience.md).
+    "paused_audience": _ERRORS,
     "error": _ERRORS,
 }
 # The outcome (and run-log action) of a pass that D16 paused.
@@ -166,6 +168,8 @@ class RunReport:
     # collected only when there is a plugin.
     plugin_names: list[str] | None = field(default_factory=list)
     stored: list[plugins.StoredEntry] = field(default_factory=list)
+    # Sessions that wait for a confirmed audience, by project (`audience.record_paused`).
+    audience_paused: dict[str, int] = field(default_factory=dict)
 
     def _count(self, category: str) -> int:
         return sum(1 for o in self.outcomes if _CATEGORY.get(o.action) == category)
@@ -1440,6 +1444,13 @@ def _process_marker(
 
     delta_text = render_for_summarizer(delta)
 
+    # Step 5a: a protected project needs its audience confirmed BEFORE the model reads the
+    # session, and again before the send (step 9). Nothing here confirms it.
+    allowed, _ = _confirmed_audience(cfg, api, registry, report, marker, marker_path,
+                                     identity, session_id, canonical)
+    if not allowed:
+        return
+
     # Step 5b (D16): redact the extract BEFORE the summarizer reads it. Invariant: the
     # summarizer never receives text in which the scanner finds a secret. `delta_text`
     # stays the RAW extract — it is what `content_hash` is computed over below, so I6
@@ -1577,6 +1588,15 @@ def _process_marker(
                               covered_to=covered_to, summary=summary)
         except (OSError, ValueError) as exc:
             _log(cfg, session_id, "summary_not_stored", type(exc).__name__)
+    # Again, now that the summary is stored: the readers can change while the model runs,
+    # and a replayed summary can be days old. The revision stays out of the stored summary
+    # and of `content_hash`.
+    allowed, entry_audience = _confirmed_audience(
+        cfg, api, registry, report, marker, marker_path, identity, session_id, canonical)
+    if not allowed:
+        return
+    if entry_audience is not None:
+        payload = {**payload, "audience": entry_audience}
     try:
         resp = api.post_entry(payload)
     except ServerUnreachable:
@@ -1598,14 +1618,67 @@ def _process_marker(
             if stored is not None:
                 report.stored.append(stored)
         return
-    if resp.status_code in (401, 403):
+    if resp.status_code == audience.CONFIRMATION_REQUIRED:
+        # The readers changed after the check above, or the cached listing predates the
+        # protection. The marker, the pointer and the stored summary stay as they are; the
+        # rest of this pass and the next one ask before the model.
+        _expire_registry(cfg)
+        for project in registry.projects:
+            if project.get("canonical_remote") == canonical:
+                project["audience_protected"] = True
+        _pause_for_audience(cfg, report, session_id, canonical, audience.REFUSED)
+        return
+    _keep_refused(cfg, report, marker, marker_path, identity, session_id,
+                  resp.status_code, "POST /api/entries")
+
+
+def _confirmed_audience(cfg: Config, api: ApiClient, registry: Registry, report: RunReport,
+                        marker: dict, marker_path: Path, identity: tuple | None,
+                        session_id: str, canonical: str) -> tuple[bool, dict | None]:
+    """``(may go on, the entry's audience field)`` for this capture (``claude``/``default``).
+
+    A project not listed as protected goes on with no request and no field. Every "no" is
+    recorded here and keeps the marker with no attempt counted.
+    """
+    if not audience.is_listed_protected(registry.projects, canonical):
+        return True, None
+    who = (audience.CLAUDE_CLIENT, audience.CLAUDE_PROFILE)
+    try:
+        found = audience.fetch(api, canonical, *who)
+    except ServerUnreachable:
+        _record(report, cfg, session_id, "kept_network_error", "server unreachable")
+    except audience.AudienceRefused as exc:
+        _keep_refused(cfg, report, marker, marker_path, identity, session_id, exc.status,
+                      "GET /api/audience")
+    except audience.AudienceUnreadable as exc:
+        _record(report, cfg, session_id, "error", str(exc))
+    else:
+        if not found.protected:     # the cached listing is older than the change
+            return True, None
+        if found.confirmed:
+            return True, audience.entry_field(*who, found.revision)
+        _pause_for_audience(cfg, report, session_id, canonical, audience.NOT_CONFIRMED)
+    return False, None
+
+
+def _pause_for_audience(cfg: Config, report: RunReport, session_id: str, canonical: str,
+                        reason: str) -> None:
+    report.audience_paused[canonical] = report.audience_paused.get(canonical, 0) + 1
+    _record(report, cfg, session_id, audience.PAUSED, audience.paused_detail(
+        canonical, audience.CLAUDE_CLIENT, audience.CLAUDE_PROFILE, reason))
+
+
+def _keep_refused(cfg: Config, report: RunReport, marker: dict, marker_path: Path,
+                  identity: tuple | None, session_id: str, status: int, what: str) -> None:
+    """The disposition of an HTTP answer that delivers nothing: the marker always stays."""
+    if status in (401, 403):
         # The credential, not the network. Keep the marker (nothing is lost, the next
         # pass retries) but say so where a human will see it without running doctor by
         # chance — status, doctor, and the hint on every CLI server error (issue #20).
-        auth.record_auth_rejected(cfg, resp.status_code, "POST /api/entries")
-        _record(report, cfg, session_id, "kept_auth_rejected", f"{resp.status_code}")
+        auth.record_auth_rejected(cfg, status, what)
+        _record(report, cfg, session_id, "kept_auth_rejected", f"{status}")
         return
-    if resp.status_code == 404:
+    if status == 404:
         # The listing this pass trusted is wrong. Expired before the marker is looked at,
         # so a marker the hook replaced meets a fresh listing too.
         _expire_registry(cfg)
@@ -1620,12 +1693,12 @@ def _process_marker(
             detail += ", marker replaced by the hook"
         _record(report, cfg, session_id, "kept_registry_error", detail)
         return
-    if resp.status_code >= 500:
-        _record(report, cfg, session_id, "kept_network_error", f"{resp.status_code}")
+    if status >= 500:
+        _record(report, cfg, session_id, "kept_network_error", f"{status}")
         return
 
-    # Other 4xx (401/403/422): likely misconfig/bug. Keep and report (visible in status).
-    _record(report, cfg, session_id, "error", f"unexpected status {resp.status_code}")
+    # Other 4xx (422): likely misconfig/bug. Keep and report (visible in status).
+    _record(report, cfg, session_id, "error", f"unexpected status {status}")
 
 
 # D22: the extract an entry travels with is cut to its first and last this-many characters,
@@ -2034,6 +2107,7 @@ def run_once(cfg: Config) -> RunReport:
 
         _prune_undelivered(cfg)
         _discard_undelivered_not_enabled(cfg)   # disabled while this pass ran
+        audience.record_paused(cfg, report.audience_paused)
 
     finally:
         try:
