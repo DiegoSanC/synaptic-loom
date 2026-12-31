@@ -159,8 +159,10 @@ pytestmark = pytest.mark.e2e
 LOOM_GATE = os.environ.get("LOOM_GATE") == "1"
 
 # --- The re-entry guard: this gate must never end up driving ITSELF ------------------
-# There is a real cycle in the repo's gate graph, and it does not go through anything this
-# epic owns:
+# There is a cycle in the repo's gate graph, and it does not go through anything this
+# epic owns. Its last step is cut today: `test_phase4_e2e.py` deselects scenarios (d) and
+# (e) of this module (its `SUITE_DRIVERS`). The guard stays, because that cut is in another
+# file and says nothing about a run that enters by another path:
 #
 #   this module, scenario (d)  ->  pytest test/waves
 #   test/waves/h (the E12 goal) ->  pytest client/tests/e2e/test_phase4_e2e.py
@@ -1756,12 +1758,14 @@ def test_blockt_scenario_e_regression_suites():
     convenience. ``test_phase4_e2e.py``'s own regression leg drives ``client/tests``
     excluding only itself, which collects THIS module; a leg here that drove the e2e
     suites back would collect that gate again, and the two would drive each other without
-    bound. Deselecting by marker breaks it for every present and future e2e gate at once,
-    where an ``--ignore`` list would have to be maintained. The collected-set is asserted
-    below, so the guard cannot silently swallow the suite it is supposed to run.
+    bound. (That leg now also deselects this test and scenario (d) by name; the marker here
+    does not depend on it.) Deselecting by marker breaks it for every present and future
+    e2e gate at once, where an ``--ignore`` list would have to be maintained. The
+    collected-set is asserted below, so the guard cannot silently swallow the suite it is
+    supposed to run.
 
     This leg therefore needs no ``_DRIVEN_ENV`` guard of its own — it is unconditionally
-    re-entry-safe, and so it stays real at every depth, unlike scenario (d).
+    re-entry-safe, unlike scenario (d).
 
     What the marker guard costs, and where it is paid instead: the phase-2 and phase-3 e2e
     suites are not re-run HERE. They are re-run by ``test/waves/f/test_goal_e8_e2e.py``,
