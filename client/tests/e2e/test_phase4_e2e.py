@@ -111,6 +111,14 @@ SANCTIONED_FAILURE = (
     "::test_hook_marks_transcript_and_kicks_processor"
 )
 SANCTIONED_PLATFORM = "darwin"
+# The two tests of the client suite that are not tests OF the client: each one starts whole
+# suites of its own (every goal wave; the client and server suites again). Any run that
+# collects `client/tests`, `make test` included, already runs both of them, so driving them
+# from here as well ran each of those suites a second time, inside this leg's time limit.
+SUITE_DRIVERS = (
+    "client/tests/e2e/test_blockt_e2e.py::test_blockt_scenario_d_regression_goals",
+    "client/tests/e2e/test_blockt_e2e.py::test_blockt_scenario_e_regression_suites",
+)
 
 pytestmark = [pytest.mark.e2e]
 
@@ -1198,6 +1206,11 @@ def _failed_ids(cp: subprocess.CompletedProcess) -> list[str]:
                    if line.startswith("FAILED ") and len(line.split()) > 1})
 
 
+def _collected_ids(cp: subprocess.CompletedProcess) -> set[str]:
+    return {line for line in (cp.stdout or "").splitlines()
+            if line.startswith(f"{CLIENT_SUITE}/") and "::" in line}
+
+
 def test_e2e_regression_phase2_and_phase3_goal_waves_still_pass(gitleaks_required,
                                                                 jq_required):
     """AC-F7.2, first leg: every phase-2/3 goal wave, re-run for real.
@@ -1238,12 +1251,18 @@ def test_e2e_regression_client_suite_passes_except_the_darwin_setsid_hook(
 
     This module excludes ITSELF from the run (``--ignore``): the client suite contains this
     gate, and a gate that re-runs itself as its own regression leg never terminates.
+
+    It also leaves out ``SUITE_DRIVERS``, the two Block-T tests that start whole suites.
+    Under a plain ``make test`` nothing above this leg is driving the goal waves, so the
+    Block-T re-entry guard did not decline: this leg ran every goal wave a second time and
+    could not end inside its limit (the CI timeout of 2026-12-31).
     """
     # The self-exclusion is checked before it is relied on: a `--ignore` that stopped
     # matching would turn this leg into an infinite regress that nobody notices until it
     # times out.
-    collected = _run_suite(["--collect-only", f"--ignore={GATE_MODULE}", CLIENT_SUITE],
-                           timeout=600)
+    whole_args = [f"--ignore={GATE_MODULE}", CLIENT_SUITE]
+    driven_args = [*(f"--deselect={node}" for node in SUITE_DRIVERS), *whole_args]
+    collected = _run_suite(["--collect-only", *driven_args], timeout=600)
     assert collected.returncode == 0, collected.stdout[-2000:]
     assert GATE_MODULE not in collected.stdout, (
         f"--ignore={GATE_MODULE} must keep this gate out of the suite it drives:\n"
@@ -1254,7 +1273,17 @@ def test_e2e_regression_client_suite_passes_except_the_darwin_setsid_hook(
         f"swallowed everything would be a silent pass):\n{collected.stdout[-2000:]}"
     )
 
-    result = _run_suite([f"--ignore={GATE_MODULE}", CLIENT_SUITE], timeout=3600)
+    # Exactly the two suite drivers are left out, and `client/tests` still collects both for
+    # the run that owns them: a renamed driver, or a filter that dropped one more test,
+    # fails here.
+    whole = _run_suite(["--collect-only", *whole_args], timeout=600)
+    assert whole.returncode == 0, whole.stdout[-2000:]
+    left_out = _collected_ids(whole) - _collected_ids(collected)
+    assert left_out == set(SUITE_DRIVERS), (
+        f"this leg must leave out the suite drivers and nothing else: {sorted(left_out)}"
+    )
+
+    result = _run_suite(driven_args, timeout=3600)
     counts = _counts(result)
     failed = _failed_ids(result)
 
