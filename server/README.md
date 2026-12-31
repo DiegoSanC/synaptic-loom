@@ -19,7 +19,7 @@ two databases (D28); schema in `DESIGN.md §6.1`, `schema.sql` (SQLite) and `pg_
 | `extracts.py` | D22: the redacted extract kept next to each entry (`entry_extracts`, zlib, never indexed) and the per-project `store_extracts` switch |
 | `schema.sql` | SQLite: the literal schema (never rewritten) |
 | `pg_schema.py` | PostgreSQL: the same tables, and their version |
-| `pg_search*.py` | PostgreSQL: search with the matches SQLite's FTS5 gives (`search.py`) |
+| `pg_search*.py` | PostgreSQL lexical search. See the [known differences from SQLite FTS5](../DESIGN.md#open-limitations). |
 | `start.sh`, `backup.sh` | SQLite only. PostgreSQL backups: `docs/POSTGRES-BACKUP.md` |
 
 ## Configuration

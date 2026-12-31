@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # start.sh — PORTABLE start of the loom server WITHOUT systemd (fallback).
 #
-# On this pilot machine the server runs under systemd --user (unit loom-server.service);
-# to manage it use `systemctl --user {start,stop,status} loom-server`. This script is the
-# alternative for machines where `systemctl --user` is not available: it launches uvicorn with
+# If loom-server.service already manages the server, use systemctl --user to control it.
+# Do not start a second server against a separate copy of the same logbook.
+# On hosts without a user service manager, this script launches uvicorn with
 # nohup (survives closing the shell) and leaves a pidfile in ~/.loom-server/uvicorn.pid.
 #
 # It starts a server on SQLite only (DESIGN.md §6.5, D28). It refuses LOOM_DATABASE_URL and
@@ -11,7 +11,7 @@
 #
 # Config via environment (with defaults):
 #   LOOM_DB         DB sqlite    (a file path; default ~/.loom-server/loom.db)
-#   LOOM_HOST       bind host    (default 127.0.0.1 — pilot without TLS, localhost only)
+#   LOOM_HOST       bind host    (default 127.0.0.1 — without TLS, localhost only)
 #   LOOM_PORT       bind port    (default 8787)
 #   LOOM_SERVER_PY  interpreter  (default <repo>/.venv/bin/python)
 set -euo pipefail

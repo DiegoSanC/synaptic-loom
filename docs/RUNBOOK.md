@@ -1,96 +1,118 @@
-# Synaptic Loom — pilot RUNBOOK
+# Synaptic Loom — operations RUNBOOK
 
-Operating the pilot. Since the **cutover** (issue #17) the authoritative
-server is the **hosted Fly.io deployment** at `https://<app>.fly.dev` — platform
-TLS, one Machine in `cdg`, SQLite on a persistent volume. Each engineer's client runs on
-their own machine. One synthetic project, zero real customer data.
+How to operate a Synaptic Loom server and its clients. This first part covers two setups on
+SQLite. The loopback server is for **development and testing only**. Never connect a
+working client to it. The hosted example uses Fly.io. Docker Compose and
+Kubernetes are in `docs/SERVER-GUIDE.md` (Parts 2 and 3), and PostgreSQL is in
+`docs/DATABASE.md`.
 
-The phase-1 topology — uvicorn on `127.0.0.1:8787` under a user systemd unit, server and
-clients on one WSL2 host — is **RETIRED**. Its unit is stopped and disabled and
-`~/.loom-server/loom.db` is a frozen pre-cutover copy, not an authority. Sections below
-that describe it are labelled as the retired topology and are kept for rollback history
-only: **two live servers on two independent SQLite files split the logbook silently**, so
-do not follow them to bring a second server up.
+**One logbook has one authoritative server.** Two live servers on two independent SQLite
+files **split the logbook silently**: each client writes to the server that its
+`config.json` names, with no error and no warning. After you move from a local server to a
+hosted one, the local unit stays stopped and disabled, and its database is a frozen copy.
+The sections about the local server are then rollback history: do not follow them to bring
+a second server up.
 
-Originally deployed on **2026-07-24** . Complements `DESIGN.md §8` and
-`server/README.md`. To uninstall the client: `client/UNINSTALL.md`.
+This file complements `DESIGN.md §8` and `server/README.md`. To stand up a new server:
+`docs/SERVER-GUIDE.md`. To uninstall the client: `client/UNINSTALL.md`.
+
+Placeholders used below:
+
+| Placeholder | Value |
+|---|---|
+| `<repo>` | The checkout that the client venv is installed from (editable). Run nothing from any other, stale clone of the tool |
+| `<app>` | The Fly app name: `app` in `fly.toml` |
+| `<machine-id>` | From `fly machine list -a <app>` |
+| `<volume-id>` | From `fly volumes list -a <app>` |
+
+Keep the records of your own deployment (machine names, IDs, users, dated measurements) in
+private operations notes, not in this repository.
 
 ---
 
-## 0. Summary of the current deployment
+## 0. Summary of a deployment
+
+| Component | Local server (test only) | Hosted server (Fly.io) |
+|---|---|---|
+| Server | `uvicorn server.app:app` on `127.0.0.1:8787`, no TLS | The same app in a container at `https://<app>.fly.dev`, platform TLS, one Machine in the `primary_region` of `fly.toml` |
+| Server management | `systemctl --user … loom-server` (§2) | The `fly` CLI: `fly status`, `fly logs`, `fly machine restart -a <app>` |
+| Server DB (`LOOM_DB`) | `~/.loom-server/loom.db` | `/data/loom.db` on the app's one volume, `loom_data` |
+| Backups | `server/backup.sh` from cron (§3b) | Fly volume snapshots, retention 14 days (§3a) |
+| Server interpreter | `<repo>/.venv/bin/python` (extras `[server,dev]`) | The Python of the image |
+| Admin commands | `.venv/bin/python -m server.admin …`, with the server's `LOOM_DB` | The same module, inside the Machine (§2 → "Administering users") |
+| After a move to a hosted server | **RETIRED**: `loom-server.service` stopped and disabled, `~/.loom-server/loom.db` frozen, not an authority | The only authority |
+
+The client is the same for both setups:
 
 | Component | Value |
 |---|---|
-| Server | `uvicorn server.app:app` hosted on Fly at `https://<app>.fly.dev` (platform TLS; app `<app>` as named in `fly.toml`, one Machine, region `cdg`) |
-| Server management | the `fly` CLI — `fly status`, `fly logs`, `fly machine restart -a <app>` |
-| Server DB | `/data/loom.db` on the app's one volume, `loom_data` (env `LOOM_DB`) |
-| Backups | Fly volume snapshots, retention 14 days (§3a) |
-| Local phase-1 server | **RETIRED at the cutover** — `loom-server.service` stopped and disabled; `~/.loom-server/loom.db` frozen, not an authority |
-| Server interpreter | `<repo>/.venv/bin/python` (extras `[server,dev]`) |
-| Client (dev) | `~/.loom/` + venv `~/.loom/venv` (`loom` package, editable, extra `[client]`) |
+| Client | `~/.loom/` + venv `~/.loom/venv` (`loom` package, editable, extra `[client]`) |
 | SessionEnd hook | `~/.loom/hooks/sessionend.sh`, registered in `~/.claude/settings.json` (or the `claude_config_dir` of `config.json`) |
 | Skills | `~/.claude/skills/loom/` and `~/.claude/skills/loom-register/` (same directory) |
-| Dev config | `~/.loom/config.json` (chmod 600) → points at `https://<app>.fly.dev`, the machine's device token |
-| Users and machines | `server.admin listusers` / `listdevices`, inside the Machine (§2 → "Administering users") |
-| Pilot project | one synthetic project with a fictitious remote, `github.com/example-group/loom-pilot` |
-| Dev machines | each enrolled with `loom enroll` (§5); periodic trigger is a systemd user timer or cron (§2) |
-| Summarizer prompt (D11) | a fresh `loom enroll` writes the newest version; an enrolled machine keeps what its config says (§5). Do not trust a remembered version, read `loom doctor` |
-| Curation (E7) | **Manual**, on ONE machine, always the same one — weekly, §6 → "Curating" |
+| Client config | `~/.loom/config.json` (chmod 600): the server URL and the machine's device token |
+| Client machines | Each enrolled with `loom enroll` (§5). The periodic trigger is a systemd user timer or cron (§2) |
+| Summarizer prompt (D11) | A fresh `loom enroll` writes the newest version. An enrolled machine keeps what its config says (§5). Do not trust a remembered version, read `loom doctor` |
+| Curation (E7) | **Manual**, on ONE machine, always the same one, weekly: §6 → "Curating". Choose that machine and record its name in your operations notes |
 | Capture mode (D9) | New machines land in `opt_in` through `loom enroll`. A machine enrolled before D9 stays on `all_registered` (legacy; `doctor` warns) until `loom enable` is run inside each repo it should capture |
-
-`<repo>` = the checkout the client venv is installed from (editable). Run nothing from any
-other, stale clone of the tool.
-
-**Fly.io has been the only authority since the cutover** (`<app>`, one Machine in
-`cdg`) — see §2 → "Fly.io deployment" and its "Migration from the phase-1 server" section.
 
 ---
 
-## 1. Environment findings (WSL2, verified at the first deployment)
+## 1. Environment checks
 
-- **systemd (system):** `systemctl is-system-running` → `degraded` (it boots, with some
-  non-critical unit failing), but functional.
-- **systemd (user):** `systemctl --user is-system-running` → `running`. That is why the
-  server is managed as a **user unit** (not root). `XDG_RUNTIME_DIR` and
-  `DBUS_SESSION_BUS_ADDRESS` are present.
-- **linger:** enabled (`loginctl enable-linger`), so the unit stays alive even with no login
-  session open. *WSL2 note:* if ALL WSL sessions are closed, the distro may stop anyway;
-  when WSL is reopened, systemd --user relaunches the unit.
-- **⚠ Known WSL2 issue — `systemctl --user` can stop working.**
-  `/run/user/1000/bus` is gone, so every `systemctl --user` / `journalctl --user` command in
-  this file fails with `Failed to connect to bus: No such file or directory`. The user
-  manager itself is alive (`systemd --user` is running) and *timers it already has loaded
-  keep firing*, which is exactly what makes this silent: you lose the ability to inspect,
-  stop or read the journal of a unit that is still running. `install.sh` probes
-  `systemctl --user is-system-running` and, on that failure, installs the **cron** trigger
-  instead (§2). **Cause:** two tmpfs are stacked on `/run/user/1000`
-  (`/proc/self/mountinfo` shows two mounts on the same mountpoint, one the parent of the
-  other). The lower one is systemd's and holds the bus and `systemd/private`; the upper one
-  is WSLg's and is all that is visible — `pulse`, `wayland-0`. `systemctl --user` looks for
-  the bus in the upper one and finds nothing. It **recurs on every boot**, `wsl --shutdown`
-  included. Nothing in this repo can fix it, and Loom does not need it fixed — on such a
-  host the trigger is cron.
-- **cron:** `cron.service` **active**. The daily backup runs via cron (see §3).
-- **Tools present:** `claude` 2.1.218 (matched `contract/VERSION` at the first deployment; when the host's CLI
-  moves on, `loom doctor` warns about the drift — see §6 "After updating Claude Code"),
-  `jq`, `uv` 0.9.26, `python3.12`, `sqlite3` (supports `.backup`), `git`.
-- **SessionEnd kick launcher:** `setsid` (util-linux) is present, so the hook's kick uses
-  tier 1 on this host. The kick has to start the processor in a *new session* or it dies
-  with the Claude Code session that spawned it, and `setsid` is what buys that. `loom
-  doctor` reports which tier a host actually resolves; see §5 for the per-platform table.
-- **Claude auth:** **OAuth** subscription (no `ANTHROPIC_API_KEY`). The summarizer uses
-  `--safe-mode --tools ""` (see `contract/FLAGS.md`; `--bare` does NOT work here).
+Run these checks on a host before you install a local server or a client. A Fly server needs
+only the `fly` CLI and a checkout.
 
-**Process-management decision:** since `systemctl --user` works, the server runs as the
-user unit `loom-server.service`. The `server/start.sh` / `server/stop.sh` scripts
-(nohup + pidfile) remain as a **portable fallback** for machines without
-`systemctl --user`; on THIS machine use them only if systemd were unavailable.
+| Check | Command | What the result means |
+|---|---|---|
+| systemd (system) | `systemctl is-system-running` | `running`, or `degraded` when a unit failed. `degraded` is acceptable if the failed unit is unrelated |
+| systemd (user) | `systemctl --user is-system-running` | `running`: use the user unit and the user timer. A bus error: see the WSL2 issue below |
+| Session variables | `echo "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS"` | `systemctl --user` needs both |
+| linger | `loginctl show-user "$USER" --property=Linger` | `Linger=yes` keeps the unit alive with no login session open. Enable it with `loginctl enable-linger` |
+| cron | `systemctl is-active cron` | `active`: necessary for the local backup (§3b) and for the cron trigger (§2) |
+| Tools | `command -v claude jq uv python3 sqlite3 git` | One path for each tool that is present |
+| Claude Code version | `claude --version` and `cat contract/VERSION` | If they differ, `loom doctor` warns about the drift: §6 "After updating Claude Code" |
+| gitleaks (D16) | `~/.loom/bin/gitleaks version` | The pinned version, `8.30.1`. `client/install.sh` installs it. Without a gitleaks the client does not capture (§5, §6 "Capture paused") |
+| SessionEnd kick launcher | `command -v setsid`, then `loom doctor` | See below |
+| Claude auth | `loom doctor` | The summarizer uses `--safe-mode --tools ""` (see `contract/FLAGS.md`). `--bare` does NOT work with an **OAuth** subscription (no `ANTHROPIC_API_KEY`) |
+
+- **SessionEnd kick launcher.** The kick must start the processor in a *new session*, or it
+  dies with the Claude Code session that spawned it. `setsid` (util-linux) gives that, and it
+  is tier 1. `loom doctor` reports which tier a host actually resolves. §5 has the
+  per-platform table.
+- **WSL2 stops with its sessions.** If ALL WSL sessions are closed, the distro may stop, even
+  with linger enabled. When WSL is reopened, `systemd --user` relaunches the unit.
+- **⚠ Known WSL2 issue — `systemctl --user` can stop working.** Every `systemctl --user` and
+  `journalctl --user` command in this file then fails with
+  `Failed to connect to bus: No such file or directory`.
+  - *Why it is silent:* the user manager itself is alive, and *timers it already has loaded
+    keep firing*. You lose the ability to inspect, stop or read the journal of a unit that is
+    still running.
+  - *Cause:* two tmpfs are stacked on `/run/user/<uid>`. The lower one is systemd's and holds
+    the bus and `systemd/private`. The upper one is WSLg's (`pulse`, `wayland-0`) and is all
+    that is visible, so `systemctl --user` finds no bus.
+  - *Check:* the bus is missing and the mount count is `2`:
+
+    ```bash
+    ls -l "/run/user/$(id -u)/bus"
+    grep -c " /run/user/$(id -u) " /proc/self/mountinfo
+    ```
+  - *Effect on Loom:* it can **recur on every boot**, `wsl --shutdown` included. Nothing in
+    this repo can fix it, and the client does not need it fixed. `install.sh` probes
+    `systemctl --user is-system-running` and, on that failure, installs the **cron** trigger
+    instead (§2).
+
+**Process management of a local server:** if `systemctl --user` works, run the server as the
+**user unit** `loom-server.service` (not root). The `server/start.sh` / `server/stop.sh`
+scripts (nohup + pidfile) are the **portable fallback** for a host without
+`systemctl --user`. Use one of the two mechanisms, never both.
 
 ---
 
 ## 2. Server: start / stop / status
 
-### Primary mechanism (user systemd)
+### Local development and tests (user systemd)
+
+For a local server only. The hosted server is under "Fly.io deployment" below.
 
 ```bash
 systemctl --user status  loom-server        # status
@@ -101,7 +123,12 @@ journalctl --user -u loom-server -n 50 --no-pager   # logs
 ```
 
 The unit lives at `~/.config/systemd/user/loom-server.service` (a copy of
-`server/loom-server.service`). After editing it: `systemctl --user daemon-reload`.
+`server/loom-server.service`, whose header has the install commands). Adjust its checkout
+path if the repo is not in `~/synaptic-loom`. After editing it:
+`systemctl --user daemon-reload`.
+
+The unit binds only to `127.0.0.1`, because it has no TLS. Do not expose it to a network: use
+a hosted setup for that.
 
 ### Health check
 
@@ -109,7 +136,12 @@ The unit lives at `~/.config/systemd/user/loom-server.service` (a copy of
 curl -sf https://<app>.fly.dev/api/health   # -> {"status":"ok","version":"0.1.0"}
 ```
 
-### Fallback without systemd (RETIRED topology — do not run during the pilot)
+For a local server, use `http://127.0.0.1:8787/api/health`.
+
+### Fallback without systemd (local server only)
+
+**Do not run this when a hosted server is the authority**: it starts a second server on a
+second database.
 
 ```bash
 bash server/start.sh      # nohup uvicorn 127.0.0.1:8787, pidfile ~/.loom-server/uvicorn.pid
@@ -119,9 +151,9 @@ bash server/stop.sh
 
 ### Running the server as a container (the Fly.io packaging)
 
-This is what Fly will run, and it runs identically on any machine with Docker. It does
-**not** touch the pilot server or `~/.loom-server/` — it is a separate server on a
-separate database.
+This is what Fly runs, and it runs identically on any machine with Docker. It does **not**
+touch another server or `~/.loom-server/`: it is a separate server on a separate database.
+Use it to test an image before a deploy, and do not point a working client at it.
 
 ```bash
 docker build -t loom-server .
@@ -129,6 +161,8 @@ mkdir -p /tmp/loom-vol                     # stands in for the Fly volume
 docker run --rm -p 127.0.0.1:8080:8080 -e LOOM_DB=/data/loom.db -v /tmp/loom-vol:/data loom-server
 curl -sf http://127.0.0.1:8080/api/health  # -> {"status":"ok","version":"0.1.0"}
 ```
+
+`docker run` stays in the foreground, so run the `curl` from a second terminal.
 
 Everything else needs a token, `/docs` included. Create a user the same way as on the
 host, but **inside** the container (`-u app`, so the files it writes stay writable by the
@@ -145,7 +179,7 @@ Things worth knowing before changing any of it:
 | `LOOM_DB=/data/loom.db` | Set in `fly.toml`, and on the command line above. The image names no database: with neither `LOOM_DB` (SQLite) nor `LOOM_DATABASE_URL` (PostgreSQL) the entrypoint exits 78, because a server on a file nobody chose boots, answers health and loses every entry with the container. `docs/DATABASE.md` §1 has every case. |
 | The entrypoint runs as root, briefly | Fly attaches the volume at runtime as `root:root`, so `COPY --chown` cannot help. It `chown -R`s `/data` and then `exec`s as `app`. With PostgreSQL it does not touch `/data`. |
 | The `CMD` is in exec form | So uvicorn is PID 1 and gets SIGTERM directly. In shell form `/bin/sh -c` swallows it and the process is hard-killed on every idle stop. |
-| `fly.toml`'s `kill_timeout` | Must stay `>=` uvicorn's `--timeout-graceful-shutdown`, or Fly kills it mid-shutdown. |
+| `fly.toml`'s `kill_timeout` | Must stay greater than uvicorn's `--timeout-graceful-shutdown`, or Fly kills it mid-shutdown. |
 | The image has no client | `server/` imports nothing from `loom`, so the image carries the dependencies and `server/` and nothing else — not `client/`, not the test suites. |
 
 All of the above is asserted by `test/waves/m/test_goal_fly_packaging.py` against a real
@@ -155,28 +189,27 @@ not a skip.
 
 ### Fly.io deployment (issue #2, Phase 3)
 
-**Status: deployed, serving and AUTHORITATIVE since the cutover.** The pilot's data was
-migrated onto the volume then and every client talks to this deployment over HTTPS.
-`~/.loom-server/loom.db` on the phase-1 host is a frozen pre-cutover copy and must never
-be served again. See "Migration from the phase-1 server" below.
+`docs/SERVER-GUIDE.md` Part 1 has the first deployment, step by step. This section is for an
+app that exists. When it holds the logbook, it is the only authority: see "Migration from the
+phase-1 server" below.
 
 | Component | Value |
 |---|---|
 | App | `<app>` (`fly.toml` → `app`) — https://<app>.fly.dev |
-| Machine | `shared-cpu-1x` · 256MB · `cdg` — exactly one (AC4) |
-| Volume | `loom_data` · 1GB · `cdg` · encrypted · daily snapshots, **retention 14 days** (§3 — the backup) |
-| IPs | v4 **shared** (a dedicated v4 is $2/mo) · one v6 |
+| Machine | `shared-cpu-1x` · 256MB · the `primary_region` of `fly.toml` — exactly one (AC4) |
+| Volume | `loom_data` · 1GB · same region · encrypted · daily snapshots, **retention 14 days** (§3 — the backup) |
+| IPs | v4 **shared** (Fly charges for a dedicated v4) · one v6 |
 | DB path | `/data/loom.db` (`LOOM_DB`, `fly.toml [env]` alone: the image has no default) |
 | Image | whatever the last `fly deploy` built. History: `fly releases --image -a <app>` |
-
-Commands below write `<machine-id>` and `<volume-id>`; read the current ones with
-`fly machine list -a <app>` and `fly volumes list -a <app>`.
 
 ```bash
 fly deploy --ha=false                 # --ha=false is not optional: see AC4
 fly status -a <app>              # exactly one Machine
 fly logs -a <app>                # WATCH THIS for a minute after every deploy
 ```
+
+**AC4: exactly one Machine.** The database is one SQLite file on one volume, and a volume
+attaches to one Machine at a time.
 
 **Watch the logs after every deploy, by hand, until health checks exist.** There is one
 Machine, no HA and no `[[http_service.checks]]` block (deferred deliberately — see the
@@ -206,8 +239,8 @@ marker disagree — fix `fly.toml` before anything else.
 
 The health response deliberately remains `{"status":"ok","version":"0.1.0"}`. The
 version is a non-secret semantic compatibility signal used by `loom init` and
-`loom doctor`; retaining that diagnostic is worth the minor fingerprinting surface for
-this synthetic-data-only pilot.
+`loom doctor`. It is also a minor fingerprinting surface. That trade-off was accepted for
+synthetic data only, so review it before you store other data.
 
 After deployment, verify the public boundary and inspect `fly logs` for the structured
 failed-auth line. Use a disposable invalid value, never a real token:
@@ -219,18 +252,37 @@ curl -si -H 'Authorization: Bearer deliberately-invalid' \
 fly logs -a <app>
 ```
 
-#### Measured on the day of deploy — not assumed
+#### Checking auto-stop and cold start
 
-Three things the plan listed as UNVERIFIED, settled empirically:
+Do these checks after the first deploy, and after a change of the Machine size, the region or
+the `auto_stop_machines` setting. Record the results in your operations notes.
 
-| Question | Answer |
-|---|---|
-| Does the Machine actually auto-stop with no health checks? | **Yes.** It stopped ~6 min after the last request. |
-| Is cold start inside the client's budget (`DEFAULT_TIMEOUT = (connect 3.05 s, read 15.0 s)`)? | **Yes, with room.** From `stop`: `connect=0.118s`, total **4.48s**. From `suspend` (measured before the switch): `connect=0.049s`, total 0.69s. Warm either way: ~0.11s. |
-| Where does the cold-start wait actually land? | In the **read** phase, not connect. The Fly proxy accepts the TCP connection immediately and holds the request while the Machine boots — so 4.48 s is charged against the 15.0 s read budget, not the 3.05 s connect budget. That is why `"stop"` is affordable. |
-| Does `fly ssh console` wake a stopped Machine? | **No.** It fails with `app <app> has no started VMs`. You must start it first. |
+1. **The Machine stops when idle.** Send no request for some minutes: no open browser tab, no
+   client pass. Then read its state. `stopped` is correct. If it stays `started`, find what
+   sends requests before you accept the cost.
 
-#### Administering users (the ONLY supported way)
+   ```bash
+   fly machine list -a <app>
+   ```
+2. **A cold start fits the client's timeouts.** With the Machine stopped, time the first
+   request, then repeat the command for the warm figure:
+
+   ```bash
+   curl -s -o /dev/null -w 'connect=%{time_connect}s total=%{time_total}s\n' https://<app>.fly.dev/api/health
+   ```
+
+   The limits are `DEFAULT_TIMEOUT` in `client/loom/api_client.py`: 3.05 s to connect and
+   15.0 s to read. The Fly proxy accepts the TCP connection immediately and holds the request
+   while the Machine boots. So the cold-start wait counts against the **read** limit, and
+   `connect` stays low.
+
+`fly ssh console` does **not** wake a stopped Machine. It fails with
+`app <app> has no started VMs`: start the Machine first.
+
+#### Administering users
+
+An admin can manage accounts in the web UI. For the first admin or for command-line
+administration on Fly, use the commands below.
 
 `server/admin.py` must run **inside the Machine**, against the volume. Running it locally
 against a copy creates a second, divergent set of `token_hash` values with nothing to
@@ -250,8 +302,9 @@ fly ssh console -a <app> -u app -C "python -m server.admin promote --email dev@e
 fly ssh console -a <app> -u app -C "python -m server.admin adduser --name dev --email dev@example.com"
 ```
 
-`invite` prints an **enrolment code**, which is the only thing that travels: the engineer
-redeems it with `loom enroll` (§5) and that machine mints its own 90-day device token,
+`invite` prints a single-use **enrolment code** and, when the public URL is known, an
+invitation link containing the same code. The engineer redeems either with
+`loom enroll` (§5) and that machine mints its own 90-day device token,
 renewed silently by the client. A revoked or expired device token shows up in Fly Logs
 as `outcome=revoked_token` / `outcome=expired_token`, and on the machine as a `✗` row in
 `loom doctor` and an `AUTH REJECTED` block in `loom status`.
@@ -259,9 +312,18 @@ as `outcome=revoked_token` / `outcome=expired_token`, and on the machine as a `�
 `-u app` matters: `fly ssh console` is root by default, and a root-created WAL sidecar in
 `/data` is a file the server process then cannot write.
 
+On a local server, run the same module on the server's host, as the server's user, with
+`LOOM_DB` set to the server's database (`.venv/bin/python -m server.admin listusers`).
+
 #### Deploying the item model (D13): server first, snapshot before
 
-The release that adds `items` to `POST /api/entries` (plan of 2026-09-23, slice C) migrates
+Check each feature below against the changes between your installed and target revisions.
+The health response alone cannot identify the changes. These commands apply to Fly.
+For Compose or Kubernetes use the deployment and backup procedures in
+`docs/SERVER-GUIDE.md` Parts 2 and 3. For an isolated local test, back up the database
+(§3b), update the checkout and restart the unit.
+
+The release that adds `items` to `POST /api/entries` migrates
 the database at boot: `server/items.py` creates `entry_items`, its FTS index and
 `item_links` — new tables only, nothing existing is altered. Order matters, because an
 **old server silently drops** the `items` field (the request model ignores unknown
@@ -272,15 +334,15 @@ fields) and the entry lands un-itemized, permanently:
    `GET /api/projects/<id>/items?entry_ids=<an id>` answers `200 {"items": []}`.
 3. Only then update the clients (`install.sh --update`).
 
-Make sure no entry is posted between the client code reaching `main` and the deploy
-(queue and quarantine empty), so none lands un-itemized.
+Make sure that no updated client posts an entry before the deploy (queue and quarantine
+empty), so none lands un-itemized.
 
 Rolling the image back after step 2 is safe for the data (an old image ignores the new
 tables), but entries it accepts in that window carry no items. An entry posted without
 items — by an old client, or from a v1/pre-OKF capture — is simply read as a whole, as
 before; there is no backfill.
 
-#### Deploying stemmed search (RT.1, amended 2026-10-24)
+#### Deploying stemmed search (RT.1)
 
 The release that tokenizes both search indexes with Porter stemming (`migration` finds
 "migrations") rebuilds them at boot: `entries_fts` and `entry_items_fts` are dropped and
@@ -297,7 +359,7 @@ No client update is needed. Rolling the image back is safe: an older server find
 indexes complete and keeps using them, stemming included, because the tokenizer is part of
 each index's own definition.
 
-#### Deploying feedback and stats (plan of 2026-09-23, slice F)
+#### Deploying feedback and stats
 
 The release that adds `POST /api/feedback` and `GET /api/stats` creates one table at boot,
 `recall_feedback` (it references `entry_items`, so it needs the D13 release before it).
@@ -308,7 +370,7 @@ skill and the `CLAUDE.md` block line that points the agent at it. A client ahead
 server is harmless: `loom feedback` and `loom stats` say the server does not support them
 yet and exit 1; nothing else changes.
 
-#### Deploying the web UI (D14, plan of 2026-09-29)
+#### Deploying the web UI (D14)
 
 Server first, like every release: snapshot (§3a), `fly deploy --ha=false`, then check from
 outside, with no credential:
@@ -324,7 +386,7 @@ changes for the API. Then update a client (`install.sh --update`) and run `loom 
 the browser lands on the projects overview, signed in. A client ahead of its server is
 harmless: `loom ui` says the server does not serve the web UI yet and exits 1.
 
-#### Deploying item links (plan of 2026-09-23, slice E)
+#### Deploying item links
 
 The release that adds `POST /api/item-links` and `POST /api/item-links/{id}/revoke`
 creates nothing at boot: `item_links` has existed, empty, since the D13 release.
@@ -341,8 +403,7 @@ not with "does not support item links yet":
 Then update the clients (`install.sh --update`). A client ahead of its server is safe
 but useless: `loom curate` on itemized entries stops with "the server does not support
 item links yet", posts no whole-entry link in their place and keeps the verdicts to
-replay; `loom unlink` says the same. **That is why no `loom curate` runs against the
-hosted server before this release is deployed.**
+replay; `loom unlink` says the same. Run `loom curate` after the server supports item links.
 
 #### Deploying chain revocation (D19): count the orphans, then revoke them
 
@@ -487,69 +548,94 @@ fly deploy --image <previous-image-ref> -a <app>
 #### Cost (AC6)
 
 Fly enforces **no hard spend cap and offers no billing alerts**, so any budget is a sizing
-target verified by hand, and the ceiling is **org-wide, not app-scoped** — every other app
-and volume in the same Fly org bills against it too, including a suspended app's volume.
+target verified by hand. `flyctl` has no `billing` command and no spend-limit subcommand. The
+ceiling is **org-wide, not app-scoped**: every other app and volume in the same Fly org bills
+against it too, including a suspended app's volume.
 
-**`auto_stop_machines` is `"stop"`, not `"suspend"`, and the reason
-is cost certainty rather than latency.** `"suspend"` retains a memory snapshot on disk and
-we did not verify how Fly bills that retained RAM. Against an org-wide ceiling with no
-spend cap and no billing alerts, an unverified billing mode is worth more than the ~3.8 s
-of extra cold start it buys back. Note `fly config show` reports this as the legacy boolean
+The only protections in place are structural. Check each one:
+
+| Protection | Check |
+|---|---|
+| One Machine, enforced by the volume | `fly status -a <app>` |
+| `shared-cpu-1x` / 256MB | `fly machine list -a <app>` |
+| `min_machines_running = 0`, with auto-stop | `fly config show -a <app>`, and "Checking auto-stop and cold start" above |
+| One 1GB volume | `fly volumes list -a <app>` |
+| A **shared** IPv4 (Fly charges for a dedicated one) | `fly ips list -a <app>` |
+
+**`auto_stop_machines` is `"stop"`, not `"suspend"`, and the reason is cost certainty rather
+than latency.** `"suspend"` starts faster, but it retains a memory snapshot on disk, and this
+project did not verify how Fly bills that retained RAM. Verify that billing before you change
+the setting. Note `fly config show` reports this as the legacy boolean
 `auto_stop_machines = true`, not the string `"stop"` — the API normalises it; that is not
 drift.
 
-**There is NO cost alert, and Fly provides none.** `flyctl` has no `billing` command and
-no spend-limit subcommand. The only budget protections in place are
-structural: one Machine enforced by the volume, `shared-cpu-1x`/256MB, `min_machines_running
-= 0` with verified auto-stop, a 1GB volume, and a **shared** IPv4 (a dedicated one is
-$2/mo). If a budget alert exists in the Fly dashboard, it has to be set there by hand.
+**Monthly cost audit:**
 
-The month-to-date bill carries no signal on day zero: **recheck it once the deployment
-has run a full billing cycle.** Worst case under `auto_start` is the always-on price,
-≈$2.17/mo for this Machine plus its volume, so a future reader seeing the bill move has
-the bound without re-deriving it. Check volume usage at the same time — nothing warns
-before a full volume, and the first symptom is a wave of 500s:
+1. Read the month-to-date bill of the whole org in the Fly dashboard. The figure carries no
+   signal on day zero: **recheck it once the deployment has run a full billing cycle.**
+2. Compare it with the worst case. Under `auto_start` that is the always-on price of the
+   Machine plus its volume, at Fly's current prices. A higher bill comes from something else
+   in the org.
+3. Check volume usage at the same time — nothing warns before a full volume, and the first
+   symptom is a wave of 500s. The second command needs a started Machine:
 
 ```bash
 fly volumes show <volume-id> -a <app>
+fly ssh console -a <app> -u app -C "df -h /data"
 ```
 
-#### Migration from the phase-1 server (issue #17, completed)
+#### Migration from a legacy local server
 
-The pilot data was migrated from the phase-1 server onto the volume at the cutover; Fly
-is the only authority since. The local unit is stopped and disabled (`is-active` →
-`inactive`, `is-enabled` → `disabled`, nothing on port 8787). The execution record lives
-in the pilot's private operations notes. What it established, for anyone repeating this
-against another volume:
+This procedure moves an existing test logbook with approved data onto the Fly
+volume. Afterwards Fly is the only authority. Rehearse it first against a **copy** of the
+database, in the real image ("Running the server as a container" above).
 
-- **Keep a copy of the source and snapshot the target first** — the source backup outside
-  the 14-file rotation (mode 400), an on-demand Fly snapshot immediately before the
-  overwrite. Compare row counts and `integrity_check` on both sides afterwards.
-- **`fly sftp put` writes the file as `root:root`.** Upload to a staging name, then
-  `chown app:app` and `mv` into place. A database owned by `root` passes every read-only
-  check and fails the first hosted *write* — i.e. after the clients have been repointed.
-- **`count(*) FROM entries_fts` cannot detect a failed backfill.** It is an
-  external-content table, so a full scan reads `entries` and reports the same number
-  either way; assert `entries_fts_docsize` instead (see `search._needs_backfill`).
-- **Prove a write end to end**: one capture through the real SessionEnd hook against a
-  **cold** Machine, read back by a second user over public HTTPS.
+1. **Stop the writes.** Stop and disable the local unit, and post nothing to the Fly server
+   until step 6. `is-active` must answer `inactive`, `is-enabled` must answer `disabled`, and
+   nothing may listen on port 8787.
+2. **Keep a copy of the source and snapshot the target.** Make the source copy with
+   `server/backup.sh` (§3b). Put it outside the directory that its retention purges, with
+   mode 400. Take an on-demand Fly snapshot (§3a) immediately before the overwrite.
+3. **Replace the target offline.** Use a maintenance environment with exclusive access
+   to the volume. Keep the application stopped and prevent automatic restarts. Stop here
+   if you cannot guarantee that all database handles are closed. Upload the source copy
+   under a staging name on the same volume and check that `PRAGMA integrity_check` returns
+   `ok`. Preserve the old database together with any matching `-wal`, `-shm` and
+   `-journal` files in a separate directory. Keep those files together for recovery.
+   Use maintenance privileges only to
+   set the staged copy to owner `app:app` and mode `0600`. Keep the source backup
+   read-only. Move the staged copy into place. A file owned by root
+   can pass read checks and fail on the first write. Verify that the application user
+   can write to the file and its directory. End maintenance and start the application
+   with client traffic still paused.
+4. **Compare both sides.** Row counts must be equal, and `PRAGMA integrity_check` must answer
+   `ok` on both.
+   - An older database gains its missing tables on first boot (`entries_fts`,
+     `entry_item_types` and `entry_links`, for one from before Block T). The goal waves start
+     from an empty volume and never exercise that migration: this is why you rehearse it.
+   - **`count(*) FROM entries_fts` cannot detect a failed backfill.** It is an
+     external-content table, so a full scan reads `entries` and reports the same number
+     either way; assert `entries_fts_docsize` instead (see `search._needs_backfill`).
+5. **Check access and search.** A token from the source must still authenticate (200), and a
+   `?q=` search must find a known entry.
+6. **Repoint the test clients.** Verify that the destination belongs to you and serves
+   the migrated database. With the clients paused, update only `server_url` in each
+   test client's `~/.loom/config.json` to the verified HTTPS endpoint. Preserve the
+   migrated device credentials and file permissions. Resume the test clients and verify
+   one capture through the SessionEnd hook against a cold Machine, then read it back
+   as a second user.
+7. **Retire the local server for good.** Remove its backup from cron (§3b).
 
-**Rollback by re-enabling the local unit is no longer valid.** Once a hosted write exists,
-bringing `loom-server` back up would create two divergent authorities. Recovery now means
-restoring the Fly volume from a snapshot (§3a), not re-enabling systemd.
-
-**The migration path itself was rehearsed** against a copy of the pilot database in the
-real image, because the pilot DB predates Block T and gains `entries_fts`,
-`entry_item_types` and `entry_links` on first boot — a migration this repo's goal waves
-never exercise, since they only ever start from an empty volume. The rehearsal confirmed:
-the additive DDL applies, the FTS5 index backfills, counts are preserved, an existing
-pilot token still authenticates (200), and `?q=` search works on the migrated data.
+**Rollback to the frozen source is possible only before the first hosted write.**
+Even a test read can record an event or renew a device token. Stop client traffic
+and the hosted server before any rollback. If the hosted database has changed,
+keep it authoritative and use its recovery procedure (§3a).
 
 ### Client periodic trigger — `loom-process` every 15 min (phase 2, R2.2)
 
 The SessionEnd hook's *kick* is best-effort: it does not survive a crash, a `kill`, or a
-WSL shutdown, and it cannot detach at all on macOS (see the platform note below). So the
-client also runs `loom process` **every 15 minutes**, installed by `bash client/install.sh`
+WSL shutdown, and it needs a session-detach launcher on the host (see the platform note
+below). So the client also runs `loom process` **every 15 minutes**, installed by `bash client/install.sh`
 (step 5, idempotent — re-running never duplicates it). The kick still gives the fast path;
 the trigger is the safety net, and it is what drives the orphan sweep.
 
@@ -557,8 +643,7 @@ the trigger is the safety net, and it is what drives the orphan sweep.
 branch below and `loom doctor` reports `✓ no systemd unit files installed (cron-branch
 host)`. If timer units had been installed before the bus broke, **removing their files does
 not stop the timer.** The user manager loaded it at boot and cannot be told to reload
-without the bus, so both triggers keep firing every day the machine is up until the user
-manager restarts. Harmless (the processor serialises on a `flock` over `~/.loom/lock`, so
+without the bus, so both triggers keep firing until the user manager restarts. Harmless (the processor serialises on a `flock` over `~/.loom/lock`, so
 nothing is posted twice) but invisible to `doctor`, which on a cron host only checks the
 crontab; it surfaces as unexplained off-schedule passes.
 
@@ -566,7 +651,7 @@ crontab; it surfaces as unexplained off-schedule passes.
 > `systemctl --user stop loom-process.timer`, then `disable`, then remove the files. On a
 > host where that cannot connect (the broken-bus case above), the only way is to restart
 > the user manager: `wsl --shutdown` from Windows. A laptop that sleeps instead of shutting
-> down can carry a stale timer for days.
+> down can carry a stale timer for a long time.
 
 How to tell the two triggers apart, in the log and in the act:
 
@@ -578,7 +663,7 @@ How to tell the two triggers apart, in the log and in the act:
 - **The parent, caught live.** Poll `pgrep -f 'loom process'` and walk
   `/proc/<pid>/status` → `PPid`: a cron pass descends from `/usr/sbin/cron`, a timer pass
   from `systemd --user`, and a timer pass also carries `INVOCATION_ID` in its environment.
-  Poll at 0.1 s or faster — a cron pass lives well under a second.
+  Poll several times per second: a pass with nothing to do is very short.
 
 **On a host where `systemctl --user` works: user systemd timer.**
 `client/timer/loom-process.{service,timer}` are copied to `~/.config/systemd/user/`,
@@ -614,8 +699,8 @@ After editing the units by hand: `systemctl --user daemon-reload`.
 > `LOOM_HOME`, or `claude`, `git` or `gitleaks` move, re-run `bash client/install.sh --yes`
 > rather than hand-editing.
 
-**Manual verification after installing/updating on the WSL2 host (AC-2.2c)** — do this
-once against live systemd, it is the step the automated tests cannot cover (they shim
+**Manual verification after installing/updating on a systemd host, WSL2 included (AC-2.2c)** —
+do this once per install or update against live systemd. It is the step the automated tests cannot cover (they shim
 `systemctl`):
 
 These commands need a working `systemctl --user`, which a broken-bus WSL2 host lacks (§1); on
@@ -664,8 +749,8 @@ afterwards, put them *above* the block.
 pass still resolves binaries through `PATH`: the summarizer (`claude`, or `claude_bin` from
 `config.json`), `git` for project attribution, and a gitleaks you installed yourself when
 there is no `$LOOM_HOME/bin/gitleaks`. Under cron's own `/usr/bin:/bin` a homebrew
-(`/opt/homebrew/bin`), nvm or per-user (`~/.local/bin`) binary is invisible. That is how the
-scanner went missing before (§7, finding 1); since D16 (2026-10-15) install.sh installs a
+(`/opt/homebrew/bin`), nvm or per-user (`~/.local/bin`) binary is invisible. That can hide
+the scanner too (§7, finding 1). Since D16 install.sh installs a
 checksum-verified gitleaks 8.30.1 into `$LOOM_HOME/bin/gitleaks`, loom runs it **by absolute
 path**, and with no gitleaks at all capture **pauses** instead of degrading (§6, "Capture
 paused") — but `claude` and `git` still need the trigger's `PATH`.
@@ -691,10 +776,9 @@ bytes or more. Apple's cron (`apple-oss-distributions/cron`, tag `cron-52`) read
 into a `MAX_ENVSTR` = 1000-byte buffer (`cron/cron.h`) and `load_env` (`lib/env.c`) rejects
 an assignment once `strlen(name) + 1 + strlen(value) >= MAX_ENVSTR - 1` — without an error
 from `crontab -` or from cron, and the job then runs on `_PATH_DEFPATH` (`/usr/bin:/bin`,
-`cron/pathnames.h`). A real Mac's install-time `PATH` (nvm, Homebrew, cryptex paths) was 1040
-bytes: every pass ran on `/usr/bin:/bin`, gitleaks was not found and capture paused at every
-`:00/:15/:30/:45` while the SessionEnd kick (run from an interactive shell) kept working.
-So install.sh:
+`cron/pathnames.h`). An interactive `PATH` with nvm, Homebrew and system paths can pass that
+limit. The symptom is that every scheduled pass fails to find its tools while the SessionEnd
+kick (run from an interactive shell) keeps working. So install.sh:
 
 - **reports** a needed binary that does not resolve in your shell (`WARNING: 'claude' is not
   on this shell's PATH ...`) or resolves from a directory a scheduler entry cannot carry
@@ -763,16 +847,15 @@ bash client/install.sh --uninstall-trigger    # remove it (timer and/or cron)
 
 Hosts with neither `systemctl --user` nor `crontab` get a warning from install.sh (the
 install still succeeds) and `loom doctor` reports the missing trigger. `launchd` support
-on macOS is deliberately out of scope: cron is present there and the pilot host is WSL2.
+on macOS is deliberately out of scope, because cron is present there.
 Set `LOOM_SKIP_TRIGGER=1` to skip step 5 entirely (CI, or a host whose scheduler is
 managed by other means).
 
-> **Known platform issue — darwin.** `client/hooks/sessionend.sh` detaches the kick with
-> `setsid`, which does not exist on macOS, so on a Mac the session-close kick does not run
-> and the marker just sits in `~/.loom/queue/`. The periodic trigger covers exactly this:
-> the entry lands within one period (≤ 15 min) instead of within seconds. Making the kick
-> portable is out of scope for phase 2 (the hook is a frozen contract); the pilot host is
-> WSL2, where the kick works.
+> **Platform note — macOS.** macOS does not ship `setsid`, so `client/hooks/sessionend.sh`
+> detaches the kick with `python3` there. With neither launcher the kick is skipped, the
+> marker waits in `~/.loom/queue/`, and the entry lands on the next periodic pass (≤ 15 min
+> while the machine is awake) instead of within seconds. §5 → "Supported platforms" has the
+> tiers and the one case that no signal reports.
 
 ### Client plugins (D23)
 
@@ -821,11 +904,14 @@ grep -P '\tplugin_(done|failed)\t' ~/.loom/log/processor.log | tail
 
 ## 3. Backup and restore
 
-One mechanism per topology. **3a** is the hosted deployment on Fly.io and becomes the
-only one that matters for the pilot once the migration in §2 is done. **3b** is the phase-1
-localhost server and is retired with it (#17). **3c** is a server on Kubernetes. Docker
-Compose is in `docs/SERVER-GUIDE.md` Part 2 §8. All of these are for SQLite; on PostgreSQL the
-procedure is `docs/POSTGRES-BACKUP.md`.
+One mechanism per topology. Use the one for your server:
+
+- **3a**: a server on Fly.io.
+- **3b**: a local test server with its SQLite file on disk.
+- **3c**: a server on Kubernetes.
+- Docker Compose is in `docs/SERVER-GUIDE.md` Part 2 §8.
+
+All of these are for SQLite; on PostgreSQL the procedure is `docs/POSTGRES-BACKUP.md`.
 
 **If you move off SQLite, retire its backup schedule too.** A schedule that stays keeps
 copying the old database and keeps reporting success, while nothing backs up the new one. The
@@ -833,19 +919,17 @@ steps are in `docs/DATABASE.md` §4.
 
 ### 3a. Fly.io — volume snapshots (DESIGN.md D8)
 
-**Decision.** The pilot's backup is Fly's own daily block-level snapshot of the app's
-volume, retained **14 days**. The off-volume encrypted pipeline built for issue #8 (PR #26:
-two scheduled workflows, a private GitHub repo, `age` recipients, two alert oracles, a
-monthly drill) was closed unmerged in the original development repository, as
-disproportionate for a small pilot with synthetic data; D8 names the trigger that would
-bring it back.
+**Decision (D8).** On Fly, the backup is Fly's own daily block-level snapshot of the app's
+volume. The shipped `fly.toml` configures a retention of **14 days**. There is no off-volume
+copy: D8 names the trigger that would add one. Decide if that is sufficient for your data
+before you store real data.
 
 | Property | Value |
 |---|---|
 | Mechanism | Fly automatic daily volume snapshot (block-level, stored by Fly, survives loss of the volume's host) |
-| **RPO** | **≤ 24 h** — entries written after the last snapshot are lost in a volume-loss event. Same figure the rejected pipeline had. |
-| RTO | ~10 min: create a volume from the snapshot, clone the Machine onto it, verify, destroy the old one. |
-| Retention | **14 days**. `fly.toml [mounts].snapshot_retention = 14` covers volumes a future deploy creates; the existing volume needs the by-hand command below. |
+| **RPO** | **≤ 24 h** — entries written after the last snapshot are lost in a volume-loss event. |
+| RTO | The time to create a volume from the snapshot, clone the Machine onto it, verify, and destroy the old one. It depends on the size of the volume: measure it in your own drill. |
+| Retention | **14 days** (configuration option). `fly.toml [mounts].snapshot_retention = 14` covers volumes a future deploy creates; an existing volume needs the by-hand command below. |
 | Alerting | **None.** Fly does not alert on a missing snapshot. The monthly check below is the only oracle. |
 | What it does NOT give | A copy independent of the Fly account (lose the account, lose the snapshots), keys Fly does not hold, application-level consistency (a block snapshot of a live SQLite is crash-consistent: the WAL replays on open). |
 
@@ -857,7 +941,7 @@ fly volumes update <volume-id> --snapshot-retention 14 -a <app>
 fly volumes show   <volume-id> -a <app>        # confirm "Snapshot retention: 14", "Scheduled snapshots: true"
 ```
 
-**Snapshot on demand before anything that rewrites `/data`** — the migration (§2), a
+**Snapshot on demand before anything that rewrites `/data`** — a data migration (§2), a
 schema-changing deploy, a restore:
 
 ```bash
@@ -866,7 +950,10 @@ fly volumes snapshots list   <volume-id> -a <app>   # wait for STATUS=created
 ```
 
 **Restore — into a NEW volume, never over the live one.** A volume attaches to one Machine
-at a time and there is exactly one Machine (AC4), so the restore is a clone-and-replace:
+at a time and there is exactly one Machine (AC4), so the restore is a clone-and-replace.
+Use the region of your volume for `<region>`. Isolate the app from client traffic
+before cloning. Maintain isolation until only the chosen Machine is serving. If you
+cannot guarantee that isolation, stop here.
 
 ```bash
 # 1. Pick the snapshot. Automatic ones are daily; on-demand ones are whatever you took.
@@ -875,7 +962,7 @@ fly volumes snapshots list <volume-id> -a <app>
 # 2. Clone the Machine onto a new volume restored from that snapshot ('last' = newest).
 #    The clone gets a NEW volume named loom_data in the same region; the old Machine and
 #    volume are untouched until step 4.
-fly machine clone <machine-id> -a <app> -r cdg --from-snapshot <snapshot-id|last>
+fly machine clone <machine-id> -a <app> -r <region> --from-snapshot <snapshot-id|last>
 
 # 3. Verify on the CLONE before touching anything else: it must answer health, an
 #    authenticated read AND a `?q=` search — the FTS5 index is what a naive restore loses.
@@ -885,9 +972,18 @@ fly ssh console -a <app> -u app --machine <new-id> \
       print(c.execute('PRAGMA integrity_check').fetchall()); \
       print([(t, c.execute(f'select count(*) from {t}').fetchone()[0]) \
              for t in ('users','projects','project_paths','entries','entry_item_types','entry_links')])\""
-curl -sf https://<app>.fly.dev/api/health
-curl -sf -H "Authorization: Bearer $T" "https://<app>.fly.dev/api/projects/1/entries?q=<a+word+you+expect>"
+# Open a shell on the clone for the checks below. Exit it before step 4.
+fly ssh console -a <app> -u app --machine <new-id>
+```
 
+Inside the clone, check `/api/health` on `http://127.0.0.1:8080`. Using an
+authenticated test client against that same loopback address, check a known
+project and search its entries for an expected term. Keep credentials out of
+command arguments. Compare the returned entries and counts to the snapshot's
+expected contents. Stop on any mismatch or if you cannot verify the clone.
+For a drill, follow “Restore drill” below and leave the original intact.
+
+```bash
 # 4. Only when step 3 passed: retire the old Machine, then its volume. This is the
 #    destructive step and it is deliberately last. Afterwards exactly one Machine remains.
 fly machine destroy <machine-id> -a <app> --force
@@ -905,10 +1001,10 @@ fly volumes show   <new-vol-id> -a <app>                   # Snapshot retention:
 Between steps 2 and 4 the app briefly has two Machines. The Fly proxy may route to either;
 do the verification through `--machine <new-id>` and do not leave the app in that state.
 
-**Monthly check** — same cadence and owner as the cost audit in §2, one more line:
+**Monthly check** — do it together with the cost check in §2:
 
 ```bash
-fly volumes snapshots list <volume-id> -a <app>   # newest CREATED AT < 24 h, ~14 rows
+fly volumes snapshots list <volume-id> -a <app>   # newest CREATED AT < 24 h; about one row per day of retention
 ```
 
 If the newest snapshot is older than a day, or the list is short, the backup has silently
@@ -919,32 +1015,33 @@ stopped and nothing else will say so.
 A snapshot that was never restored is a hope, not a backup. Perform the restore above once
 against the deployed app, and repeat it after any change to the Machine, the volume or the
 image's storage layout. A drill may stop before step 4 — destroy the clone and its volume
-instead of the original — and still prove the mechanics. What the drills taught:
+instead of the original — and still prove the mechanics. Keep the dated record of each drill in
+your private operations notes. Know this before you start:
 
 1. **A restored volume is born with retention 5, not 14.** `fly.toml`'s
    `snapshot_retention` governs only volumes `fly deploy` creates; `fly machine clone
-   --from-snapshot` uses Fly's default. Step 5 of the procedure above was added for it.
+   --from-snapshot` uses Fly's default. Step 5 of the procedure above corrects it.
 2. Between steps 2 and 4 the Fly proxy may route the public `/api/health` to the started
    clone while the original stays `stopped` — convenient for verification, but it means
    the app serves from the restored copy before anyone decided it should. Do not leave
    the two-Machine state standing.
 3. **A drill against an empty database proves only the mechanics.** The authenticated
    read and the `?q=` search in step 3 need users, entries and an FTS index worth
-   searching, so the drill that matters is one run on real data.
+   searching, so seed the drill with representative synthetic entries.
 
-### 3b. Phase-1 localhost server (retired with the cutover, #17)
+### 3b. Localhost server (isolated tests only)
 
 Script: `server/backup.sh` — a consistent copy using SQLite's online backup API (through
-the server venv's Python), checked with `PRAGMA integrity_check` before it counts, keeping
-14. It is also the tool that produces the migration snapshot in §2, and since D18 it is what
-the Compose topology's `backup` service runs (`docs/SERVER-GUIDE.md` Part 2 §8).
+the server venv's Python), checked with `PRAGMA integrity_check` before it counts. It keeps
+the newest `LOOM_BACKUP_KEEP` copies (configuration option, default 56). The Compose
+topology's `backup` service runs the same script (`docs/SERVER-GUIDE.md` Part 2 §8).
 
 ```bash
 LOOM_DB=~/.loom-server/loom.db bash server/backup.sh
-# -> ~/.loom-server/backups/loom-<UTC time>.db  (purges what it named past the newest 14)
+# -> ~/.loom-server/backups/loom-<UTC time>.db  (purges what it named past LOOM_BACKUP_KEEP)
 ```
 
-Backups taken before D18 are named `loom-<date>-<time>.db`; the script never purges a name
+Backups from releases before D18 are named `loom-<date>-<time>.db`; the script never purges a name
 it does not write, so delete those by hand once they are not needed.
 
 **Scheduling (cron):**
@@ -954,23 +1051,26 @@ it does not write, so delete those by hand once they are not needed.
 0 3 * * * /home/<user>/<repo>/server/backup.sh >> /home/<user>/.loom-server/backup.log 2>&1
 ```
 
-> **After the cutover this entry is dead weight.** Left installed, it still runs nightly,
-> but it backs up `~/.loom-server/loom.db` — the **retired** phase-1 database (§0). It
-> protects nothing: the authority is the Fly volume, whose backups are snapshots (§3a).
-> Remove it with `crontab -e`; do not mistake it for live protection.
+> **If the authority moves to another server, remove this entry** with `crontab -e`. Left
+> installed, it keeps running and keeps reporting success, but it copies a database that
+> nobody writes to. It does not protect the new server: configure that server's own backup.
 
 To view/edit: `crontab -l` / `crontab -e`. On machines without cron, run it by hand or
 hook it to server startup.
 
-**Restore** (stop the server, copy a backup over the DB, start it again):
-
-```bash
-systemctl --user stop loom-server
-cp ~/.loom-server/backups/loom-<UTC time>.db ~/.loom-server/loom.db
-systemctl --user start loom-server
-```
+**Restore an isolated test server.** Stop the unit with `systemctl --user stop
+loom-server` or shut down the fallback process. Ensure all database handles are
+closed and the server cannot restart. Keep the existing database and all its
+sidecars (`-wal`, `-shm`, `-journal` if present) together in a separate, protected
+directory. Stage a copy of the selected backup as the service user, check that
+`PRAGMA integrity_check` returns `ok` and set permissions to `0600`. Only then move
+the copy to the vacant database path. Start the test service using §2 and verify
+a known entry and a search. On failure stop the service before restoring the
+complete original set.
 
 > The backup inherits the sensitivity of the data (same host, same permissions) — DESIGN §8.
+> Never restore this file to run a second server beside the authoritative one: two live servers
+> on two SQLite files split the logbook silently.
 
 ### 3c. Kubernetes (DESIGN.md D24)
 
@@ -978,6 +1078,10 @@ For a server deployed with `docs/SERVER-GUIDE.md` Part 3, which explains each pi
 commands from your own directory, the one with your `kustomization.yaml`. Replace each `<…>`
 first. Paste one block at a time: every block works in bash and in zsh, and stops at the first
 command that fails.
+
+The figures in this table follow from the shipped configuration options: `LOOM_BACKUP_INTERVAL`
+(6 h), `LOOM_BACKUP_KEEP` (56) and the pull schedule of the guide. Calculate them again if you
+change one.
 
 | Property | Value |
 |---|---|
@@ -1003,8 +1107,9 @@ kubectl -n loom logs loom-0 -c backup --tail=4
 kubectl -n loom exec loom-0 -c backup -- df -h /data /backups
 ```
 
-The last `wrote` line has the UTC time of the newest backup in its name: less than 6 h ago. There
-is no `BACKUP FAILED` after it.
+The last `wrote` line has the UTC time of the newest backup in its name: not older than
+`LOOM_BACKUP_INTERVAL` (6 h by default) plus the time one backup takes. There is no `BACKUP FAILED`
+after it.
 
 When backups fail, the lines above `BACKUP FAILED` give the cause.
 
@@ -1195,8 +1300,8 @@ database that a newer one has migrated is not supported**, so decide first which
 
 ## 4. Adding / removing users and machines
 
-On the hosted deployment every command below runs inside the Machine (§2 → "Administering
-users"). Shown here against a local `LOOM_DB` for brevity.
+On Fly every command below runs inside the Machine (§2 → "Administering users"). The examples
+use a local `LOOM_DB` for brevity.
 
 ```bash
 cd <repo>
@@ -1364,8 +1469,8 @@ bash client/install.sh            # asks to confirm each merge; --yes for non-in
 ~/.loom/venv/bin/loom enroll --server-url=https://<app>.fly.dev
 #    The machine is listed server-side under its short host name (the part before the
 #    first dot, so no network domain; 'device' if there is none); --device-name=NAME
-#    sends NAME verbatim instead. A machine enrolled before 2026-10-17 keeps the full host
-#    name it sent then, until it re-enrols.
+#    sends NAME verbatim instead. A machine enrolled by an older client that sent the full
+#    host name keeps that name until it re-enrols.
 
 # 4. Verify the environment (all ✓ except, at most, optional warnings)
 ~/.loom/venv/bin/loom doctor      # includes "device token expires … (N days left; renews automatically …)"
@@ -1377,7 +1482,7 @@ cd <project-repo> && ~/.loom/venv/bin/loom register
 # 6. A project a teammate already registered is NOT captured from this machine until you
 #    say so here (D9: enrolment leaves the machine in opt-in mode). Inside that repo:
 ~/.loom/venv/bin/loom enable      # loom disable records the "no"; loom status lists what was skipped
-#    Capture starts at that moment (D9 amendment, 2026-09-30): older sessions of the repo
+#    Capture starts at that moment (D9): older sessions of the repo
 #    are read once, never summarized, and logged as dropped_before_enable.
 #    You do not have to remember this: the CLAUDE.md block makes the agent run `loom check`
 #    at the start of a task, and in a registered-but-undecided repo it asks you once.
@@ -1447,17 +1552,14 @@ prompt is a native dialog rather than a Python error, `processor.log` may stay e
 The queue draining only on the 15-minute pass is the symptom. `xcode-select --install`, or
 any real python3 earlier on PATH, is the fix. This is the open risk in choosing `python3`
 over `perl` for tier 2 — `/usr/bin/perl` is stock on macOS and needs no such provisioning
-— and it is why the check below is worth running on a pilot Mac before relying on the
-immediate kick there.
+— and it is why you must do the check below on each Mac before you rely on the immediate
+kick there.
 
-> **Verified on darwin.** On a real Mac (Xcode Command Line Tools present), closing a real
-> Claude Code session inside a registered repo logged `kick dispatched (launcher=python3)`
-> and the entry was `posted` seconds after the session closed — the kick works on macOS
-> through the `python3` tier, exactly as the Linux CI exercises it
-> (`client/tests/integration/test_hook_install.py`), and the full suite passed there. What
-> remains open is only the bookkeeping: the darwin entry in the
-> `regression_known_failures` of the four `test/phase_gates/phase_N_e2e_config.json` can
-> now be removed.
+> **Check the kick on a Mac.** Close a real Claude Code session inside a registered repo.
+> `~/.loom/log/hook.log` must show `kick dispatched (launcher=python3)`, and
+> `~/.loom/log/processor.log` must show the entry as `posted` before the next periodic pass.
+> The automated test of the hook is `client/tests/integration/test_hook_install.py`; it does
+> not prove the kick on your host.
 
 **macOS: the cron trigger blocks until you grant cron access to `~/Documents`.** The
 client is installed *editable* (`install.sh` step 2), so every unattended pass imports
@@ -1485,18 +1587,19 @@ cd <repo> && bash client/install.sh --yes --update   # no prompt; exits with doc
 > down is executed by the SessionEnd hook and installed as a **persistent user timer**;
 > `--ff-only` constrains the *shape* of the history (no rebase, no force-push landing
 > silently), not its *contents*. A commit that rewrites `loom-process.service`'s `ExecStart`
-> would be installed and enabled. We accept this: small team, private remote,
-> same trust level as the repo itself. That is why the interactive form prints the incoming
+> would be installed and enabled. This is acceptable only if you trust the remote, and
+> everyone who can push to it, as much as the code you already run. That is why the interactive form prints the incoming
 > commit range and asks before applying — **`--yes` skips that check**, so keep `--yes` for
 > your own CI and prefer the plain form when updating from a remote you have not just
-> reviewed. There is no signature verification and none is planned for phase 2.
+> reviewed. There is no signature verification.
 
 **Consumption (reviewer):** `/loom <project>` from Claude Code, or
 `~/.loom/venv/bin/loom log <project> --limit 30`.
 
-### Upgrading a pilot machine to the typed prompt (v2)
+### Upgrading an enrolled machine to the typed prompt (v2)
 
-Phase 4 ships a second summarizer prompt, `prompts/summarizer_v2.md`, in which every
+The prompt version is a configuration option: `summarizer.prompt_version` in
+`~/.loom/config.json`. In `prompts/summarizer_v2.md` every
 `## Decisions` bullet leads with one label from a closed vocabulary — `[decision]`,
 `[method]`, `[task]`, `[fact]` — so a standing rule ("always run `make contract` after
 CLI updates") stops being indistinguishable from a one-off choice. The **processor**
@@ -1505,8 +1608,8 @@ entry's frontmatter and in the POST payload; a bullet that does not match the gr
 is captured as `[decision]` and counted, never dropped and never failed.
 
 A fresh `loom init` writes `"prompt_version": "v2"` already. An **existing** machine
-keeps whatever its `~/.loom/config.json` says (pilots installed before phase 4 say
-`"v1"`), so the upgrade is one key:
+keeps whatever its `~/.loom/config.json` says (an old install can say `"v1"`), so the
+upgrade is one key. A fresh `loom enroll` writes a later version: see v4 below.
 
 ```bash
 bash client/install.sh --yes --update    # ships summarizer_v2.md next to v1 (v1 keeps working)
@@ -1550,7 +1653,7 @@ Notes:
   the labels in a non-English session — not that entries were lost: every fallback
   item was still captured, as `[decision]`.
 
-### Moving a pilot machine to summarizer v3 (D11)
+### Moving an enrolled machine to summarizer v3 (D11)
 
 `prompts/summarizer_v3.md` keeps v2's four labels and its `## Decisions` section, and
 changes what an item is: only what still holds at the **end** of the session (a choice
@@ -1558,14 +1661,13 @@ reversed mid-session is one item whose rationale names the discarded option), no
 per-item `Status:`, **all** pending work as `[task]` (the `## Open items` section is
 gone; `## Open questions` holds only undecided questions), `[decision]` only for a real
 choice between alternatives (otherwise `[fact]`), and headings always in literal English
-whatever the session's language. Its behaviour is measured by `test/prompt_eval/`
-(`RESULTS.md`: v3 passes every case in every run; v2 is the baseline).
+whatever the session's language. `test/prompt_eval/` measures the behaviour of the prompts.
 
-**Do this before the pilot window opens.** An entry is permanent (D7): a session
-captured under v2 keeps v2's problems forever.
+**Choose the version before you start to capture real sessions.** An entry is permanent (D7):
+a session captured under v2 stays as v2 wrote it. The remedy is a new entry that supersedes it
+(§6 → "Re-summarizing entries under a newer prompt").
 
-- A **fresh** `loom enroll` writes `"prompt_version": "v3"`. `loom init` and a config
-  that omits the key still resolve to v2 — that default is frozen.
+- `loom init` and a config that omits the key resolve to v2 — that default is frozen.
 - An **enrolled** machine keeps what its config says. Move it with the same one-key edit
   as the v2 upgrade above:
 
@@ -1580,15 +1682,15 @@ The resulting key is `"summarizer": { ..., "prompt_version": "v3" }`. Rolling ba
 same edit with `"v2"`; entries already captured are never re-parsed, and the next entry's
 frontmatter says `prompt: "v3"`.
 
-### Moving a pilot machine to summarizer v4 (D15)
+### Moving an enrolled machine to summarizer v4 (D15)
 
 `prompts/summarizer_v4.md` is v3 with the entry written **in English** whatever the
 session's language — prose, rationale and evidence (a quote is translated and kept in
 quotation marks; file names, commits, identifiers and code stay as written). Everything
-else is v3's, byte for byte. Measured by `test/prompt_eval/` (`RESULTS.md`, v3 as the
-baseline), which since D15 also fails any output that is not English. On 2026-10-01 v4
-passed every case in every run; v3 failed every Spanish case — and 3 of its 15 runs on
-*English* cases, where it wrote the entry in Spanish anyway.
+else is v3's, byte for byte. `test/prompt_eval/` compares the two and fails any output that is
+not English; `RESULTS.md` there has the recorded run. The results depend on the model and on
+the CLI version, so run the evaluation again after you change one of them. v3 does not
+guarantee the language of an entry, also for an English session.
 
 - A **fresh** `loom enroll` writes `"prompt_version": "v4"`.
 - An **enrolled** machine moves with the same one-key edit:
@@ -1629,8 +1731,8 @@ you the verbose pass). To force one pass immediately:
   still runs. A `✗ scanner engine unusable … capture is PAUSED (D16)` means the next
   `loom process` will stop before touching any marker; see "Capture paused" below.
 - **Trigger scanner parity**: a row of its own, because "the scanner is fine" and "the
-  trigger is armed" were both true on the day the *triggered* scans were running with the
-  weaker engine (§2 "scanner parity", §7 finding 1). With gitleaks in `~/.loom/bin` it is a
+  trigger is armed" can both be true while the *triggered* pass cannot find the scanner (§2
+  "scanner parity", §7 finding 1). With gitleaks in `~/.loom/bin` it is a
   `✓` (the pass runs it by absolute path); with only a `PATH` gitleaks it compares what the
   installed trigger's environment can resolve with what your shell resolves, and a `⚠`
   means the unattended pass would find no gitleaks and pause capture — re-run
@@ -1703,17 +1805,17 @@ you the verbose pass). To force one pass immediately:
     its named failure paths. It is bounded the same way: after three attempts the marker
     moves to `failed/`. Inspect the sanitized `pipeline_error` and nearby log lines, fix
     the underlying condition, then clear the park as described below.
-  - **A torn transcript is no longer an operator problem.** A session killed mid-write
-    leaves its last JSONL line truncated — sometimes inside a multi-byte character. Since
-    P2.F1 the delta reader *classifies* such a line as torn instead of failing on it: an
+  - **A torn transcript needs no operator action.** A session killed mid-write
+    leaves its last JSONL line truncated — sometimes inside a multi-byte character. The
+    delta reader (P2.F1) *classifies* such a line as torn instead of failing on it: an
     interior tear is skipped and counted (`torn_lines_skipped` in `processor.log`), and a
     **trailing** tear ends the delta before it, so the pointer parks below EOF and the
     held lines are reported (`held_lines_at_eof`) but not consumed. When the session is
     resumed and the half-written line is finished, the next pass captures it and the entry
     chains onto the previous one. Nothing is stranded, nothing is retried forever, and no
-    human has to touch the file. (Proven end to end, for both a mid-line and a
-    mid-multi-byte tear, by `client/tests/e2e/test_phase3_e2e.py`.)
-  - **Manual recovery is now only for genuinely-corrupt transcripts — the schema-invalid
+    human has to touch the file. (`client/tests/e2e/test_phase3_e2e.py` covers a mid-line and
+    a mid-multi-byte tear.)
+  - **Manual recovery is only for genuinely-corrupt transcripts — the schema-invalid
     case.** That is a line which parses as JSON *and* decodes as UTF-8 but is not a valid
     Claude Code message: a `user`/`assistant` line with no `uuid` or no `message`. It still
     raises `AdapterError`, and since P2.F2 that is bounded exactly like a summarizer
@@ -1729,8 +1831,7 @@ you the verbose pass). To force one pass immediately:
     (If the marker is still pending rather than parked, the file to remove is
     `~/.loom/queue/<session_id>.json`.)
     Before assuming corruption, check *what* the recorded `adapter_error` says: a transient
-    I/O error currently parks a session the same way a corrupt one does — see §7 checklist
-    row 11 and the phase-4 item `p4-adapter-errno-split`.
+    I/O error parks a session the same way a corrupt one does — see §7 checklist row 11.
 - **Sessions that ran in an agent worktree never show up** (issue #4). Agent harnesses run
   each session in a git worktree they delete the moment the agent finishes — usually
   seconds after `SessionEnd`, always before the 15-minute pass. Project identity is
@@ -1738,7 +1839,7 @@ you the verbose pass). To force one pass immediately:
   Since issue #4 the SessionEnd hook captures the remote **while the worktree still
   exists** and writes it into the marker as `cwd_remote_url`; the processor uses it only
   when the live `cwd` no longer answers. The authority rule is
-  `contract/ATTRIBUTION.md` §2. Three lines in `~/.loom/log/processor.log` tell you which
+  `contract/ATTRIBUTION.md` §2. These lines in `~/.loom/log/processor.log` tell you which
   path a session took:
 
   | Line | Means | Action |
@@ -1767,9 +1868,9 @@ you the verbose pass). To force one pass immediately:
   change; run `make contract` before trusting that machine's captures. If it fails, fix
   `transcript_adapter`/flags, then update `contract/VERSION` and the fixtures.
 
-### Pilot metrics: `loom stats` and `loom feedback`
+### Usage metrics: `loom stats` and `loom feedback`
 
-What the pilot measures (issues #14/#15) is team totals, never a person:
+These commands report team totals, never a person:
 
 ```bash
 ~/.loom/venv/bin/loom stats --since 7d     # recalls by source, feedback by verdict, top items
@@ -1781,6 +1882,23 @@ with no ids (pre-D13 captures) cannot receive feedback. The agent files feedback
 `/loom-feedback` at the end of a task, after the person confirms each verdict. The same
 feedback twice is reported as `Already recorded` and stored once. The "most useful" list
 counts PEOPLE per item, not rows: one person filing the same item twice counts once.
+
+**What the read log records, and what it does not.** The server writes one `recall_events` row
+for each answered logbook read that declares its reader: `skill` (the agent, through `/loom`)
+or `cli` (a person at `loom log`). The scope of that log is narrow:
+
+- **Not recorded:** pages of the web UI, the reads of `loom curate`, a client that does not
+  declare a source, and a request that fails. If the write of a row fails, the server logs a
+  warning and still answers the read. So a count is a lower limit of the use, not an audit trail.
+- **Personal data:** a row has the user, the project, the source, the search words **in clear**,
+  the number of results and the time. No API answer and no UI page shows the words or the person.
+  Whoever can read the database, or a backup of it, can read them. The server's request log also
+  has the words, because they are part of the address (`docs/USER-GUIDE.md` → "What a search
+  sends").
+- **Scope of the totals:** `loom stats` counts only the projects that the caller can read. With an
+  access policy (D27), two people can get different totals.
+- **Retention:** the server does not delete these rows. `LOOM_AUTH_EVENTS_RETENTION_DAYS` (§4)
+  applies to `auth_events` only.
 
 ### Reading the logbook in a browser: `loom ui` (D14)
 
@@ -1813,19 +1931,26 @@ counted as a recall.
 ### Curating (manual, one machine)
 
 Curation links a newer decision to the older one it replaces or restates, so `loom log`
-stops presenting the old one as current. It stays **manual** for the pilot (owner decision
-E7 of 2026-09-23), until the owner has judged the quality of item links on real entries.
+stops presenting the old one as current. It is **manual** (decision E7): no trigger, hook or
+server job runs it. A model proposes the links and the command posts them **without asking you
+to confirm each one**, so read the result after each pass.
+
 Run it on **one machine only**, always the same one. The curation watermark lives in that
 machine's `~/.loom/curation_state.json`, so a second machine would curate from zero again,
-pay for the LLM calls a second time and could disagree. Run it about **once a week**:
+pay for the LLM calls a second time and could disagree. The lock is local to a machine too: it
+does not stop a second one. Choose a cadence that fits the volume of entries; once a week is a
+reasonable start:
 
 ```bash
-~/.loom/venv/bin/loom curate loom-pilot      # one batched LLM pass over the new entries
-~/.loom/venv/bin/loom log loom-pilot         # read the new "→ replaced by" notes
+~/.loom/venv/bin/loom curate example-project      # one batched LLM pass over the new entries
+~/.loom/venv/bin/loom log example-project         # read the new "→ replaced by" notes
 ~/.loom/venv/bin/loom unlink 7 --reason "the gRPC switch only covered streaming"
 ```
 
-- An itemized entry (captured with `v2`/`v3` since D13) is judged **item by item**: a link
+`example-project`, `7` and the reason are examples: use your project, and the link id that
+`loom log` or `loom curate` prints.
+
+- An itemized entry (captured with a labelled prompt, `v2` or later, since D13) is judged **item by item**: a link
   hides ONE item (`17.2 → replaced by 21.1 on <date> (link 7)`), never its siblings.
   `loom curate` prints every item link it created with its id.
 - A wrong link is taken back with `loom unlink <id> --reason "<one line>"`: the link stays
@@ -1840,6 +1965,18 @@ pay for the LLM calls a second time and could disagree. Run it about **once a we
   hide every item of an itemized entry, and an item cannot point at an entry.
 - A pass that fails is counted (`loom status` shows `attempts=N`); after 3 the project is
   parked until `loom curate --reset`.
+- **Limits of one pass.** It takes the 100 oldest entries above the watermark, and says how many
+  remain: run it again until none do. With 500 or more entries above the watermark it can stop
+  with `too_many_uncurated_entries`, because the listing cannot page below the newest 500. Then
+  `loom curate --from <entry_id>` moves the watermark forward: that entry and the older ones are
+  never judged as new ones.
+- **What it can miss.** A new entry is compared only with the candidates that a word search
+  finds. Two decisions about one subject with different words can stay unlinked, and both show
+  as current.
+- **Configuration options** (`curation` in `~/.loom/config.json`): `candidate_k` (default 8,
+  candidates per new entry), `timeout_s` (default 900) and `digest_threshold` (default 15). When
+  that many new current entries exist, the same command makes a second model call and stores a
+  digest of the project as an entry.
 
 ### Re-summarizing entries under a newer prompt
 
@@ -1869,69 +2006,63 @@ runs on the machine that captured them.
 
 ### What the periodic pass costs
 
-> **Superseded in part by phase 3 (P2.F4).** The baseline below is the pre-P2.F4 cost and is
-> kept because it is the measured starting point. What changed, and what did **not**, is
-> described in "After the stat-skip" at the end of this section. The re-measured figure lands
-> in §9 with the phase-3 gate.
+Read this before you blame the timer for disk activity. A pass must know if a transcript has
+grown, and the first answer is a full read that counts its lines. Later passes use the file's
+`stat` instead. Files that are still live (mtime more recent than `sweep.settle_s`) and files
+already queued are not read at all.
 
-Worth knowing before blaming the timer for disk activity. Every pass re-reads **in full**
-every transcript that is settled (mtime older than `sweep.settle_s`, default 30 min) and has
-no marker pending, because "has this file grown?" is answered by counting its lines. Files
-that are still live, and files already queued, are not read at all.
+The cost of a pass depends on the number and size of the transcripts under
+`sweep.transcripts_root`, on how many changed since the last pass, and on the cadence. It matters
+most on a spinning disk, an encrypted volume, a network home directory or a metered cloud disk.
+Measure it on your host with the counters below; do not use the figures of another machine.
 
-Measured on a synthetic tree the size of a real developer's history — 301 transcripts /
-225 MiB, matching the ~300-transcript / ~200 MiB trees seen in practice —
-a steady-state pass opens **301 files and reads all 225 MiB**, in ~60 ms of CPU with
-the page cache warm. At the 15-minute cadence that is ~96 passes and **~21 GiB of reads per
-day**, growing linearly with the transcript tree. It is cheap on a laptop SSD and invisible
-in `journalctl`; it is worth remembering on a spinning disk, an encrypted volume, a network
-home directory or a metered cloud disk. If it ever matters, the dials are
-`sweep.settle_s` (larger = same cost, later) and the timer cadence itself
-(`~/.config/systemd/user/loom-process.timer`) — the read is intrinsic to the current design
-and reducing it needs a new state field, not a config change.
+**Configuration options:** `sweep.settle_s` in `~/.loom/config.json` (default 1800 s; a larger
+value captures orphans later) and the cadence of the trigger itself
+(`~/.config/systemd/user/loom-process.timer` or the cron line; install.sh writes its own value
+again on the next run).
 
 #### After the stat-skip (P2.F4)
 
-That new state field now exists. Each `state.json` entry records the transcript's
-`(stat_dev, stat_ino, stat_mtime_ns, stat_size)` as of the read its pointer came from, and the
-sweep skips the line-count entirely while all of them still match — so a transcript that has
-not changed since it was last processed costs **one `stat` instead of a full read**.
+Two records let the sweep skip the full read. Both hold only while the device, inode, mtime and
+size of the file all match:
 
-**The saving is bounded to transcripts loom actually captures, and that is the honest claim.**
-The pair is written only when a session's pointer advances, which happens only when an entry is
-delivered. A transcript that never delivers — a project with no git remote, a project not
-registered with loom, a transcript that disappeared — never acquires a pair and is still read in
-full on the passes that reach it. On a machine whose `~/.claude/projects` is mostly unregistered
-projects, that residual is what the pass still costs. Closing it needs a sweep-owned
-read-coverage cache independent of the delivery pointer, which is **phase-4 work**
-(`p4-sweep-read-coverage-cache`); it also closes the related waste where those same
-never-delivering sessions re-consume enqueue slots every pass. Do not read "stat-skip" as
-"the sweep no longer reads anything".
+- **`state.json`**, for a transcript that was delivered: the `stat` of the read its pointer came
+  from.
+- **`~/.loom/coverage_cache.json`**, for any transcript that was read in full, delivered or not. It
+  has no transcript content and no effect on delivery. If you delete it, the next passes read
+  those files again, and nothing else changes.
 
-**Measured, not argued** (2026-08-10, the phase-3 gate): on a settled tree in which every
-transcript has been delivered, a pass opens **zero transcript files**; on a realistic tree of
-301 transcripts / 226 MiB where only one project of thirty is registered, a pass reads
-**7.5 MiB**. The residual does *not* grow with the size of the unregistered corpus, because
-`MAX_ENQUEUE_PER_PASS = 10` stops the scan after ten synthetic markers — so the same ten newest
-non-delivering transcripts are read every pass, forever, and the rest are not even looked at.
-Bounded, but never draining. Full figures and method in §9.
+So an unchanged transcript costs a `stat`, also when its project is not registered. Do not read
+this as "the sweep no longer reads anything": a new or changed transcript is read in full, and a
+read that fails is not recorded, so the next pass tries again.
 
-**How to tell whether it is working on this host.** Each pass logs a `stat_skips=N` count in the
-run log: `N` is how many transcripts were resolved by `stat` alone. Compare it with the pass's
-`scanned` count in `~/.loom/sweep_last_run.json` — the gap is what still costs a full read.
-`sweep_last_run.json` itself is unchanged (its four keys are a frozen phase-2 contract), and its
-`skipped` counter deliberately does **not** distinguish a one-syscall skip from a
-full-read-then-skip; that split is phase-4 work. Until then `stat_skips` is the signal to read.
+**How to tell whether it works on a host.** Each pass writes one `sweep_pass` line in
+`~/.loom/log/processor.log`, and the same counters in `~/.loom/sweep_last_run.json`:
+
+| Counter | Means |
+|---|---|
+| `scanned` | transcripts this pass looked at |
+| `enqueued` | sessions it queued; at most 10 per pass |
+| `skipped` | the rest of `scanned`, for any reason |
+| `stat_skips` | skipped by the `stat` in `state.json`, with no read |
+| `cache_hits` | skipped by the coverage cache, with no read |
+| `ineligible` | new content, but the project is not registered or not resolvable; it uses no queue slot |
+| `not_scanned` | transcripts left for later passes, because this one reached its limit of 10 |
+
+Only `stat_skips` and `cache_hits` establish that a transcript was skipped without
+a read. An `ineligible` transcript may have been read again. If reads persist on a
+settled tree, check whether file metadata stays stable across passes.
 
 ### Validating a build (phase 2)
 
-Three commands, in this order, from `<repo>`. All three run entirely against temp
-homes/DBs/ports and never touch this machine's pilot server, `~/.loom`, crontab or systemd.
+Three steps, in this order, from `<repo>`. All of them run against temp homes/DBs/ports and
+never touch the machine's own server, `~/.loom`, crontab or systemd. The gate of each phase is
+named in `test/phase_gates/phase_N_e2e_config.json`; the block shows two of them.
 
 ```bash
 # 1. Phase gate (the frozen end-to-end oracle; test/phase_gates/phase_N_e2e_config.json)
-.venv/bin/python -m pytest test/waves/f/test_goal_e8_e2e.py -q     # phase-3 gate (current)
-.venv/bin/python -m pytest test/waves/c/test_goal_e4_e2e.py -q     # phase-2 gate -> 3 passed
+.venv/bin/python -m pytest test/waves/f/test_goal_e8_e2e.py -q     # phase-3 gate
+.venv/bin/python -m pytest test/waves/c/test_goal_e4_e2e.py -q     # phase-2 gate
 
 # 2. Full regression suite (unit + integration + the repo's own phase-2/phase-3 e2e)
 .venv/bin/python -m pytest -q            # or: make test
@@ -1940,7 +2071,7 @@ homes/DBs/ports and never touch this machine's pilot server, `~/.loom`, crontab 
 LOOM_SKIP_LIVE=1 .venv/bin/python contract/verify.py               # -> 0 failures
 ```
 
-- The gate needs the **real `gitleaks`** (8.30.1 is what the pilot is validated against) and
+- The gate needs the **real `gitleaks`** (8.30.1, the pinned version) and
   `git`, `jq` and the `.venv`; without gitleaks the phase-2 e2e tests **skip** rather than
   fail, so read the skip count, not just the exit code. Since D16 the processor, doctor and
   redaction tests need it as well, and there its absence is a failure.
@@ -1954,24 +2085,30 @@ LOOM_SKIP_LIVE=1 .venv/bin/python contract/verify.py               # -> 0 failur
   steady-state pass proving zero transcript reads, trigger-context scanner parity under a
   minimal PATH, and `--uninstall-trigger` leaving no crontab while a foreign entry survives
   byte-exact.
-- **One known failure, on macOS only:**
-  `client/tests/integration/test_hook_install.py::test_hook_marks_transcript_and_kicks_processor`
-  — the hook detaches its kick with `setsid`, which does not exist on darwin (same root cause
-  as the platform note in §2). Pre-existing and expected there; on the WSL2 pilot host the
-  whole suite is green. Anything else red is a real regression.
+- **macOS:** the `regression_known_failures` of the phase-gate configs still allow one failure
+  on darwin,
+  `client/tests/integration/test_hook_install.py::test_hook_marks_transcript_and_kicks_processor`.
+  That entry is from before the hook had its `python3` launcher (§5). The test now accepts that
+  launcher, so on a Mac with a working `python3` investigate a failure instead of ignoring it.
+  Anything else red is a real regression.
 - **The automated tests deliberately shim `systemctl` and `crontab`**, so they prove the
-  installer's *logic*, never that this host's scheduler accepted it. The live systemd branch
+  installer's *logic*, never that a host's scheduler accepted it. The live systemd branch
   (AC-2.2c) is verified by hand, once per install or update, with the block in **§2**
-  ("Manual verification after installing/updating on the WSL2 host"). Do that before
+  ("Manual verification after installing/updating on a systemd host"). Do that before
   believing a build is deployed.
 
 ---
 
 ## 7. Pilot gate
 
-**Window:** starting at the deployment. Gate review at 2–3 weeks.
+Use this section to evaluate a trial of Loom with a team. The window, the thresholds and the
+decision rule are **options**: agree on them before the trial starts, and keep the dated records
+and the results in your private operations notes, not in this repository.
 
-Lightweight record-keeping: after **every** real review of the pilot project, the reviewer
+**Window:** starts when the team begins to capture real sessions. A review after 2–3 weeks is a
+reasonable default.
+
+Lightweight record-keeping: after **every** real review of the trial project, the reviewer
 notes down (in a shared md or a team channel):
 
 1. Did they consult `/loom` during the review?
@@ -1979,133 +2116,92 @@ notes down (in a shared md or a team channel):
 3. Any wrong, confabulated or noisy entry?
 4. Was anything missing that the author's session did contain?
 
-**Decision rule at closing time:**
+`loom stats` complements these records but does not replace them: it counts declared reads only
+(§6 → "Usage metrics").
 
-- **Continue to phase 2/3** if ≥50 % of the reviews consulted the logbook, the perceived
-  saving is net positive and there were **zero** trust incidents (a false entry taken as true).
+**Example decision rule at closing time:**
+
+- **Continue** if ≥50 % of the reviews consulted the logbook, the perceived saving is net
+  positive and there were **zero** trust incidents (a false entry taken as true).
 - **Iterate the prompt** (not the infrastructure) if the problem is noise/vagueness.
 - **Stop** if reviewers stop consulting it despite it being available.
 
 ### Gate-day checklist
 
-Tick these on the WSL2 pilot host before deciding anything; the first four are the
-machine's own evidence, the rest is the human signal the decision rule needs.
+Do these checks on each client host before you decide anything. Checks 1–7, 11 and 12 are the
+machine's own evidence; 8–10 are the human signal the decision rule needs.
 
 | # | Check | How | Pass looks like |
 |---|---|---|---|
-| 1 | Build is validated | §6 "Validating a build" — all three commands | gate 3 passed · suite green (macOS: the one `test_hook_install` failure) · contract 0 failures |
-| 2 | Live trigger armed | §2 manual WSL2 block (AC-2.2c) | `enabled` · `active` · NEXT ≤ 15 min · a manual `start` exits 0 |
-| 3 | Environment healthy | `~/.loom/venv/bin/loom doctor` | exit 0; the three phase-2 rows present, none a ✗ |
+| 1 | Build is validated | §6 "Validating a build" — every step | gates and suite green, with the skips read and explained · contract 0 failures |
+| 2 | Live trigger armed | systemd host: §2 manual verification block (AC-2.2c). Cron host: `crontab -l` and `loom doctor` | systemd: `enabled` · `active` · NEXT ≤ 15 min · a manual `start` exits 0. Cron: the `# loom-process` block is present |
+| 3 | Environment healthy | `~/.loom/venv/bin/loom doctor` | exit 0; the trigger, sweep-age and scanner rows present, none a ✗ |
 | 4 | Nothing stuck | `~/.loom/venv/bin/loom status` | `failed/` 0 · quarantine reviewed and empty · no marker older than a day, in particular no `[adapter_error]` (§6) |
 | 5 | Capture is actually unattended | on the cron branch (§2): the `sweep_pass` timestamps in `~/.loom/log/processor.log`; on a timer host: `journalctl --user -u loom-process --since '-7 days'` | passes firing every 15 min; entries appearing without anyone running `loom process`. Two interleaved cadences mean two triggers are armed — see §2 |
-| 6 | Orphan capture proven in the wild | at least one entry whose session was killed / WSL-shut-down rather than closed cleanly | present — this is the phase-2 feature; if there is none, the sweep is unproven on real data |
-| 7 | Secret scanning proven in the wild | `~/.loom/quarantine/` history, or the scanner row in `loom doctor` | either a real quarantine that was reviewed, or an explicit note that nothing triggered (do **not** read a green doctor as proof — §6) |
-| 8 | Reviewer records collected | the shared md / channel notes, questions 1–4 above | one entry per real review of the pilot project |
+| 6 | Orphan capture proven on real data | at least one entry whose session was killed / WSL-shut-down rather than closed cleanly | present; if there is none, the sweep is unproven on this host |
+| 7 | Secret scanning proven on real data | `~/.loom/quarantine/` history, or the scanner row in `loom doctor` | either a real quarantine that was reviewed, or an explicit note that nothing triggered (do **not** read a green doctor as proof — §6) |
+| 8 | Reviewer records collected | the shared md / channel notes, questions 1–4 above | one entry per real review of the trial project |
 | 9 | Trust incidents | count of "a false entry taken as true" | **zero** — this one is a veto, not a percentage |
 | 10 | Decision recorded | the decision rule above, written down with its evidence | continue / iterate the prompt / stop |
-| 11 | Transient-I/O parking reviewed | after **several days** of real pilot use: `ls ~/.loom/failed/` and read each parked marker's `adapter_error` | either empty, or every parked session has a *genuinely* corrupt transcript — **not** a transient I/O error (see below) |
-| 12 | Trigger-context scanner parity | `loom doctor`'s trigger-parity row, then confirm it by hand: read the trigger's own environment (the `PATH=` line in `crontab -l` on a cron host, or `systemctl --user show -p Environment loom-process.service` on a timer host) and check that value resolves the scanner — `PATH=<that value> command -v gitleaks` | the row is `✓`, and the trigger's PATH resolves the **same gitleaks** (8.30.1, pin matched) that an interactive `command -v gitleaks` does. Since D16, with `~/.loom/bin/gitleaks` installed (the default) the row is `✓` by construction and the hand check is `~/.loom/bin/gitleaks version` → `8.30.1`. A `⚠`, or a `command -v` that finds nothing when there is no `~/.loom/bin/gitleaks`, means the unattended pass would pause capture (before D16: scan with the weaker regex engine) |
+| 11 | Transient-I/O parking reviewed | after **several days** of real use: `ls ~/.loom/failed/` and read each parked marker's `adapter_error` | either empty, or every parked session has a *genuinely* corrupt transcript — **not** a transient I/O error (see below) |
+| 12 | Trigger-context scanner parity | `loom doctor`'s trigger-parity row, then confirm it by hand: read the trigger's own environment (the `PATH=` line in `crontab -l` on a cron host, or `systemctl --user show -p Environment loom-process.service` on a timer host) and check that value resolves the scanner — `PATH=<that value> command -v gitleaks` | the row is `✓`, and the trigger's PATH resolves the **same gitleaks** (8.30.1, pin matched) that an interactive `command -v gitleaks` does. Since D16, with `~/.loom/bin/gitleaks` installed (the default) the row is `✓` by construction and the hand check is `~/.loom/bin/gitleaks version` → `8.30.1`. A `⚠`, or a `command -v` that finds nothing when there is no `~/.loom/bin/gitleaks`, means the unattended pass would pause capture |
 
-Checks 1–4 take about five minutes and are also the right thing to run after **any**
-`install.sh --update`, independently of the gate. Check 11 is different: it needs days of
-elapsed pilot time, so start the clock early and read it near the gate. Check 12 takes
-seconds and belongs with 1–4.
+Checks 1–4 and 12 are also the right thing to run after **any** `install.sh --update`,
+independently of the gate. Check 11 is different: it needs days of elapsed use, so start early and
+read it near the gate.
 
-**Why check 12 exists.** The macOS rehearsal (finding 1 below) found the failure this catches:
-a scheduler's own minimal `PATH` could not see a brew-installed `gitleaks`, so
-`scanner.engine=auto` silently downgraded the **triggered** scans to regex while an
-interactive `loom doctor` happily reported `✓ gitleaks 8.30.1 (pin matched)`. Nothing in
-either view was wrong; they were just answering about different environments. P2.F5 fixes it
-by making `install.sh` carry a `PATH` into the trigger (a `PATH=` line in the crontab
-block, `Environment=PATH=` in the systemd unit) — since 2026-10-19 a minimal one built from
-the directories the needed tools resolve from, because macOS cron drops an over-long
-`PATH=` line (§2) — and the property is asserted end to
-end in `client/tests/e2e/test_phase3_e2e.py` — the command line the installer wrote, executed
-under a minimal gitleaks-free PATH, must still quarantine a planted high-entropy secret with a
-**gitleaks** rule id in the quarantine record's findings. This row is the same property
-checked on the real host, because a test can only prove the installer's logic, never that this
-machine's scheduler kept the environment it was handed. Doctor's row is a configuration check
-(see the box in §6): the `command -v` confirmation is what makes it evidence. D16 removed the
-failure mode at its root — gitleaks now lives in `~/.loom/bin` and is run by absolute path,
-and a pass with no gitleaks pauses instead of downgrading — so the same e2e test now proves
-the control leg PAUSES (nothing published, the session left for the next healthy pass).
+**Why check 12 exists.** A scheduler has its own minimal `PATH`. A gitleaks that your shell finds
+can be invisible to the scheduled pass, and then an interactive `loom doctor` and that pass
+answer about different environments (finding 1 below). install.sh carries a minimal `PATH` into the
+trigger (a `PATH=` line in the crontab block, `Environment=PATH=` in the systemd unit; §2), and
+since D16 it installs gitleaks in `~/.loom/bin`, which loom runs by absolute path. A pass with no
+gitleaks pauses; it does not change to a weaker engine. `client/tests/e2e/test_phase3_e2e.py`
+asserts this end to end, but a test can only prove the installer's logic, never that a machine's
+scheduler kept the environment it was handed. Doctor's row is a configuration check (see the box
+in §6): the hand check is what makes it evidence.
 
-**Why check 11 exists (phase-3 wave-d review, deferred to phase 4).** Adapter-class failures
-are bounded — three attempts, then the session is parked in `~/.loom/failed/` and skipped by
-the sweep until a human clears it. That bound currently treats **`OSError` the same as a
-corrupt transcript**. Three unlucky transient errors on the same session therefore park a
-perfectly healthy transcript permanently — silent capture loss with a diagnostic that names
-an I/O error rather than corruption.
+**Why check 11 exists.** Adapter-class failures are bounded — three attempts, then the session is
+parked in `~/.loom/failed/` and skipped by the sweep until a human clears it. That bound treats
+**`OSError` the same as a corrupt transcript**. Three transient errors on the same session
+therefore park a healthy transcript: capture stops for that session, with a diagnostic that names
+an I/O error (`transcript unreadable: … errno=N`) rather than corruption.
 
-*How likely is that here?* **Unverified, and worth measuring rather than assuming.** On the
-default `sweep.transcripts_root` (`~/.claude/projects`, or the `projects` directory of
-`claude_config_dir`) under WSL2 the transcripts live on the
-VM's own ext4, where transient `EIO`/`ESTALE` are unlikely. The exposure appears only if
-`transcripts_root` is pointed at a Windows drive (`/mnt/c/…`, 9p) or any network mount, where
-transient I/O errors are realistic. Check which applies on this host before weighting the
-result. This was left unfixed on purpose:
-the frozen `p3-adapter-failure-bounding` seam prescribes exactly this behaviour and a green
-goal assertion pins it, so the repair is a **phase-4** seam amendment (split the handling by
-errno class — `EIO`/`ESTALE` → keep the marker *without* counting an attempt, as network
-errors already do; `ENOENT`/`EACCES` → stay bounded). What the pilot must supply is the
-evidence: if parked sessions show transient I/O errors, that amendment is worth doing; if
-`failed/` stays empty over days of 9p use, it is theoretical. To clear a false park, delete
+*How likely is that?* It depends on the file system, so check which one holds
+`sweep.transcripts_root` (default `~/.claude/projects`, or the `projects` directory of
+`claude_config_dir`). On a local disk, the WSL2 VM's own ext4 included, transient `EIO`/`ESTALE`
+are unlikely. On a Windows drive under WSL2 (`/mnt/c/…`, 9p) or any network mount they are
+realistic. A split by errno class is not implemented. If your parked sessions show transient I/O
+errors, report it: that is the evidence such a change needs. To clear a false park, delete
 `~/.loom/failed/<session-id>.json` — the next sweep re-enqueues the session.
 
 ### Deployment rehearsal findings
 
-The cron branch was rehearsed on a real macOS build host against the real host boundary
-(real user crontab, real cron daemon, real gitleaks 8.30.1, real uvicorn server, real
-`install.sh`) with HOME/`LOOM_HOME`/data sandboxed, and re-rehearsed after phase 3; the
-dated records are kept in the pilot's private operations notes. Two findings from the
-first rehearsal, recorded as follow-ups:
+Rehearse the installation on each type of host you support, against its real scheduler: the tests
+shim `systemctl` and `crontab`. Keep the dated records in your private operations notes. These are
+the known behaviours to look for:
 
-1. **Cron's minimal `PATH` silently downgrades the scanner on darwin/homebrew.** Under
-   `PATH=/usr/bin:/bin` (cron's default), `scanner.engine=auto` cannot find
-   `/opt/homebrew/bin/gitleaks` and falls back to regex — while an interactive `loom doctor`
-   reports `✓ gitleaks 8.30.1 (pin matched)`. Timer-fired scans then run with the weaker
-   engine and nothing surfaces it. On the WSL2 pilot this is unlikely to bite (apt installs
-   to `/usr/bin`, present in systemd's user-manager PATH), but on any cron host check where
-   gitleaks lives, and either add a `PATH=` assignment to the crontab block by hand or set
-   `scanner.engine` to `gitleaks` explicitly (fail-closed: a missing binary then quarantines
-   instead of downgrading). *Superseded by D16 (2026-10-15):* install.sh installs gitleaks
-   into `~/.loom/bin`, `auto` means `gitleaks`, and a missing binary pauses capture.
-2. **`--uninstall-trigger` leaves an installed-but-empty crontab** when our block was the
-   only content (original state was "no crontab at all"). Harmless — zero jobs — but not a
-   byte-exact restore; `crontab -r` afterwards removes the residue if you care.
+1. **Cron's minimal `PATH` can hide the scanner.** Under `PATH=/usr/bin:/bin` (cron's default) a
+   Homebrew or per-user gitleaks is not found, while an interactive `loom doctor` reports
+   `✓ gitleaks 8.30.1 (pin matched)`. The product handles it: see check 12 above. With
+   `LOOM_SKIP_GITLEAKS=1` and gitleaks only on your `PATH`, do that check by hand.
+2. **An installed-but-empty crontab.** `--uninstall-trigger` removes the crontab when loom's block
+   was its only content (§8). A manual removal can leave an empty one; `crontab -r` removes it.
+   Other entries, a `PATH=` line of your own included, must survive install and uninstall
+   byte-exact: compare `crontab -l` before and after.
+3. **Check the installer output on a re-run.** With `uv`, `install.sh --yes` reuses a
+   working interpreter and reinstalls the package. Without `uv`, the fallback invokes
+   `python3 -m venv` again. Use `install.sh --yes --update` for updates (§5).
+4. **cron does not fire while a laptop sleeps.** No data is lost — the next pass after wake sweeps
+   everything — but on such hosts "passes every 15 min" means *while awake*.
+5. **`crontab(1)` writes on macOS can be intermittently very slow** (up to several minutes per
+   invocation), and they can hang inside a sandbox. `install.sh` is correct but can look stuck at
+   step 5 or during `--uninstall-trigger` — give it minutes before assuming failure.
 
-> Both findings above were fixed in phase 3 (P2.F5 trigger parity, P2.F6 clean uninstall)
-> and **re-verified against the real host in the phase-3 re-rehearsal**: foreign crontab
-> entries (a foreign `PATH=` line included) survive install and uninstall byte-exact, a
-> real cron fire quarantines a planted secret with a **gitleaks** rule id (checklist item
-> 12 on a real scheduler), and a loom-only crontab is removed entirely.
-
-Findings from the re-rehearsal (operational, no product change required):
-
-3. **A bare re-run of `install.sh --yes` over an existing install fails at step 2**: current
-   `uv venv` refuses to overwrite an existing venv (`error: Failed to create virtual
-   environment … Use the --clear flag`), exit 2 before the trigger step. The documented
-   re-run path — `install.sh --yes --update` — handles it explicitly ("keeping the existing
-   venv") and is unaffected. The E7 goal could not see this: tests run under
-   `LOOM_SKIP_VENV=1`. Fix candidate for phase 4 (pass `--clear`/`UV_VENV_CLEAR=1`, or
-   detect-and-skip); until then: **re-runs go through `--update`**.
-4. **cron does not fire while a laptop sleeps.** The rehearsal's first `*/15` windows fell
-   in a lid-closed gap and simply did not run; on wake, vixie-cron ran the pending job once,
-   minutes after wake. No data is lost — the next pass
-   sweeps everything — but on laptop hosts "passes every 15 min" means *while awake*. The
-   WSL2 pilot host is a VM and does not have this failure mode in normal operation.
-5. **`crontab(1)` writes on macOS can be intermittently very slow** (30 s to several
-   minutes per invocation, apparently syspolicy assessment; they also hang under a seatbelt
-   sandbox). `install.sh` is correct but can look stuck at step 5 or during
-   `--uninstall-trigger` — give it minutes before assuming failure.
-
-**WSL2 host — systemd branch: verify on the real host.** The systemd leg has only been verified
-through PATH-shimmed recorders and unit structural checks. Before the gate, run on the real
-host: install gitleaks 8.30.1 → `git pull` + `install.sh --yes --update` → the §2 manual
-block (AC-2.2c): timer `enabled`/`active` on the real (degraded) user manager, one full
-15-min cycle observed via `journalctl --user -u loom-process`, doctor fully green with the
-real `claude` summarizer. That run is checklist item 2 above and is the one piece no test
-or rehearsal on macOS can substitute.
+**systemd hosts, WSL2 included: verify on the real host.** Before the gate, run
+`install.sh --yes --update`, then the §2 manual verification block (AC-2.2c): timer
+`enabled`/`active` on the real user manager, one full 15-min cycle observed via
+`journalctl --user -u loom-process`, doctor green with the real `claude` summarizer. That run is
+checklist item 2 above. No test, and no rehearsal on another platform, can substitute it.
 
 ---
 
@@ -2135,7 +2231,7 @@ What it does with the crontab, in the three cases that actually occur:
 
 The first row is the point: installing the filtered (empty) content back would leave an
 empty-but-registered crontab that `crontab -l` still reports and that some cron
-implementations start mailing about — the residue the macOS rehearsal found (§7, finding 2).
+implementations start mailing about (§7, finding 2).
 A backup is taken **before** the removal too: `crontab -r` has no undo, so
 `~/.loom/backup/crontab.<epoch>` is the only copy of what was there. Copy it out before
 `rm -rf ~/.loom`.
@@ -2171,94 +2267,47 @@ crontab -l > ~/crontab.bak && \
 
 ---
 
-## 9. TODO — phases 2 and 3 (out of the pilot's scope)
+## 9. TODO and known limits
 
-**Phase 2 (robustness) — delivered, validated per §6:**
-- ~~Orphan sweep (sessions not closed cleanly: crash/kill/WSL shutdown)~~ — **done**: the
-  sweep runs inside `loom process`, under the lock the processor already holds, and enqueues
-  a synthetic marker (`origin: sweep`) for any settled transcript with unconsumed content.
-  Bounded to 10 new markers per pass so the first pass after an upgrade cannot turn into an
-  hours-long backfill.
-- ~~Full secret scanning (integrate gitleaks; today it is a homegrown set of regexes)~~ —
-  **done**: `scanner.engine` (`auto`/`gitleaks`/`regex`), pinned to gitleaks 8.30.1 for the
-  pilot, fail-closed (a scanner that cannot produce a verdict quarantines), with the same
-  engine selection on `push-quarantine`'s rescan. `loom doctor` reports the engine in force.
-  **Tightened by D16 (2026-10-15):** gitleaks is mandatory — install.sh installs a
-  checksum-verified 8.30.1 into `~/.loom/bin`, `auto` is a legacy alias of `gitleaks`,
-  `regex` is refused, capture pauses without gitleaks, and the extract is redacted before
-  the summarizer reads it (§6).
-- ~~Packaging the installer and a systemd timer/cron for the processor~~ — **done**:
-  `install.sh` installs `loom-process.timer` (or the cron fallback) and gained `--update`;
-  see §2. The kick is no longer the only path to a processed marker.
+**Behaviour of the unattended pass, and its limits** (procedures in §6):
 
-**Known phase-2 limitations, accepted at the phase-2 gate — both closed in phase 3**
-(kept here because they are what the phase-2 record said, and what changed is the point):
+- **Orphan sweep** (sessions not closed cleanly: crash/kill/WSL shutdown). It runs inside
+  `loom process`, under the lock the processor already holds, and enqueues a synthetic marker
+  (`origin: sweep`) for any settled transcript with unconsumed content. It adds at most 10
+  markers per pass, so a large backlog drains over several passes, newest first.
+- **Secret scanning.** gitleaks is mandatory and pinned (D16). `scanner.engine` accepts
+  `gitleaks`, and `auto` as a legacy alias; `regex` is refused. Without gitleaks capture pauses,
+  and the extract is redacted before the summarizer reads it. A scanner finds only what its rules
+  know: do not treat a clean scan as proof that a text has no secret.
+- **Torn transcripts.** An interior tear is skipped and counted. A trailing tear holds the pointer
+  until the session resumes and finishes the line; if it never resumes, those last lines are not
+  captured. Schema-invalid lines are bounded: three attempts, then `~/.loom/failed/` (§6, "Stuck
+  marker").
+- **Transient I/O errors** count as attempts, like a corrupt transcript (§7, check 11).
+- **Sessions in a deleted worktree that ended without `SessionEnd`** cannot be attributed (§6,
+  `sweep_unresolvable_cwd`).
+- **Read cost of the steady-state sweep (post-fix, P2.F4 and the coverage cache).** On a settled
+  tree where every transcript was already read, a pass opens **zero transcript files**: it answers
+  from `stat`. The exceptions are new or changed transcripts, and reads that failed. A transcript
+  of a project that is not registered is read once, not on each pass, and it uses no enqueue slot.
+  §6 → "After the stat-skip" says how to check this on a host.
 
-- ~~**Torn transcripts never drain.**~~ — **closed (P2.F1 + P2.F2).** The delta reader now
-  classifies a torn line instead of failing on it: interior tears are skipped and counted,
-  a trailing tear holds the pointer below EOF until the session resumes and finishes the
-  line. Schema-invalid lines still raise, and are now *bounded* (three attempts, then
-  parked in `~/.loom/failed/`) rather than retried forever. The phase-2 record's caveat —
-  "crashed-session recovery is proven for cleanly truncated transcripts, not for ones torn
-  mid-line" — is **retired**: `client/tests/e2e/test_phase3_e2e.py` drives a real repo
-  session torn mid-line, and one torn inside a multi-byte character, through the sweep, the
-  real summarizer seam and the real API, and asserts that both content halves land as
-  chained entries after the resume. Operator handling in §6 ("Stuck marker") now covers
-  only the schema-invalid case.
+**Limits of curation and of the read log** are in §6: "Curating" and "Usage metrics".
 
-- ~~**The steady-state sweep re-reads every settled transcript.**~~ — **closed for the
-  captured set (P2.F4), and re-measured post-fix on 2026-08-10.** Each `state.json` entry
-  records the transcript's `(dev, ino, mtime_ns, size)` as of the read its pointer came
-  from, and the sweep resolves an unchanged transcript with a single `stat`.
+**Not done:**
 
-  **Method.** Same shape as the §6 baseline (301 transcripts / 226 MiB), but deliberately
-  realistic in the way the wave-e review demanded — **one registered project (60
-  transcripts, 45 MiB) and 29 unregistered ones (241 transcripts, 181 MiB)**. Bytes were
-  counted by wrapping the file reads for the measurement, over five consecutive `loom
-  process` passes; the figure was identical on every pass.
-
-  | Tree | Measured cost of one pass |
-  |---|---|
-  | before P2.F4 (the §6 baseline) | 301 transcripts opened, **226 MiB** read → ~21 GiB/day |
-  | captured set only (every transcript delivered, tree settled) | **zero transcript files opened, 0 bytes read** |
-  | the realistic tree above (mostly unregistered) | 10 transcripts, 20 opens, **7.5 MiB** read → ~0.7 GiB/day |
-
-  So the honest claim is: **bounded cost for the captured set; residual 7.5 MiB/pass for
-  non-deliverable transcripts (phase 4)** — *not* "zero total". The residual exists because
-  the stat pair is written only by the delivery pointer, so a transcript that never delivers
-  (no git remote, project not registered, transcript gone) never acquires one. It is
-  **bounded but never draining**: `MAX_ENQUEUE_PER_PASS = 10` stops the scan after ten
-  synthetic markers, so the same ten newest non-delivering transcripts are re-read every
-  pass (twice each — the line count, then the `cwd` probe) while the remaining 231 are never
-  reached at all, and those ten permanently consume every enqueue slot. On a machine with
-  larger transcripts the same ten reads cost proportionally more, which is why this is a
-  *per-transcript*, not a per-tree, residual.
-
-  Closing it needs a sweep-owned read-coverage cache, keyed by transcript path and
-  invalidated by the stat tuple, carrying no delivery semantics — registered as the phase-4
-  item **`p4-sweep-read-coverage-cache`**, which closes both halves (the residual reads and
-  the enqueue-slot starvation) at once. Until then, read §6 "After the stat-skip" for how to
-  tell on a given host how much of a pass is skip and how much is still read
-  (`stat_skips=N` in the run log versus `scanned` in `sweep_last_run.json`).
-
-**Phase 3 (full team):**
-- **TLS / exposing the server — decided, done (issue #2).** Get the
-  server off `127.0.0.1`. The two options this entry used to name — an internal VM with
-  Caddy behind an internal certificate, or `tailscale serve` inside the team's VPN — are
-  **superseded**: both assumed infrastructure the pilot does not have. The
-  decision is **Fly.io**, one Machine in `cdg` with platform TLS on `*.fly.dev` and
-  SQLite on a persistent volume (`DESIGN.md` §6.2). The packaging has landed and is
-  proven locally (§2 → "Running the server as a container"). The deployment is **live and
-  authoritative since the cutover (#17)**: every pilot client reaches it over
-  HTTPS from any machine, and `127.0.0.1` is no longer served.
-- **Minimal web UI:** the read-only part (login, projects, browsable logbook, item state,
-  curation signals) shipped with D14 (2026-09-29, §6 "Reading the logbook in a browser").
-  Still to do: registration/merge and token management from the UI.
+- **Web UI:** registration and merge of projects. The UI already has sign-in, browsing, the
+  person's machines and, for admins, the users (§6, "Reading the logbook in a browser").
 - **Path-based fallback** (`project_paths`) for repos with no git remote + merging paths into a
-  logical project from the UI (today `loom register` without a remote exits with instructions and exit 1).
-- **OKF export:** a `GET /api/projects/{id}/okf` endpoint that emits the project's bundle
-  (entries have been self-contained OKF concepts since 2026-07-28, D7/§5.1
-  of DESIGN.md) + Google's static HTML viewer as a read-only frontend
-  with no backend. Our own UI covers what OKF does not: login, registration, merge, tokens.
-- Onboard the team; periodic curation digest using the OKF model: mark
-  `status: superseded` and link each decision to the one that supersedes it.
+  logical project from the UI (today `loom register` without a remote exits with instructions and
+  exit 1).
+- **OKF export:** a `GET /api/projects/{id}/okf` endpoint that emits the project's bundle (entries
+  are self-contained OKF concepts, D7/§5.1 of DESIGN.md) + Google's static HTML viewer as a
+  read-only frontend with no backend. Our own UI covers what OKF does not: login, registration,
+  merge, tokens.
+- **Scheduled curation:** `loom curate` links decisions and builds the digest, but only when a
+  person runs it (§6, "Curating").
+
+**Exposure.** The server has no TLS of its own. Bind it to `127.0.0.1`, or put it behind a
+topology that terminates TLS: Fly.io (§2), Docker Compose with Caddy or Kubernetes
+(`docs/SERVER-GUIDE.md`).
