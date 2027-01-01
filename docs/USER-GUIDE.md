@@ -147,10 +147,11 @@ Every row should be `✓`. A `⚠` is informational — an unpinned scanner vers
 Code version that has drifted from `contract/VERSION`. A `✗` is a real fault and the exit
 code is non-zero.
 
-The `account` row names you and your role (`member` or `admin`). It turns `⚠` when, in
-the last 7 days, someone else changed your account or your machines — an admin changed
-your role or revoked a machine, or the operator ran `admin.py`. `loom status` lists what
-happened (below). An older server without this information shows no `account` row.
+The `account` row names you and your role (`member` or `admin`). A `⚠` indicates a
+recorded change by someone else in the last 7 days, such as a role change or a
+device revocation through the web UI. Of the operator's `admin.py` commands, only
+`promote` and `demote` write account events. Run `loom status` to see recent events.
+An older server without this information shows no `account` row.
 
 A `⚠` row about `CLAUDE_CONFIG_DIR` means the shell you ran `loom doctor` from sets it to
 another directory than the one this install serves, so the sessions of the Claude Code
@@ -164,7 +165,7 @@ token), doctor uses the list this machine cached last, and the row says so. The 
 missing although a project keeps extracts in two cases only: `config.json` cannot be read,
 or the server gives no list and the cached one is absent or older than the change.
 [What actually leaves your machine](#what-actually-leaves-your-machine) says what is kept
-and how a team admin turns it off.
+and how the server operator can turn it off.
 
 ---
 
@@ -310,9 +311,11 @@ keeps its first and last 250 000. The server stores it next to the entry, compre
 **never searches it**: it is there so the entry can be re-read against what was said.
 Anything the conversation itself contains travels with it, file paths and command output
 included. It is sent only for projects whose listing says `store_extracts: true`, which is
-the default; a team admin turns it off per project (`python -m server.admin extracts
---remote <repo> off`, `--purge` to delete what is stored; copies already in the server's
-backups age out with them). Your client reads a cached listing, refreshed hourly, so for
+the default. The operator can turn it off from the server console with
+`python -m server.admin extracts --remote <repo> off`. Adding `--purge` also deletes
+stored extracts for the project. Backup copies age out according to their retention
+policy. The web admin role alone does not grant console access.
+Your client reads a cached listing, refreshed hourly, so for
 up to an hour after a switch-off it may still send one; the server drops it. `loom enable`
 and `loom register` say so when they enable a project that keeps extracts. `loom doctor`
 (last row, so also the end of `install.sh --update`) shows a `⚠` row naming every project you
@@ -325,7 +328,8 @@ just switched off.
 **The words of a search.** `loom log --grep "<words>"`, which is also what the `/loom` skill
 runs, sends the words to the server as you typed them. They are not scanned for secrets, and
 they are sent from any repo whose project is registered, also when you have not enabled it
-on this machine. The server keeps them in clear, in two places:
+on this machine. Use only terms that are safe to store. The server can keep search
+terms in two places even with session extracts disabled.
 
 - Its database (`recall_events`): one row per `loom log` that gets an answer, with your user, the project,
   whether the agent or you asked, the words, the number of results and the time. It is there
@@ -334,8 +338,9 @@ on this machine. The server keeps them in clear, in two places:
 - Its request log: the words are part of the address of the request, which the server
   process writes to its output by default.
 
-A search in the web UI sends its words too, also as you typed them. The server keeps them in
-its request log only: the database gets no row.
+Web searches also send the words in the request address and can appear in request
+logs. They do not create a `recall_events` row. Ask the operator how long the server,
+proxy and database backups retain this information.
 
 <a id="what-feedback-sends"></a>
 **The note of `loom feedback`.** The command sends the item, the verdict and your note as you
@@ -510,7 +515,7 @@ session*) also signs you out.
 > printed link into your Windows browser within two minutes. To have it open by itself,
 > `sudo apt install wslu` and add `export BROWSER=wslview` to your shell profile.
 
-`loom ui` exists in clients from 2026-09-29 on: a `git pull` in your checkout is enough
+If your client lacks `loom ui`, update with `git pull` in your checkout
 (the install is editable), or `bash client/install.sh --yes --update`. If it answers that
 the server does not serve the web UI yet, the server predates it — tell the operator.
 
@@ -571,8 +576,7 @@ directory's git remote when you omit it.
    superseded decisions to the ones replacing them. Its watermark lives in that machine's
    `~/.loom/curation_state.json` and the server keeps no copy, so a second machine
    re-curates from zero, pays for the LLM calls again, and can create links no single pass
-   would have produced. RUNBOOK §0 names the machine. (Issue #57 proposes closing this
-   properly; until then the rule is the guard.)
+   would have produced. Ask the operator which machine runs curation before you start.
 2. **Never paste, commit or forward your token.** It lives in `~/.loom/config.json` at mode
    600. Invitation links and enrolment codes are safe to send over a team channel (single
    use, short-lived); tokens never are.

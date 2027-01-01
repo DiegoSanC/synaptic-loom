@@ -1,39 +1,38 @@
 # Synaptic Loom — standing up a server
 
-For whoever deploys a **new** instance: a second team, a fresh pilot, or whoever inherits
-this project. Operating the instance that already exists is `docs/RUNBOOK.md`; installing
-a client is `docs/USER-GUIDE.md`; local development quickstart is `server/README.md`.
+For whoever deploys a **new** instance. Operating a server that already runs is
+`docs/RUNBOOK.md`; installing a client is `docs/USER-GUIDE.md`; local development quickstart
+is `server/README.md`.
 
 **Start with the database.** A new deployment uses PostgreSQL unless you choose SQLite, and
 `docs/DATABASE.md` is the whole procedure for PostgreSQL. **Parts 1, 2 and 3 of this guide
 deploy on SQLite**, each with its own backups.
 
-This guide is not the RUNBOOK. The RUNBOOK is a record of one deployment, with its app name
-and region interleaved with the steps that produced them. Nothing here is an id from that
-deployment.
+Names, addresses and identifiers in this guide are placeholders or examples: `<your-app-name>`,
+`loom.example.com`, `dev@example.com`, and the times and counts in sample output. Put your own
+values in their place.
 
 ## Verification status
 
-Every command below was **executed on 2026-09-29** against a throwaway Fly app
-(`loom-scratch-2609`) created for this purpose and destroyed afterwards, and against a
-locally built image. The sections that were not executed are marked in place and listed
-again at the end. Where a step produced a surprise, the surprise is written down rather
-than smoothed over — that is most of this document's value.
+The repository's tests run part of this guide. You check the rest on your own server: the steps
+print the output to expect, and the known surprises are written where they occur.
 
-Part 2 (Docker Compose + Caddy) was **executed on 2026-10-16** by goal wave `r`, against the
-real `deploy/compose` files on a local Docker host, with Caddy's internal CA standing in
-for the public one. On **2026-10-17** it was also followed verbatim on a throwaway cloud VPS
-with a public DNS name and a public-CA certificate, driven from a second VPS as an
-independent client — before D18, so without the `backup` service; certificate renewal and
-IPv6 were not covered (listed at the end). Its backups and restore (Part 2 §8) were
-**executed on 2026-10-17** by goal wave `s`, against the same files on one Docker host; on a
-real host they were not — neither the `backup` service, nor the SSH leg of the off-host
-pull, nor the drill on a second machine (listed at the end).
+| Part | What a test runs | Goal wave |
+|---|---|---|
+| 1, Fly.io | The image, on a local Docker host, and the values in `fly.toml`. **No test creates a Fly resource.** | `m` |
+| 2, Docker Compose + Caddy | The real `deploy/compose` files on a local Docker host, with Caddy's internal CA in place of the public one. | `r` |
+| 2 §8, backups and restore | The same files, on one Docker host. | `s` |
+| 3, Kubernetes | The real `deploy/kubernetes` files on a throwaway k3s cluster with its own ingress controller, network policies and local storage: one node, and a second one for the restores. | `u` |
 
-Part 3 (Kubernetes) was **executed on 2026-12-22** by goal wave `u`, against the real
-`deploy/kubernetes` files on a throwaway k3s cluster with its own ingress controller, network
-policies and local storage: one node, and a second one for the restores. It was not executed
-on a hosted cluster, nor with network disks (listed at the end).
+To repeat a run from a clone, with Docker and the environment that `AGENTS.md` describes:
+
+```bash
+LOOM_GATE=1 .venv/bin/python -m pytest test/waves/r -q     # or m, s, u
+```
+
+With `LOOM_GATE=1` a missing tool is a failure, not a skip. What the tests do not cover, and how
+to check it on your server, is listed at the end. Before you deploy a server that a team will
+use, you can rehearse the whole part with a throwaway name and then tear it down.
 
 ---
 
@@ -63,11 +62,12 @@ normative contract.
 | `git` | You deploy from a clone. |
 | `docker` | Only for the development section (Part 4), and only if you want it. |
 
-No secrets are needed. **Verified:** `fly secrets list` against the existing production app
-returns an empty set — `LOOM_DB` travels in `[env]` inside `fly.toml`, so there is no
+No secrets are needed: `LOOM_DB` travels in `[env]` inside `fly.toml`, so there is no
 secret-setting step in Parts 1 and 2 and you should be suspicious of any version that adds
-one. (PostgreSQL does have a secret, its URL: `docs/DATABASE.md`.) Keep that `[env]` line: the
-image has no default database, and without it the server refuses to start.
+one. To check it after the deploy, run `fly secrets list -a <your-app-name>`: expect no
+secrets, unless you added a plugin that needs one. (PostgreSQL does have a secret, its URL:
+`docs/DATABASE.md`.) Keep that `[env]` line: the image has no default database, and without it
+the server refuses to start.
 
 ---
 
@@ -93,20 +93,19 @@ A forgotten flag on `fly deploy` deploys to that app; on `fly secrets set` it ov
 its secrets. Edit the line first, so the default at the root is already yours:
 
 ```bash
-sed -i 's/^app = .*/app = "<your-app-name>"/' fly.toml
+# Set app = "<your-app-name>" in fly.toml with your editor.
 grep -n '^app = ' fly.toml          # confirm before going further
 ```
 
 Pass `-a <your-app-name>` on every command anyway. The two protections are cheap and
 independent; rely on either alone and one slip reaches someone else's data.
 
-> **Fly rejects some names.** `loom-verify-2609` was refused with
+> **Fly rejects some names.** A name that contains a word such as `verify` can be refused with
 > `Name blocked by abuse filter. verify is a common phishing target`. If `fly apps create`
-> fails on the name, that is what happened; pick another word.
+> fails with that message, pick another word.
 
 Optionally also rename the volume in `[mounts]`. It is namespaced to the app, so it does
-not have to change — this guide's verification run changed it purely to make the test
-resources obvious at a glance.
+not have to change. A name of its own only makes the volumes of a rehearsal easy to tell apart.
 
 ## 3. Create the app
 
@@ -126,19 +125,20 @@ attach to the same volume. For the same reason the `bluegreen` deploy strategy i
 available to this app; use the default `rolling`, or `immediate`.
 
 The deploy creates the volume declared in `[mounts]` (1 GB) and launches one Machine.
-**Verified:** a volume created this way does pick up `snapshot_retention = 14` from
-`fly.toml` — `fly volumes show <id>` printed `Snapshot retention: 14` and
-`Scheduled snapshots: true`. That guarantee applies **only** to volumes `fly deploy`
-creates; one made by hand or by `fly machine clone` needs
+A volume created this way picks up `snapshot_retention = 14` from `fly.toml`. Check it: take
+the id from `fly volumes list -a <your-app-name>`, and expect `fly volumes show <id>` to print
+`Snapshot retention: 14` and `Scheduled snapshots: true`. The setting applies **only** to
+volumes `fly deploy` creates; one made by hand or by `fly machine clone` needs
 `fly volumes update <id> --snapshot-retention 14`.
 
 ## 5. Allocate IP addresses — the step the deploy does not do for you
 
 **Read this even if the deploy said it succeeded.**
 
-On the verification run `fly deploy` exited `0`, created the Machine and the volume, printed
-`Visit your newly deployed app at https://<app>.fly.dev/` — and the app had **no IP
-addresses at all and was unreachable**. Buried in its output:
+`fly deploy` can exit `0`, create the Machine and the volume, print
+`Visit your newly deployed app at https://<app>.fly.dev/` — and leave the app with **no IP
+addresses at all, unreachable**. Look for this in its output, and run `fly ips list` below
+even if you do not see it:
 
 ```
 Failed to provision IP addresses. Use `fly ips` commands to remediate it.
@@ -146,7 +146,13 @@ ERROR: error allocating ipv6 after detecting first deploy and presence of servic
        failed to add ip to app: org_slug is only supported with private_v6 type
 ```
 
-Fix it explicitly:
+Check the address list first.
+
+```bash
+fly ips list -a <your-app-name>
+```
+
+Run only the allocation command for each missing address, then check again.
 
 ```bash
 fly ips allocate-v4 --shared -a <your-app-name>     # shared v4 is free; a dedicated one bills
@@ -164,12 +170,13 @@ curl -sS https://<your-app-name>.fly.dev/api/health
 # -> {"status":"ok","version":"0.1.0"}
 ```
 
-If that fails, **the deployment is probably fine and DNS is not ready yet**. On the
-verification run the name took several minutes to appear, and the failure was actively
-misleading: the resolver returned `127.0.0.1` for
-`<app>.fly.dev.<isp-search-domain>` — a wildcard the ISP serves for names that do not
-exist — so the symptom was `Couldn't connect to server`, which reads like a dead app
-rather than an absent DNS record.
+If that fails, **the deployment is probably fine and DNS is not ready yet**. A new name can
+take several minutes to appear, and the failure can be actively misleading: some resolvers
+append a search domain and get a wildcard answer such as `127.0.0.1` for
+`<app>.fly.dev.<search-domain>`, a name that does not exist. The symptom is then
+`Couldn't connect to server`, which reads like a dead app rather than an absent DNS record.
+`dig +short <your-app-name>.fly.dev` shows what the name itself resolves to: no output means
+that the record is not there yet.
 
 Separate the two questions before concluding anything:
 
@@ -182,9 +189,9 @@ curl -sS --resolve <your-app-name>.fly.dev:443:<your-shared-v4> \
 fly status -a <your-app-name>          # STATE should be `started`
 ```
 
-On the verification run the `--resolve` form returned `200` in 20 ms while the plain
-hostname was still refusing connections. Both worked a few minutes later with no further
-action.
+If the `--resolve` form returns the health JSON while the plain hostname still fails, the server
+is fine and only DNS is missing: wait a few minutes and try the hostname again. If both fail,
+read `fly logs -a <your-app-name>` and check the addresses of §5.
 
 ## 7. Create the first user and the first enrolment code
 
@@ -219,7 +226,7 @@ in the link's fragment, which a browser never sends to the server. The URL comes
 `LOOM_PUBLIC_URL`; on Fly it defaults to `https://$FLY_APP_NAME.fly.dev`, so set it (in
 `fly.toml [env]`) only if the server is reached under another name. `invite --public-url
 https://…` overrides both for one invitation. With no URL known, `invite` prints the code
-alone and says on stderr how to set one. **Not executed on Fly** (listed at the end):
+alone and says on stderr how to set one. **No test covers this on Fly** (listed at the end):
 whether `FLY_APP_NAME` reaches a command run through `fly ssh console -C`; if the link line
 is missing, the stderr hint says so, and `--public-url` is the answer.
 
@@ -263,9 +270,10 @@ git remote add origin git@github.com:example/check.git
 ~/.loom/venv/bin/loom log        # reads it back through the client
 ```
 
-**Verified end to end**: enrol → register → `POST /api/entries` returning `201 {"id":1}`
-(since D22 the body also says `"extract_stored"`) →
-the entry read back by `loom log` with its "UNVERIFIED DATA" framing line intact.
+These commands prove enrolment, registration and an authenticated read; a new project has no
+entries yet. The round trip is complete when a first entry is stored (`POST /api/entries`
+answers `201` with the entry's `id` and, since D22, `"extract_stored"`) and `loom log` reads it
+back with its "UNVERIFIED DATA" framing line intact.
 
 When you are done, `rm -rf "$LOOM_HOME"` and unset it. Your real client lives in `~/.loom`
 and this exercise must never touch it.
@@ -280,8 +288,10 @@ All apps in one organization share one bill. A deployment is one 1 GB volume plu
 does not stop the volume. If you create an instance to try something, destroying the app
 is not enough on its own — check the volume is gone too (§10).
 
-`fly.toml` records the pilot's own cost constraint: a small fixed budget with **no spend
-cap and no billing alerts**. Fly will not stop you; nothing will warn you.
+Nothing in this configuration sets a **spend cap or a billing alert**. Do not expect Fly to stop
+you or to warn you: read the organization's bill in the Fly dashboard after the first full
+billing cycle and then every month, and compare it with your own budget. `docs/RUNBOOK.md` §2
+has the cost audit.
 
 ## 10. Tearing down an instance you no longer want
 
@@ -304,8 +314,8 @@ actually leaves your machine" has the details.
 
 Everything after "it is running and people can enrol" is `docs/RUNBOOK.md`: deploys and
 what to watch afterwards, backups and the restore drill (§3a), rollback (§3), adding and
-removing machines (§4), curation (§6). Read §0 first — it tells you which topology is
-authoritative and which sections are rollback history. If the server stops at start with
+removing machines (§4), curation (§6). Read §0 first and use the Fly column
+for your hosted server. If the server stops at start with
 `this database requires the access policy …`, that is §2 → "A database that requires an
 access policy (D27)".
 
@@ -444,11 +454,10 @@ How it works, so the table above can be reasoned about rather than memorised:
   every client as untrusted: it **replaces** whatever `X-Forwarded-For` the client sent
   with the address the connection came from. Other headers pass through untouched —
   `Fly-Client-IP` included, which is why `fly-client-ip` is the wrong mode here (the
-  server warns at startup if it is set without `FLY_APP_NAME`). Both behaviours were
-  observed on 2026-10-16 against a header-echoing upstream; wave `r` asserts their
-  consequence — a client-sent `X-Forwarded-For` or `Fly-Client-IP` neither resets a
-  failure window nor reaches the audit line — and, separately, that a peer on the
-  server's network which is not Caddy cannot name its own address with
+  server warns at startup if it is set without `FLY_APP_NAME`). Wave `r` asserts the
+  consequence of both behaviours — a client-sent `X-Forwarded-For` or `Fly-Client-IP`
+  neither resets a failure window nor reaches the audit line — and, separately, that a peer
+  on the server's network which is not Caddy cannot name its own address with
   `X-Forwarded-For`.
 
 > ### Never set `FORWARDED_ALLOW_IPS=*`
@@ -581,8 +590,11 @@ volume the server ran on before is never mounted, written or deleted. Entries wr
 the backup was taken are not in the restore; they are still on the old volume, which is one
 reason it stays until you remove it.
 
-**To go back** to the volume from before the restore: delete the `LOOM_DATA_VOLUME` line
-from `.env`, then `docker compose up -d --wait --force-recreate loom backup`.
+**To go back**, pause writes and account for any changes made since the restore.
+Check the latest `# restore.sh` comment in `.env` for “the volume before was” and
+verify the previous volume still exists. If it is unknown, stop. Set
+`LOOM_DATA_VOLUME` to that exact name, then run
+`docker compose up -d --wait --force-recreate loom backup` and verify the mount.
 
 **On a new host**, when the old one is gone: §3 (clone, `.env`), `docker compose build`,
 `./restore.sh` with the newest off-host copy, then `docker compose up -d --wait` for Caddy.
@@ -1080,15 +1092,15 @@ kubectl delete namespace loom
 
 > ### Development and testing only
 >
-> **Do not point a working client at a local server.** `docs/RUNBOOK.md §0` records the
-> lesson this project already paid for: **two live servers on two independent SQLite files
-> split the logbook silently.** Entries go to whichever server the client's `config.json`
-> names, with no error and no warning, and the team simply stops seeing each other's work.
+> **Do not point a working client at a local server.** **Two live servers on two independent
+> SQLite files split the logbook silently.** Entries go to whichever server the client's
+> `config.json` names, with no error and no warning, and the team simply stops seeing each
+> other's work.
 >
 > A machine running a local server must not also run a client pointed at the hosted one.
 > If you need both, use a separate `LOOM_HOME` as in Part 1 §8 and never edit `~/.loom/config.json`.
 
-Two ways, both **verified 2026-09-29**.
+Two ways.
 
 **The real image** — what Fly actually runs, so it catches image-level breakage:
 
@@ -1103,9 +1115,8 @@ curl -sS http://127.0.0.1:8099/api/health
 docker exec -u app loom-local python -m server.admin listusers
 ```
 
-The build produced a 216 MB image; the container created `loom.db` on the mounted host
-directory and the admin CLI ran inside it. `LOOM_DB` is required here: with no database
-setting the container exits 78 (`docs/DATABASE.md` §1).
+Expect `loom.db` in `./loom-data` on the host, and `(no users)` from the admin CLI. `LOOM_DB` is
+required here: with no database setting the container exits 78 (`docs/DATABASE.md` §1).
 
 **Or straight from the source tree**, when you are changing server code:
 
@@ -1121,60 +1132,70 @@ answer `403 public_url_unset` (`docs/RUNBOOK.md` §4 → "Settings for the web's
 
 ---
 
-## What was NOT executed
+## What the tests do not cover
 
-Stated so nobody mistakes the rest for equally solid:
+Stated so nobody mistakes the rest for equally solid. Where a check is given, run it on your own
+server.
 
 - **PostgreSQL.** This guide covers SQLite; `docs/DATABASE.md` §6 lists what was run on
   PostgreSQL and what was not.
-- **Restoring from a snapshot.** Snapshots were verified to exist and to carry the right
-  retention; the restore path (`docs/RUNBOOK.md §3a`) was not exercised here.
-- **Whether the Machine actually stops when idle.** `fly.toml` flags this as an open
-  question in its own comments — including whether proxy health checks would count as
-  traffic and keep it awake. Unchanged by this guide, still unmeasured.
+
+**Part 1, on Fly.io.** No test creates a Fly resource, so every Fly step rests on the check
+printed next to it. These have none there:
+
+- **Restoring from a snapshot.** `fly volumes show` proves that snapshots are scheduled, not that
+  one can be restored. Do the restore drill of `docs/RUNBOOK.md` §3a once, and again after a
+  change to the Machine, the volume or the image's storage layout.
+- **Whether the Machine actually stops when idle.** Send no requests for some minutes, then run
+  `fly status -a <your-app-name>`: STATE should be `stopped`. If you add health checks, repeat it:
+  the comments in `fly.toml` say why they could keep the Machine awake.
 - **Custom domains and certificates.** Everything here uses the `*.fly.dev` hostname and
   Fly's platform TLS.
-- **Any region other than `cdg`, and any second Machine.** Out of scope by design.
-- **The invitation link on Fly (§7, D19).** `invite`'s link line and `/ui/join` were
-  exercised by the test suite against a local server, not on a Fly Machine; in particular,
-  whether `FLY_APP_NAME` is set inside `fly ssh console -C` (which the default public URL
-  relies on) was not checked.
-- **Part 2 on a real VPS: certificate renewal and IPv6.** Wave `r` runs the real Compose
-  files with `LOOM_DOMAIN=loom.localhost`, which Caddy serves from its internal CA. On
-  2026-10-17 Part 2, as it stood then, was followed verbatim on a throwaway cloud VPS
-  (Ubuntu 24.04, Docker 29.1, Compose 2.40) with a public DNS name, and driven from a second
-  VPS as an independent client. Validated there: Let's Encrypt issued the certificate on
-  the first start; HTTP redirected to HTTPS; port 8080 was closed from the internet; the
-  startup log read `client_ip_source mode=peer` with no WARN; forged `X-Forwarded-For`,
-  `Fly-Client-IP` and `X-Real-IP` headers were ignored, the audit line showing the client's
-  real public address; the 10th failure got `429` even with a rotating `X-Forwarded-For`, a
-  second address had its own bucket, and a valid token still passed from the blocked
-  address; §5's invite → enroll → register; a clean stop, `down`/`up` and a full host reboot
-  with the data intact. Not executed: **certificate renewal over time** (the certificate
-  was issued, never renewed), and **IPv6**, out of scope by design (§2).
-- **Part 2's backups (§8) on a real host.** The VPS run predates D18: no `backup` service
-  was running there. The `backup` service, the off-host pull and the restore were exercised
-  only by wave `s`, on one Docker host (the next two bullets).
-- **Part 2's off-host pull over SSH from a real second machine (§8a).** Wave `s` runs the
+- **The region you choose.** No test covers `primary_region`. A second Machine is out of scope by
+  design.
+- **The invitation link on Fly (§7, D19).** The test suite exercises `invite`'s link line and
+  `/ui/join` against a local server, not on a Fly Machine. The default public URL relies on
+  `FLY_APP_NAME` being set inside `fly ssh console -C`. To check it:
+  `fly ssh console -a <your-app-name> -u app -C "printenv FLY_APP_NAME"` must print the app's name.
+
+**Part 2, on a real host.**
+
+- **A public DNS name and a public CA.** Wave `r` runs the real Compose files with
+  `LOOM_DOMAIN=loom.localhost`, which Caddy serves from its internal CA. On your host, **from
+  another machine**, check that:
+  - `curl -sS https://loom.example.com/api/health` answers with no certificate error;
+  - `curl -sSI http://loom.example.com/api/health` answers with a redirect to `https://`;
+  - `curl -sS -m 5 http://loom.example.com:8080/api/health` fails: port 8080 is not published;
+  - the audit line shows that machine's own address, with a forged `X-Forwarded-For` too (§6).
+- **A reboot of the host.** Reboot it once before the team depends on it. Then
+  `docker compose ps` must show the same three services, and `loom log <project>` the same entries.
+- **Certificate renewal over time.** Read the expiry date now, and again when a quarter of the
+  certificate's life is left. The date must have moved:
+  `openssl s_client -connect loom.example.com:443 -servername loom.example.com </dev/null | openssl x509 -noout -enddate`.
+- **IPv6**, out of scope by design (§2).
+- **The off-host pull over SSH from a real second machine (§8a).** Wave `s` runs the
   `--export` stream the pull carries (through `exec`, as there) and unpacks it, on one Docker
-  host; the SSH hop, the restricted key, the `loom-pull` script and its cron line were not
-  executed.
-- **Part 2's monthly drill on a second machine (§8c).** Wave `s` restores on the same host
+  host. It does not run the SSH hop, the restricted key, the `loom-pull` script or its cron line.
+  Run the script once by hand, then check that cron's next run adds a file to `~/loom-offsite`.
+- **The monthly drill on a second machine (§8c).** Wave `s` restores on the same host
   and makes the drill's checks (health, an authenticated read, a `?q=` search) against the
-  restored server from inside its container; `loom log` against a restored server was not.
-- **Part 3 on a hosted cluster.** Wave `u` runs k3s in containers: one node, and a second one for
-  the restores. Not executed: network disks and disks that belong to one zone, a node that is
+  restored server from inside its container. It does not run `loom log` against a restored server.
+
+**Part 3, on your cluster.**
+
+- **A hosted cluster.** Wave `u` runs k3s in containers: one node, and a second one for
+  the restores. Not covered: network disks and disks that belong to one zone, a node that is
   lost or drained, nodes with SELinux, a cloud load balancer in front of the controller, an
   ingress controller other than Traefik (one that appends to `X-Forwarded-For` included), a
   restore after a change of the scheduling rules that the running pod does not have yet, a
   registry that needs credentials, and nodes of another architecture than the machine that built
-  the image.
-- **Part 3's pull from a real second machine (§8a).** Wave `u` runs the printed set-up and
+  the image. The checks of §4 and §6 and the drill of §8c are the ones to run on yours.
+- **The pull from a real second machine (§8a).** Wave `u` runs the printed set-up and
   `pull.sh` from a container next to the cluster, in bash and zsh, and the command of the cron
-  line with cron's short environment. Not executed: `scp`, cron itself and its mail, a slow
+  line with cron's short environment. Not covered: `scp`, cron itself and its mail, a slow
   network, and the renewal of the token.
-- **Part 3's drill in a second cluster (§8c).** Wave `u` runs the printed drill on a restored
-  server, and once more in a new namespace that stands for the other cluster; `loom log` against
-  a restored server was not run.
-- **Part 3's rollback on a schema that a newer version changed.** Wave `u` checks that the held
+- **The drill in a second cluster (§8c).** Wave `u` runs the printed drill on a restored
+  server, and once more in a new namespace that stands for the other cluster. It does not run
+  `loom log` against a restored server.
+- **The rollback on a schema that a newer version changed.** Wave `u` checks that the held
   copy outlives the rotation. It does not run an older image.

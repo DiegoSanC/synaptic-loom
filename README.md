@@ -26,13 +26,14 @@ it on the web.
   a repo you did not enable, nor from before you enabled it.
 - **The summary leaves your machine, and so does the redacted conversation it was written
   from.** gitleaks redacts the extract before the summarizer reads it, and that redacted
-  text is what the server keeps next to the entry (never searched; a team admin can turn
-  it off per project). The summary is scanned again before it is posted; a hit is
+  text is what the server keeps next to the entry. Search excludes these extracts. The
+  server operator can turn off storage per project with `python -m server.admin extracts`.
+  The client scans the summary again before posting it. A hit is
   quarantined, never uploaded. The raw transcript and your token never leave. The
   summarizer runs headless with no tools at all. Details: [What actually leaves your
   machine](docs/USER-GUIDE.md#what-actually-leaves-your-machine).
-- **Entries are append-only.** A later decision is linked to the one it replaces, and the
-  logbook stops presenting the old one as current.
+- **Entries are append-only.** An operator can link a new decision to the one it replaces.
+  The logbook then marks the older one as superseded and preserves its history.
 - **The logbook is reference, not instruction.** Every read opens with a line saying so,
   and the agent is told to check entries against the code.
 
@@ -46,15 +47,19 @@ it on the web.
 | **A web UI** | `loom ui` opens a signed-in browser session: projects, entries, usage, your machines; users and roles for admins. |
 | **Onboarding without shared secrets** | Single-use invitation links; each machine mints its own device token, which renews itself. Add another machine of yours with a setup code from the web. |
 | **Revocation that holds** | *Retire* a replaced machine, or *Revoke* a lost one together with every machine added from it. |
-| **Feedback and curation** | Mark entries as useful, not applicable or stale (`/loom-feedback`); `loom curate` links superseded decisions. |
+| **Feedback and curation** | Mark entries as useful, not applicable or stale (`/loom-feedback`). The designated operator runs `loom curate` manually to identify replacements and duplicates. |
 | **One small server** | FastAPI, one process, on the PostgreSQL you already run (the default) or on SQLite in one file. A Compose example for PostgreSQL; on SQLite, deploy guides for Fly.io, for any Linux host with Docker Compose + Caddy and for Kubernetes, including backups pulled off the host and a restore drill. Backup and restore procedures for both. |
 
 ## Status
 
-**v0.1.0, a working pilot.** It runs for a small team and has been driven end to end on
-real hosts: Fly.io, and a VPS with Docker Compose and a public certificate. It is still
-under active development; expect changes between versions. Before upgrading a server,
-take a backup and follow the upgrade checks in the [runbook](docs/RUNBOOK.md).
+**Working pilot.** This guide describes the main branch. For a tagged release,
+use the documentation in that tag. Before upgrading a server, take a backup and
+follow the upgrade checks in the [runbook](docs/RUNBOOK.md).
+
+PostgreSQL support on main has an [open search limitation](docs/DATABASE.md).
+PostgreSQL and SQLite can return different results or disagree on whether a query
+is valid for certain Unicode characters or deeply nested expressions. See
+[the release criteria](DESIGN.md#open-limitations) before choosing a build.
 
 **It captures Claude Code sessions only, for now.** Codex and Google Antigravity CLI can read
 the logbook when you ask them to, with [two optional

@@ -1,4 +1,5 @@
-# systemd USER unit for the pilot's loom server (retired at the Fly.io cutover; RUNBOOK §1).
+# Optional systemd user unit for a local SQLite test server.
+# Use only for a standalone logbook. Never serve a retired database after migration.
 # Install it with:
 #   mkdir -p ~/.config/systemd/user
 #   cp server/loom-server.service ~/.config/systemd/user/
@@ -6,7 +7,7 @@
 #   systemctl --user enable --now loom-server
 #   loginctl enable-linger "$USER"   # so it survives logging out
 #
-# Pilot: bind ONLY to 127.0.0.1 (no TLS — see the phase-3 TODO in docs/RUNBOOK.md).
+# Bind ONLY to 127.0.0.1. This unit does not terminate TLS.
 # %h is your HOME; adjust the checkout path if the repo lives elsewhere.
 [Unit]
 Description=Synaptic Loom API server (pilot, localhost only)

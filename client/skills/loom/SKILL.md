@@ -8,12 +8,13 @@ Anywhere else, do not consult Loom.
 
 Run `~/.loom/venv/bin/loom log $ARGUMENTS --source skill --limit 30`. Keep
 `--source skill`: it tells the server this read is the agent consulting, not a person;
-the pilot counts the two separately.
+the server counts the two separately.
 
-The output opens with the project's **digest** — one consolidated "current state of
-decisions" the logbook regenerates as the project moves — and continues with the most
-recent entries, newest first. Read the digest first: it is the state, and the entries
-below it are the detail behind it. Entries a later one reversed collapse to a
+When present, the project's **digest** appears before recent entries, newest first.
+Read the digest first for context, then check newer entries and replacement links.
+It can lag behind because the operator runs `loom curate` manually and the digest
+only refreshes once enough new current entries have accumulated.
+Entries a later one reversed collapse to a
 `superseded by #<id>` line, and duplicates are dropped.
 
 Each item of a recent entry carries an id, `<entry>.<n>` (`17.2` is entry 17's second

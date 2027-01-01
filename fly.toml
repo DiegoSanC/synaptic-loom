@@ -1,4 +1,4 @@
-# Synaptic Loom pilot API — ONE app, ONE Machine, ONE volume, ONE region (issue #2 AC4).
+# Synaptic Loom API on Fly.io — ONE app, ONE Machine, ONE volume, ONE region (issue #2 AC4).
 #
 # The single-Machine contract lives HERE rather than in a human's memory. `[mounts]` alone
 # suppresses Fly's default two-Machine redundancy, because a Fly volume attaches to one
@@ -37,35 +37,32 @@ kill_timeout = "30s"
   # A three-way STRING enum in current Fly config ("off" / "stop" / "suspend"), not the
   # boolean that older examples use.
   #
-  # "stop", chosen 2026-09-13 over "suspend" AFTER measuring, and for cost certainty
-  # rather than for latency. "suspend" resumes from a memory snapshot in ~hundreds of ms
-  # against ~2+ s for a cold "stop", and the measured resume was 0.69 s total with a
-  # 0.049 s connect — comfortably inside the client's 3.05 s connect budget
-  # (`client/loom/api_client.py` DEFAULT_TIMEOUT). So latency was never the deciding
-  # factor either way.
+  # "stop" is chosen over "suspend" for cost certainty, not for latency. "suspend" resumes
+  # from a memory snapshot, which is faster than a cold "stop". But it keeps that snapshot
+  # on disk, and how Fly bills a suspended Machine's retained RAM is NOT verified here.
+  # "stop" retains no snapshot, so it leaves no such question open.
   #
-  # What decided it: "suspend" keeps a memory snapshot on disk, and how Fly bills a
-  # suspended Machine's retained RAM is NOT something we verified. Against a small
-  # fixed budget with no spend cap and no billing alerts, an unverified billing mode is
-  # worth more than ~2 s of cold start on a pilot that a small team hits a few times a
-  # day. "stop" has nothing retained and nothing to be unsure about.
-  #
-  # Revisit only if the cold start starts costing something real — the measurement, not
-  # the intuition, should decide it again.
+  # Measure on your own app before you change this. When `fly status` shows the Machine as
+  # `stopped`, send one request and compare it with the client's connect and read budgets
+  # (`client/loom/api_client.py` DEFAULT_TIMEOUT):
+  #   curl -sS -o /dev/null -w 'connect=%{time_connect}s total=%{time_total}s\n' \
+  #        https://<app>.fly.dev/api/health
+  # The measurement, not the intuition, should decide it. Read Fly's current pricing for
+  # suspended Machines too.
   auto_stop_machines = "stop"
   auto_start_machines = true
 
-  # Cold start is the accepted owner decision (2026-09-13): between sessions the Machine is
-  # stopped and only the volume bills.
+  # Cold start is the accepted trade-off: between sessions the Machine is stopped and only
+  # the volume bills.
   min_machines_running = 0
 
-  # NO [[http_service.checks]] block yet, deliberately. Fly's documentation does not state
-  # whether proxy health probes count as traffic for the auto-stop idle determination
-  # (checked 2026-09-13: neither the autostop-autostart guide nor the fly-proxy reference
-  # addresses it). If they do, a 30-second check keeps the Machine awake permanently and
-  # quietly converts the cost model from ~$0.65/mo to always-on (~$2.17/mo). Deploy without
-  # checks, confirm the Machine actually stops, then add checks and confirm it STILL stops.
-  # Don't assume in either direction.
+  # NO [[http_service.checks]] block yet, deliberately. Whether proxy health probes count as
+  # traffic for the auto-stop idle determination is NOT established here; read Fly's current
+  # autostop-autostart guide and fly-proxy reference. If they do, a 30-second check keeps the
+  # Machine awake permanently and quietly turns a Machine that bills only while it is used
+  # into an always-on one. Deploy without checks, confirm with `fly status` that the Machine
+  # actually stops, then add checks and confirm it STILL stops. Don't assume in either
+  # direction.
   #
   # What this costs until checks exist, and it is NOT only about the bill: with one
   # Machine, no checks and no HA fallback, a bad release has no automated readiness gate
@@ -83,15 +80,15 @@ kill_timeout = "30s"
   source = "loom_data"
   destination = "/data"
   initial_size = "1gb"
-  # The pilot's backup IS Fly's daily block-level volume snapshot (DESIGN.md D8, issue #8
-  # re-scoped 2026-09-16). 14 days, matching the retention the phase-1 cron kept. NOTE:
-  # this key only applies to volumes that `fly deploy` CREATES; the existing volume was
-  # set by hand with `fly volumes update <id> --snapshot-retention 14` and
-  # docs/RUNBOOK.md §3 describes the procedure. Restore = a new volume from a snapshot, never
-  # an in-place overwrite — the procedure and what the drills taught live in the same section.
+  # The backup of this topology IS Fly's daily block-level volume snapshot (DESIGN.md D8),
+  # kept for 14 days. NOTE: this key only applies to volumes that `fly deploy` CREATES. For
+  # any other volume (made by hand, or by `fly machine clone`), set it with
+  # `fly volumes update <id> --snapshot-retention 14` and confirm it with
+  # `fly volumes show <id>`. Restore = a new volume from a snapshot, never an in-place
+  # overwrite — docs/RUNBOOK.md §3a has the procedure and its caveats.
   snapshot_retention = 14
   # Nothing signals that this is filling up. `entries.content_md` and the FTS5 index both
   # live here with no rotation, and the first symptom of a full volume is a wave of 500s
   # (SQLITE_FULL is at least handled cleanly rather than corrupting anything). `fly volumes
-  # show` belongs in the same recorded monthly check as the cost audit — same cadence, same
-  # owner, one more command.
+  # show` (the size) and `df -h /data` inside the Machine (what is used) belong in the same
+  # recorded monthly check as the cost audit — same cadence, same owner.
