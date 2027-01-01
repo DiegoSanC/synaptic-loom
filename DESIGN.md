@@ -861,18 +861,13 @@ person. `loom feedback --item
 <id> --verdict <v> --note "<line>"`, `loom stats [--since 7d]` and the `/loom-feedback`
 skill are the client; the `CLAUDE.md` block's `enabled` line points the agent at it.
 
-**Hosting — owner decision of 2026-09-13, superseding "Caddy, or Tailscale/VPN".** Both
-options this section previously named assumed self-hosted infrastructure the pilot does
-not have. The pilot API is hosted on **Fly.io**: one Machine in `cdg`, TLS terminated by
-the platform on `*.fly.dev`, SQLite on a persistent volume — and the data stays
-**synthetic or otherwise approved non-customer data only**, never customer data. Raised and decided rather than chosen locally (`AGENTS.md`
-§7); see issue #2.
+**Hosting on Fly.io (issue #2).** The example uses one Machine, platform TLS on
+`*.fly.dev` and SQLite on a persistent volume. Use synthetic or otherwise approved non-customer data only.
 
-*Status:* the packaging (`Dockerfile`, `docker-entrypoint.sh`, `fly.toml`) is in the repo
-and proven against a real Docker boundary by `test/waves/m/`. **Nothing is provisioned
-yet** — that is the issue's Phase 3, gated on an explicit owner go-ahead because it is the
-first billable step. `docs/RUNBOOK.md` §0 still describes the loopback deployment, because
-that is still the deployment that exists.
+The repository provides `Dockerfile`, `docker-entrypoint.sh` and `fly.toml`.
+The tests in `test/waves/m/` verify the packaging with Docker.
+See `docs/SERVER-GUIDE.md` Part 1 for provisioning and `docs/RUNBOOK.md` §2
+for operating an existing server.
 
 **Docker Compose + Caddy — owner decision of 2026-10-16 (D17).** A supported, tested
 topology next to Fly, for one host the team runs itself: `deploy/compose/` builds the
